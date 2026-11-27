@@ -1163,6 +1163,18 @@ pub fn run() {
     };
 
     tauri::Builder::default()
+        // Must be the first plugin. A second start (Start menu, "Launch XCMail" at the end of
+        // the installer, clicking a notification) used to create another full instance with its
+        // own tray icon and background sync on the same database; with "minimize to tray" these
+        // piled up hidden in the background. Now the second process exits right away and the
+        // running instance brings its window back (also out of the tray).
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.unminimize();
+                let _ = window.show();
+                let _ = window.set_focus();
+            }
+        }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_notification::init())
