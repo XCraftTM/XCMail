@@ -34,6 +34,13 @@ import { listen } from "@tauri-apps/api/event";
 import { Account, api, AppSettings, ComposeRequest, MailMessage, SyncResult } from "./api/tauri";
 import { AccountSwitcher } from "./components/AccountSwitcher";
 import { type ComposeDraftTab } from "./components/ComposePane";
+import {
+  buildComposeBodies,
+  type ComposeFormat,
+  getDefaultComposeFormat,
+  pruneInlineImages,
+  quoteAsMarkdown,
+} from "./compose/composeFormat";
 import { AppToaster, errorText, useNotify } from "./components/Notifications";
 import { CalendarView } from "./views/CalendarView";
 import { ContactsView } from "./views/ContactsView";
@@ -57,8 +64,28 @@ function isDraftDirty(tab: ComposeDraftTab): boolean {
     tab.bcc.length > 0 ||
     tab.subject.trim().length > 0 ||
     tab.bodyText.trim().length > 0 ||
+    (tab.source ?? "").trim().length > 0 ||
+    (tab.inlineImages ?? []).length > 0 ||
     tab.attachments.length > 0
   );
+}
+
+function escapeHtml(text: string): string {
+  return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
+/**
+ * Starting content of a new draft in the given format. Reply/forward templates come as plain
+ * text ("\n\n--- Ursprüngliche Nachricht ... ---\n<text>"): in Markdown the original is quoted
+ * with ">", in HTML it becomes a <blockquote>.
+ */
+function initialSource(format: ComposeFormat, text: string): string {
+  if (!text.trim()) return "";
+  if (format === "markdown") return `\n\n${quoteAsMarkdown(text.trim())}\n`;
+  if (format === "html") {
+    return `<p><br></p>\n<blockquote style="margin:0;padding-left:12px;border-left:3px solid #d1d9e0;color:#59636e;">\n${escapeHtml(text.trim()).replace(/\n/g, "<br>\n")}\n</blockquote>\n`;
+  }
+  return "";
 }
 
 export function App() {
@@ -193,7 +220,11 @@ export function App() {
       return;
     }
     const id = `compose-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const format = getDefaultComposeFormat();
     const newTab: ComposeDraftTab = {
+      format,
+      source: initialSource(format, template?.bodyText ?? ""),
+      inlineImages: [],
       id,
       accountId: accId,
       to: splitAddresses(template?.to),
@@ -242,14 +273,23 @@ export function App() {
     }
     setSavingDraftOnClose(true);
     try {
+      const format = tab.format ?? "rich";
+      const content = format === "rich" ? tab.bodyHtml : tab.source ?? "";
+      const bodies = buildComposeBodies(
+        format,
+        tab.source ?? "",
+        tab.bodyHtml,
+        tab.bodyText,
+        pruneInlineImages(content, tab.inlineImages ?? [])
+      );
       await api.saveGmailDraft({
         accountId: tab.accountId,
         to: tab.to.join(", "),
         cc: tab.cc.length > 0 ? tab.cc.join(", ") : null,
         bcc: tab.bcc.length > 0 ? tab.bcc.join(", ") : null,
         subject: tab.subject.trim(),
-        bodyText: tab.bodyText,
-        bodyHtml: tab.bodyHtml,
+        bodyText: bodies.bodyText,
+        bodyHtml: bodies.bodyHtml,
         attachmentPaths: tab.attachments,
         inReplyTo: tab.inReplyTo ?? null,
         references: tab.references ?? null,

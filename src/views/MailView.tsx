@@ -35,6 +35,7 @@ import {
   CalendarAdd20Regular,
   ChevronDown16Regular,
   ChevronRight16Regular,
+  Code20Regular,
   Copy20Regular,
   Delete20Regular,
   Dismiss12Regular,
@@ -69,6 +70,7 @@ import {
 import { save } from "@tauri-apps/plugin-dialog";
 import { ComposePane, type ComposeDraftTab } from "../components/ComposePane";
 import { ContextMenu, type ContextMenuEntry, type ContextMenuState } from "../components/ContextMenu";
+import { RawSourceDialog } from "../components/RawSourceDialog";
 import { loadPaneWidth, ResizeHandle, savePaneWidth } from "../components/ResizeHandle";
 import { SenderAvatar } from "../components/SenderAvatar";
 import { ThreadRow } from "../components/ThreadRow";
@@ -275,7 +277,10 @@ function ThreadMessageCard({
   const [renderedHtml, setRenderedHtml] = useState("");
   const [renderError, setRenderError] = useState("");
   const [hasBlockedImages, setHasBlockedImages] = useState(false);
-  const [frameHeight, setFrameHeight] = useState(220);
+  // 0 until the mail's real height is known (a placeholder shows meanwhile), so the card
+  // doesn't first appear small and then visibly grow.
+  const [frameHeight, setFrameHeight] = useState(0);
+  const [rawSourceOpen, setRawSourceOpen] = useState(false);
   const iframeRef = useRef<HTMLIFrameElement>(null);
 
   useEffect(() => {
@@ -315,22 +320,66 @@ function ThreadMessageCard({
     return () => observerRef.current?.disconnect();
   }, []);
 
-  const handleFrameLoad = () => {
+  // Documents already set up (listeners, observer); srcDoc changes create a new document.
+  const preparedDocs = useRef(new WeakSet<Document>());
+
+  const measureFrame = (doc: Document) => {
+    const root = doc.getElementById("xc-root") ?? doc.body;
+    if (!root) return;
+    // Content height only — not max() with the frame's own box, and no extra margin: both
+    // fed the iframe's size back into the measurement.
+    const h = Math.ceil(root.scrollHeight);
+    if (h > 0) setFrameHeight((prev) => (Math.abs(prev - h) > 1 ? h : prev));
+  };
+
+  /**
+   * Prepares a freshly parsed mail document (runs as soon as it is parsed, not only after
+   * all images loaded): neutralises viewport-relative heights, measures, observes size
+   * changes and routes links/keys/right-clicks through the app.
+   */
+  const prepareFrame = () => {
     const iframe = iframeRef.current;
     const doc = iframe?.contentDocument;
-    if (!iframe || !doc || !doc.body) return;
+    if (!iframe || !doc || !doc.body || !doc.getElementById("xc-root")) return false;
+    if (preparedDocs.current.has(doc)) {
+      measureFrame(doc);
+      return true;
+    }
+    preparedDocs.current.add(doc);
+
+    // Heights in vh / 100% refer to the iframe's own height, which we set from the content:
+    // e.g. `min-height:100vh` made a mail grow by itself forever. Mail clients like Gmail
+    // don't apply viewport units either, so drop them (inline styles and <style> rules).
+    const style = doc.createElement("style");
+    style.textContent = "html,body{height:auto!important;min-height:0!important;}";
+    doc.head?.appendChild(style);
+    const viewportUnit = /\d\s*(vh|vmin|vmax|dvh|svh|lvh)\b/i;
+    const stripViewportHeights = (decl: CSSStyleDeclaration) => {
+      for (const prop of ["height", "min-height", "max-height"]) {
+        if (viewportUnit.test(decl.getPropertyValue(prop))) decl.removeProperty(prop);
+      }
+    };
+    doc.querySelectorAll<HTMLElement>("[style*='vh'], [style*='vmin'], [style*='vmax']").forEach((el) =>
+      stripViewportHeights(el.style)
+    );
+    const walkRules = (rules: CSSRuleList) => {
+      for (const rule of Array.from(rules)) {
+        if (rule instanceof CSSStyleRule) stripViewportHeights(rule.style);
+        else if ("cssRules" in rule) walkRules((rule as CSSGroupingRule).cssRules);
+      }
+    };
+    for (const sheet of Array.from(doc.styleSheets)) {
+      try {
+        walkRules(sheet.cssRules);
+      } catch {
+        // cross-origin sheet (blocked by the mail CSP anyway)
+      }
+    }
 
     const root = doc.getElementById("xc-root") ?? doc.body;
-    const updateHeight = () => {
-      const rectH = Math.ceil(root.getBoundingClientRect().height);
-      const scrollH = Math.ceil(root.scrollHeight);
-      const h = Math.max(rectH, scrollH);
-      if (h > 20) setFrameHeight(h + 4);
-    };
-
-    updateHeight();
+    measureFrame(doc);
     observerRef.current?.disconnect();
-    const ro = new ResizeObserver(updateHeight);
+    const ro = new ResizeObserver(() => measureFrame(doc));
     ro.observe(root);
     observerRef.current = ro;
 
@@ -467,139 +516,192 @@ function ThreadMessageCard({
         icon: <ArrowForward20Regular />,
         onClick: () => onForward(message),
       });
+      items.push({ type: "separator" });
+      items.push({
+        label: "Original anzeigen",
+        icon: <Code20Regular />,
+        onClick: () => setRawSourceOpen(true),
+      });
 
       onOpenContextMenu({ x, y, items });
     });
+    return true;
   };
+
+  // `load` fires only after all images; by then the frame is already set up — just measure
+  // again for the final size.
+  const handleFrameLoad = () => {
+    prepareFrame();
+  };
+
+  // Set up as soon as the new document is parsed instead of waiting for `load`, so the mail
+  // shows at its real height right away. Polls a few frames until the srcdoc is in place.
+  useEffect(() => {
+    if (!renderedHtml) return;
+    setFrameHeight(0);
+    let frames = 0;
+    let handle = 0;
+    const poll = () => {
+      const doc = iframeRef.current?.contentDocument;
+      const ready = doc && doc.readyState !== "loading" && doc.getElementById("xc-root");
+      if (ready && prepareFrame()) return;
+      if (++frames < 120) handle = requestAnimationFrame(poll);
+    };
+    handle = requestAnimationFrame(poll);
+    return () => cancelAnimationFrame(handle);
+  }, [renderedHtml]);
+
+  // Rendered outside the clickable card/header: React events bubble out of the dialog's
+  // portal to its React parents, so a click inside it would toggle the card.
+  const rawSourceDialog = rawSourceOpen ? (
+    <RawSourceDialog message={message} onClose={() => setRawSourceOpen(false)} />
+  ) : null;
 
   if (!expanded) {
     return (
-      <div className="thread-card collapsed" onClick={onToggleExpand}>
-        <div style={{ display: "flex", alignItems: "flex-start", gap: 12 }}>
+      <>
+        <div className="thread-card collapsed" onClick={onToggleExpand}>
+          <div style={{ display: "flex", alignItems: "flex-start", gap: 12 }}>
+            <SenderAvatar
+              name={message.fromName}
+              email={message.fromEmail}
+              accounts={accounts}
+              size={36}
+              style={{ marginTop: 2 }}
+            />
+            <div style={{ flex: 1, minWidth: 0 }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                <Text weight="semibold" size={300}>
+                  {message.fromName}
+                </Text>
+                {visibleAttachments.length > 0 && <Attach16Regular style={{ opacity: 0.65 }} />}
+                <Text size={200} style={{ opacity: 0.65 }}>
+                  {formatRelativeDate(message.dateUnixMs)}
+                </Text>
+              </div>
+              <div className="thread-snippet" style={{ marginTop: 3 }}>
+                {message.snippet || message.bodyText}
+              </div>
+            </div>
+          </div>
+        </div>
+        {rawSourceDialog}
+      </>
+    );
+  }
+
+  return (
+    <>
+      <div className="thread-card">
+        <div className="thread-card-header" onClick={onToggleExpand}>
           <SenderAvatar
             name={message.fromName}
             email={message.fromEmail}
             accounts={accounts}
             size={36}
-            style={{ marginTop: 2 }}
           />
           <div style={{ flex: 1, minWidth: 0 }}>
-            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            <div style={{ display: "flex", alignItems: "baseline", gap: 8, flexWrap: "wrap" }}>
               <Text weight="semibold" size={300}>
                 {message.fromName}
               </Text>
-              {visibleAttachments.length > 0 && <Attach16Regular style={{ opacity: 0.65 }} />}
               <Text size={200} style={{ opacity: 0.65 }}>
                 {formatRelativeDate(message.dateUnixMs)}
               </Text>
             </div>
-            <div className="thread-snippet" style={{ marginTop: 3 }}>
-              {message.snippet || message.bodyText}
-            </div>
-          </div>
-        </div>
-      </div>
-    );
-  }
-
-  return (
-    <div className="thread-card">
-      <div className="thread-card-header" onClick={onToggleExpand}>
-        <SenderAvatar
-          name={message.fromName}
-          email={message.fromEmail}
-          accounts={accounts}
-          size={36}
-        />
-        <div style={{ flex: 1, minWidth: 0 }}>
-          <div style={{ display: "flex", alignItems: "baseline", gap: 8, flexWrap: "wrap" }}>
-            <Text weight="semibold" size={300}>
-              {message.fromName}
-            </Text>
-            <Text size={200} style={{ opacity: 0.65 }}>
-              {formatRelativeDate(message.dateUnixMs)}
+            <Text size={200} style={{ opacity: 0.65 }} block truncate>
+              An: {message.toRaw}
             </Text>
           </div>
-          <Text size={200} style={{ opacity: 0.65 }} block truncate>
-            An: {message.toRaw}
-          </Text>
-        </div>
 
-        <div style={{ display: "flex", gap: 2 }} onClick={(e) => e.stopPropagation()}>
-          <Tooltip content="Antworten" relationship="label">
-            <Button appearance="subtle" size="small" icon={<ArrowReply20Regular />} onClick={() => onReply(message)} />
-          </Tooltip>
-          <Tooltip content="Allen antworten" relationship="label">
-            <Button appearance="subtle" size="small" icon={<ArrowReplyAll20Regular />} onClick={() => onReplyAll(message)} />
-          </Tooltip>
-          <Tooltip content="Weiterleiten" relationship="label">
-            <Button appearance="subtle" size="small" icon={<ArrowForward20Regular />} onClick={() => onForward(message)} />
-          </Tooltip>
-        </div>
-      </div>
-
-      <div style={{ padding: "0 16px 14px", display: "flex", flexDirection: "column", gap: 10 }}>
-        {hasBlockedImages && (
-          <div
-            style={{
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "space-between",
-              padding: "8px 12px",
-              borderRadius: 8,
-              background: "var(--colorNeutralBackground2)",
-              border: "1px solid var(--colorNeutralStroke2)",
-            }}
-          >
-            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-              <Image20Regular />
-              <Text size={200}>Externe Bilder wurden aus Datenschutzgründen blockiert.</Text>
-            </div>
-            <Button size="small" appearance="secondary" onClick={() => setAllowRemoteImages(true)}>
-              Bilder laden
-            </Button>
+          <div style={{ display: "flex", gap: 2 }} onClick={(e) => e.stopPropagation()}>
+            <Tooltip content="Antworten" relationship="label">
+              <Button appearance="subtle" size="small" icon={<ArrowReply20Regular />} onClick={() => onReply(message)} />
+            </Tooltip>
+            <Tooltip content="Allen antworten" relationship="label">
+              <Button appearance="subtle" size="small" icon={<ArrowReplyAll20Regular />} onClick={() => onReplyAll(message)} />
+            </Tooltip>
+            <Tooltip content="Weiterleiten" relationship="label">
+              <Button appearance="subtle" size="small" icon={<ArrowForward20Regular />} onClick={() => onForward(message)} />
+            </Tooltip>
+            <Tooltip content="Original anzeigen" relationship="label">
+              <Button appearance="subtle" size="small" icon={<Code20Regular />} onClick={() => setRawSourceOpen(true)} />
+            </Tooltip>
           </div>
-        )}
+        </div>
 
-        {visibleAttachments.length > 0 && (
-          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-            {visibleAttachments.map((att) => (
-              <Button
-                key={att.id}
-                size="small"
-                appearance="secondary"
-                icon={<Attach16Regular />}
-                onClick={() => openAttachmentSafely(att)}
-              >
-                {att.fileName} ({formatFileSize(att.sizeBytes)})
+        <div style={{ padding: "0 16px 14px", display: "flex", flexDirection: "column", gap: 10 }}>
+          {hasBlockedImages && (
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                padding: "8px 12px",
+                borderRadius: 8,
+                background: "var(--colorNeutralBackground2)",
+                border: "1px solid var(--colorNeutralStroke2)",
+              }}
+            >
+              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                <Image20Regular />
+                <Text size={200}>Externe Bilder wurden aus Datenschutzgründen blockiert.</Text>
+              </div>
+              <Button size="small" appearance="secondary" onClick={() => setAllowRemoteImages(true)}>
+                Bilder laden
               </Button>
-            ))}
+            </div>
+          )}
+
+          {visibleAttachments.length > 0 && (
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+              {visibleAttachments.map((att) => (
+                <Button
+                  key={att.id}
+                  size="small"
+                  appearance="secondary"
+                  icon={<Attach16Regular />}
+                  onClick={() => openAttachmentSafely(att)}
+                >
+                  {att.fileName} ({formatFileSize(att.sizeBytes)})
+                </Button>
+              ))}
+            </div>
+          )}
+
+          {renderError && (
+            <MessageBar intent="error">
+              <MessageBarBody>Die E-Mail konnte nicht angezeigt werden: {renderError}</MessageBarBody>
+            </MessageBar>
+          )}
+
+          <div className="email-frame-wrapper">
+            {frameHeight === 0 && !renderError && (
+              <Skeleton aria-label="E-Mail wird geladen" style={{ padding: "6px 2px" }}>
+                <SkeletonItem size={16} style={{ width: "70%", marginBottom: 10 }} />
+                <SkeletonItem size={12} style={{ width: "95%", marginBottom: 8 }} />
+                <SkeletonItem size={12} style={{ width: "88%", marginBottom: 8 }} />
+                <SkeletonItem size={12} style={{ width: "60%" }} />
+              </Skeleton>
+            )}
+            {/* No allow-scripts (and never add it: together with allow-same-origin the mail
+                would run with the app's privileges). No popup flags: links are routed through
+                the app in prepareFrame. */}
+            <iframe
+              ref={iframeRef}
+              title={`E-Mail von ${message.fromName}: ${message.subject}`}
+              className="email-iframe"
+              scrolling="no"
+              style={{ height: frameHeight, overflow: "hidden", display: "block" }}
+              sandbox="allow-same-origin"
+              srcDoc={renderedHtml}
+              onLoad={handleFrameLoad}
+            />
           </div>
-        )}
-
-        {renderError && (
-          <MessageBar intent="error">
-            <MessageBarBody>Die E-Mail konnte nicht angezeigt werden: {renderError}</MessageBarBody>
-          </MessageBar>
-        )}
-
-        <div className="email-frame-wrapper">
-          {/* No allow-scripts (and never add it: together with allow-same-origin the mail
-              would run with the app's privileges). No popup flags: links are routed through
-              the app in handleFrameLoad. */}
-          <iframe
-            ref={iframeRef}
-            title={`E-Mail von ${message.fromName}: ${message.subject}`}
-            className="email-iframe"
-            scrolling="no"
-            style={{ height: frameHeight, overflow: "hidden" }}
-            sandbox="allow-same-origin"
-            srcDoc={renderedHtml}
-            onLoad={handleFrameLoad}
-          />
         </div>
       </div>
-    </div>
+      {rawSourceDialog}
+    </>
   );
 }
 
@@ -1782,6 +1884,7 @@ export function MailView({
             key={activeRightTabId}
             tab={composeTabs.find((t) => t.id === activeRightTabId)!}
             accounts={accounts}
+            appTheme={appTheme}
             onChange={onUpdateComposeTab}
             onSent={onComposeSent}
             onSavedDraft={onComposeSent}

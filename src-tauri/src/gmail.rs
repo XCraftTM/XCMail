@@ -225,6 +225,20 @@ impl GmailClient {
         decode_base64url(data)
     }
 
+    /// The complete RFC 822 source of a message as Gmail stores it ("Original anzeigen").
+    pub async fn get_raw_message(&self, account_id: &str, message_id: &str) -> Result<Vec<u8>, String> {
+        let json = self
+            .get_json(
+                account_id,
+                &format!("{GMAIL_ROOT}/messages/{}?format=raw", encode_path(message_id)),
+            )
+            .await?;
+        let raw = json["raw"]
+            .as_str()
+            .ok_or_else(|| "Gmail hat keinen Quelltext geliefert.".to_string())?;
+        decode_base64url(raw)
+    }
+
     /// Sends a message through the media upload endpoint (raw RFC 822 bytes instead of a
     /// base64 string inside JSON), which accepts messages up to 35 MiB. The JSON endpoint
     /// rejects requests above a few MB, although attachments of up to 25 MiB are allowed.
@@ -541,14 +555,31 @@ pub fn build_mime_raw(from_email: &str, from_name: &str, req: &ComposeRequest) -
         req.body_html.clone()
     };
 
+    // Images pasted/dropped into the editor arrive as data: URLs; turn them into inline parts
+    // (cid:) so mail clients that block data: images still show them.
+    let (html, inline_images) = crate::inline_images::extract_inline_images(&html)?;
+
     let alt = MultiPart::alternative()
         .singlepart(SinglePart::plain(req.body_text.clone()))
         .singlepart(SinglePart::html(html));
 
-    let email = if req.attachment_paths.is_empty() {
-        builder.multipart(alt).map_err(|e| e.to_string())?
+    // multipart/related { alternative { text, html }, inline images... }
+    let body = if inline_images.is_empty() {
+        alt
     } else {
-        let mut mixed = MultiPart::mixed().multipart(alt);
+        let mut related = MultiPart::related().multipart(alt);
+        for img in inline_images {
+            let ct = lettre::message::header::ContentType::parse(&img.content_type)
+                .map_err(|e| format!("Ungültiger Bildtyp {}: {e}", img.content_type))?;
+            related = related.singlepart(Attachment::new_inline_with_name(img.content_id, img.file_name).body(img.bytes, ct));
+        }
+        related
+    };
+
+    let email = if req.attachment_paths.is_empty() {
+        builder.multipart(body).map_err(|e| e.to_string())?
+    } else {
+        let mut mixed = MultiPart::mixed().multipart(body);
         let mut total: u64 = 0;
         for p in &req.attachment_paths {
             let path = Path::new(p);

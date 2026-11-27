@@ -41,12 +41,36 @@ impl AppPaths {
 /// File types "Bild speichern unter…" may write.
 const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp", "bmp", "svg"];
 
+/// File types "Als .eml speichern" may write.
+const EML_EXTENSIONS: &[&str] = &["eml", "txt"];
+
 impl AppPaths {
     /// Checks the target of "Bild speichern unter…". The path comes from the frontend, so it
     /// is only accepted if it looks like what a save dialog returns: an absolute local path
     /// with an image extension, in an existing folder outside XCMail's data directory
     /// (tokens, database, settings). Returns the path to write to.
     pub fn check_image_save_path(&self, target: &str) -> Result<PathBuf, String> {
+        self.check_save_path(
+            target,
+            IMAGE_EXTENSIONS,
+            "Bilder können nur als PNG, JPG, GIF, WebP, BMP oder SVG gespeichert werden.",
+        )
+    }
+
+    /// Checks the target of "Als .eml speichern" (raw source of a mail) with the same rules
+    /// as `check_image_save_path`, but for `.eml` / `.txt` files.
+    pub fn check_eml_save_path(&self, target: &str) -> Result<PathBuf, String> {
+        self.check_save_path(
+            target,
+            EML_EXTENSIONS,
+            "Der Quelltext kann nur als .eml- oder .txt-Datei gespeichert werden.",
+        )
+    }
+
+    /// Shared rules for a path returned by a save dialog: absolute local path with one of
+    /// `extensions` (lowercase), existing parent folder outside the data directory, no NTFS
+    /// stream, and the target is neither a folder nor a link into the data directory.
+    fn check_save_path(&self, target: &str, extensions: &[&str], ext_error: &str) -> Result<PathBuf, String> {
         let path = Path::new(target);
         check_local_absolute(path)?;
         let file_name = path
@@ -62,8 +86,8 @@ impl AppPaths {
             .and_then(|e| e.to_str())
             .map(|e| e.to_ascii_lowercase())
             .unwrap_or_default();
-        if !IMAGE_EXTENSIONS.contains(&ext.as_str()) {
-            return Err("Bilder können nur als PNG, JPG, GIF, WebP, BMP oder SVG gespeichert werden.".to_string());
+        if !extensions.contains(&ext.as_str()) {
+            return Err(ext_error.to_string());
         }
         let parent = path.parent().ok_or_else(|| "Ungültiger Zielordner.".to_string())?;
         let parent = fs::canonicalize(parent).map_err(|e| format!("Zielordner nicht gefunden: {e}"))?;
@@ -183,6 +207,47 @@ mod tests {
             assert!(paths.check_image_save_path(r"C:x.png").is_err());
             assert!(paths
                 .check_image_save_path(&format!("{}:stream.png", s(&outside.join("a.txt"))))
+                .is_err());
+        }
+
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn eml_save_path_rules() {
+        let (paths, base) = temp_paths();
+        let outside = base.join("outside");
+
+        let ok = paths.check_eml_save_path(&s(&outside.join("Rechnung März.EML"))).unwrap();
+        assert_eq!(ok.file_name().unwrap(), "Rechnung März.EML");
+        assert!(paths.check_eml_save_path(&s(&outside.join("quelltext.txt"))).is_ok());
+        // Overwriting an existing file is fine (the save dialog already asked).
+        fs::write(outside.join("alt.eml"), b"x").unwrap();
+        assert!(paths.check_eml_save_path(&s(&outside.join("alt.eml"))).is_ok());
+
+        // Wrong type, relative, data directory, '..', missing folder, directory as target
+        assert!(paths.check_eml_save_path(&s(&outside.join("x.png"))).is_err());
+        assert!(paths.check_eml_save_path(&s(&outside.join("x.eml.exe"))).is_err());
+        assert!(paths.check_eml_save_path(&s(&outside.join("noext"))).is_err());
+        assert!(paths.check_eml_save_path("mail.eml").is_err());
+        assert!(paths.check_eml_save_path(&s(&paths.root.join("x.eml"))).is_err());
+        assert!(paths.check_eml_save_path(&s(&paths.tokens_dir.join("x.txt"))).is_err());
+        assert!(paths.check_eml_save_path(&s(&paths.attachments_dir.join("x.eml"))).is_err());
+        assert!(paths
+            .check_eml_save_path(&s(&outside.join("..").join("data").join("x.eml")))
+            .is_err());
+        assert!(paths.check_eml_save_path(&s(&outside.join("fehlt").join("x.eml"))).is_err());
+        fs::create_dir_all(outside.join("ordner.eml")).unwrap();
+        assert!(paths.check_eml_save_path(&s(&outside.join("ordner.eml"))).is_err());
+
+        #[cfg(windows)]
+        {
+            assert!(paths.check_eml_save_path(r"\\server\share\x.eml").is_err());
+            assert!(paths.check_eml_save_path(r"\\?\C:\x.eml").is_err());
+            assert!(paths.check_eml_save_path(r"\\.\C:\x.eml").is_err());
+            assert!(paths.check_eml_save_path(r"C:x.eml").is_err());
+            assert!(paths
+                .check_eml_save_path(&format!("{}:stream.eml", s(&outside.join("a.txt"))))
                 .is_err());
         }
 

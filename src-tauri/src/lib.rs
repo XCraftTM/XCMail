@@ -5,6 +5,7 @@ pub mod dpapi;
 pub mod gmail;
 pub mod html_sanitize;
 pub mod img_bg;
+pub mod inline_images;
 pub mod models;
 pub mod oauth;
 pub mod paths;
@@ -433,10 +434,72 @@ async fn send_mail(state: State<'_, AppState>, request: ComposeRequest) -> Resul
     let account = db_call(&state.db, move |db| db.get_account(&acc_id))
         .await?
         .ok_or_else(|| "Account nicht gefunden".to_string())?;
-    state
+    let id = state
         .gmail
         .send_message(&account.email, &account.display_name, &request)
-        .await
+        .await?;
+    // Copies of dropped files are no longer needed once the mail is sent.
+    remove_staged_attachments(&state, &request.attachment_paths);
+    Ok(id)
+}
+
+const MAX_STAGED_ATTACHMENT_BYTES: usize = 25 * 1024 * 1024;
+
+fn outgoing_dir(state: &AppState) -> std::path::PathBuf {
+    state.paths.attachments_dir.join("outgoing")
+}
+
+/// Stores a file the user dragged into the compose window and returns its path; afterwards
+/// it is attached like a file picked in the dialog. HTML5 drag & drop only gives the page the
+/// file's content (no path), which arrives here as the raw IPC body; the file name comes in
+/// the `X-File-Name` header (URI-encoded). Each file gets its own folder so the original
+/// name is kept even when two dropped files share it.
+#[tauri::command]
+async fn stage_attachment(state: State<'_, AppState>, request: tauri::ipc::Request<'_>) -> Result<String, String> {
+    let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else {
+        return Err("Ungültige Anhangsdaten".to_string());
+    };
+    if bytes.len() > MAX_STAGED_ATTACHMENT_BYTES {
+        return Err("Anhänge dürfen höchstens 25 MiB groß sein.".to_string());
+    }
+    let raw_name = request
+        .headers()
+        .get("x-file-name")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("anhang");
+    let decoded: String = url::form_urlencoded::parse(format!("n={raw_name}").as_bytes())
+        .find(|(k, _)| k == "n")
+        .map(|(_, v)| v.into_owned())
+        .unwrap_or_else(|| "anhang".to_string());
+    let file_name = sanitize_file_name(&decoded);
+
+    let dir = outgoing_dir(&state).join(uuid::Uuid::new_v4().simple().to_string());
+    let target = dir.join(&file_name);
+    let data = bytes.clone();
+    let path = target.clone();
+    tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        fs::write(&path, data).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    Ok(target.to_string_lossy().to_string())
+}
+
+/// Deletes staged copies (only files inside the outgoing folder, never the user's own files).
+fn remove_staged_attachments(state: &AppState, paths: &[String]) {
+    let Ok(outgoing) = outgoing_dir(state).canonicalize() else { return };
+    for p in paths {
+        let Ok(file) = std::path::Path::new(p).canonicalize() else { continue };
+        if file.starts_with(&outgoing) {
+            let _ = fs::remove_file(&file);
+            if let Some(parent) = file.parent() {
+                if parent != outgoing {
+                    let _ = fs::remove_dir(parent);
+                }
+            }
+        }
+    }
 }
 
 #[tauri::command]
@@ -595,6 +658,76 @@ async fn save_image_from_src(state: State<'_, AppState>, src: String, target_pat
     };
 
     tokio::fs::write(&target, bytes).await.map_err(|e| e.to_string())
+}
+
+/// How much of a raw source "Original anzeigen" shows. Attachments make sources huge; the
+/// full source can still be saved with "Als .eml speichern".
+const MAX_RAW_SOURCE_DISPLAY_BYTES: usize = 2 * 1024 * 1024;
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RawMessageResult {
+    source: String,
+    /// Size of the complete raw source in bytes.
+    total_bytes: usize,
+    /// True when `source` is only the beginning of the source.
+    truncated: bool,
+}
+
+/// The first `max_bytes` of `text` at most, cut after the last complete line when there is
+/// one (otherwise at a char boundary).
+fn truncate_at_line(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = max_bytes;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let head = &text[..end];
+    match head.rfind('\n') {
+        Some(i) => &head[..=i],
+        None => head,
+    }
+}
+
+/// "Original anzeigen": the raw RFC 822 source of a message as text. MIME-encoded parts
+/// stay encoded; sources above MAX_RAW_SOURCE_DISPLAY_BYTES are cut.
+#[tauri::command]
+async fn get_raw_message(
+    state: State<'_, AppState>,
+    account_id: String,
+    message_id: String,
+) -> Result<RawMessageResult, String> {
+    let bytes = state.gmail.get_raw_message(&account_id, &message_id).await?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let text = String::from_utf8_lossy(&bytes);
+        let shown = truncate_at_line(&text, MAX_RAW_SOURCE_DISPLAY_BYTES);
+        RawMessageResult {
+            truncated: shown.len() < text.len(),
+            source: shown.to_string(),
+            total_bytes: bytes.len(),
+        }
+    })
+    .await
+    .map_err(|e| format!("Quelltext konnte nicht verarbeitet werden: {e}"))
+}
+
+/// "Als .eml speichern": writes the complete raw source to the path picked in the save
+/// dialog. The path is checked by `AppPaths::check_eml_save_path`.
+#[tauri::command]
+async fn save_raw_message(
+    state: State<'_, AppState>,
+    account_id: String,
+    message_id: String,
+    target_path: String,
+) -> Result<(), String> {
+    let target = state.paths.check_eml_save_path(&target_path)?;
+    let bytes = state.gmail.get_raw_message(&account_id, &message_id).await?;
+    tokio::fs::write(&target, bytes).await.map_err(|e| e.to_string())?;
+    // Opening the .eml in a mail program shows its attachments: treat them as downloaded.
+    mark_as_downloaded_from_internet(&target);
+    Ok(())
 }
 
 #[tauri::command]
@@ -1033,6 +1166,9 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_notification::init())
+        // Clipboard access for the editor's context menu ("Einfügen"): the browser API needs a
+        // permission WebView2 doesn't reliably grant.
+        .plugin(tauri_plugin_clipboard_manager::init())
         .manage(app_state)
         .setup(|app| {
             // System Tray
@@ -1125,6 +1261,9 @@ pub fn run() {
             download_and_open_attachment,
             open_external_url,
             save_image_from_src,
+            get_raw_message,
+            save_raw_message,
+            stage_attachment,
             list_calendars,
             set_calendar_visibility,
             sync_calendar_now,
@@ -1187,6 +1326,25 @@ mod tests {
         assert!(!is_dangerous_file("Rechnung.pdf"));
         assert!(!is_dangerous_file("foto.jpg"));
         assert!(!is_dangerous_file("README"));
+    }
+
+    #[test]
+    fn raw_source_is_truncated_at_a_line_end() {
+        // Short enough: unchanged.
+        assert_eq!(truncate_at_line("a\r\nb", 10), "a\r\nb");
+        assert_eq!(truncate_at_line("abc", 3), "abc");
+        // Cut after the last complete line inside the limit (CRLF kept intact).
+        assert_eq!(truncate_at_line("Subject: x\r\nFrom: y\r\nTo: z\r\n", 24), "Subject: x\r\nFrom: y\r\n");
+        // No line end inside the limit: cut at a char boundary, never inside "ä" (2 bytes).
+        assert_eq!(truncate_at_line("abä", 3), "ab");
+        assert_eq!(truncate_at_line("abäc", 4), "abä");
+        // Larger input: result stays within the limit and is a prefix.
+        let big = "Zeile mit Umlaut ü\r\n".repeat(200_000);
+        let cut = truncate_at_line(&big, MAX_RAW_SOURCE_DISPLAY_BYTES);
+        assert!(cut.len() <= MAX_RAW_SOURCE_DISPLAY_BYTES);
+        assert!(cut.len() > MAX_RAW_SOURCE_DISPLAY_BYTES - 100);
+        assert!(cut.ends_with("\r\n"));
+        assert!(big.starts_with(cut));
     }
 
     fn test_db() -> (Database, std::path::PathBuf) {
@@ -1296,6 +1454,30 @@ mod tests {
         assert!(left.contains(&"othercal".to_string()), "other calendars stay");
 
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn pasted_images_are_sent_as_inline_mime_parts() {
+        let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
+        let req = ComposeRequest {
+            account_id: "a1".into(),
+            to: "bob@example.com".into(),
+            cc: None,
+            bcc: None,
+            subject: "Bild".into(),
+            body_text: "Siehe Bild".into(),
+            body_html: format!(r#"<p>Siehe Bild</p><img src="data:image/png;base64,{png}">"#),
+            attachment_paths: vec![],
+            in_reply_to: None,
+            references: None,
+            thread_id: None,
+        };
+        let raw = String::from_utf8(gmail::build_mime_raw("alice@example.com", "Alice", &req).unwrap()).unwrap();
+        assert!(raw.contains("multipart/related"), "images need a related container");
+        assert!(raw.contains("multipart/alternative"));
+        assert!(raw.contains("Content-ID: <xcmail-img-1@xcmail>"));
+        assert!(raw.contains("image/png"));
+        assert!(!raw.contains("data:image/png"), "no data: URL may remain in the HTML");
     }
 
     #[test]

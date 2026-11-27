@@ -181,6 +181,15 @@ export interface SyncResult {
   error: string | null;
 }
 
+export interface RawMessageResult {
+  /** Raw RFC 822 source as text (MIME parts stay encoded); only the beginning if truncated. */
+  source: string;
+  /** Size of the complete raw source in bytes. */
+  totalBytes: number;
+  /** True when the source was larger than 2 MiB and only its first 2 MiB are in `source`. */
+  truncated: boolean;
+}
+
 export const api = {
   getConfigStatus: () => invoke<ConfigStatus>("get_config_status"),
   importClientConfig: (path: string) => invoke<void>("import_client_config", { path }),
@@ -223,6 +232,12 @@ export const api = {
     invoke<string>("download_and_open_attachment", { accountId, messageId, attachmentId, fileName, allowDangerous }),
   openExternalUrl: (url: string) => invoke<void>("open_external_url", { url }),
   saveImageFromSrc: (src: string, targetPath: string) => invoke<void>("save_image_from_src", { src, targetPath }),
+  /** Raw source of a message ("Original anzeigen"), cut to 2 MiB for display. */
+  getRawMessage: (accountId: string, messageId: string) =>
+    invoke<RawMessageResult>("get_raw_message", { accountId, messageId }),
+  /** Writes the complete raw source to a .eml/.txt path picked in a save dialog. */
+  saveRawMessage: (accountId: string, messageId: string, targetPath: string) =>
+    invoke<void>("save_raw_message", { accountId, messageId, targetPath }),
   listCalendars: (accountId: string | null) => invoke<CalendarInfo[]>("list_calendars", { accountId }),
   setCalendarVisibility: (accountId: string, calendarId: string, isVisible: boolean) =>
     invoke<void>("set_calendar_visibility", { accountId, calendarId, isVisible }),
