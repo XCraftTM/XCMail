@@ -23,7 +23,13 @@ pub struct GoogleAuth {
     token_store: TokenStore,
     db: Arc<Database>,
     refresh_lock: Mutex<()>,
+    /// Access tokens in memory (account id -> token, expiry), so API calls don't read and
+    /// DPAPI-decrypt the token file every time. The file stays the source of truth.
+    access_cache: std::sync::Mutex<HashMap<String, (String, i64)>>,
 }
+
+/// Tokens are treated as expired this many seconds early.
+const TOKEN_EXPIRY_MARGIN_SECS: i64 = 120;
 
 impl GoogleAuth {
     pub fn new(http: Client, paths: AppPaths, db: Arc<Database>) -> Self {
@@ -34,6 +40,7 @@ impl GoogleAuth {
             token_store,
             db,
             refresh_lock: Mutex::new(()),
+            access_cache: std::sync::Mutex::new(HashMap::new()),
         }
     }
 
@@ -168,6 +175,7 @@ impl GoogleAuth {
             scopes: granted_scopes.clone(),
         };
         self.token_store.save(&token)?;
+        self.cache_token(&token.account_id, &token.access_token, token.expires_at_unix);
 
         let existing = self.db.list_accounts()?;
         let is_default = existing.is_empty() || existing.iter().any(|a| a.id == sub && a.is_default);
@@ -185,20 +193,36 @@ impl GoogleAuth {
         Ok(account)
     }
 
+    fn cached_token(&self, account_id: &str) -> Option<String> {
+        let cache = self.access_cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache
+            .get(account_id)
+            .filter(|(_, exp)| *exp > chrono::Utc::now().timestamp() + TOKEN_EXPIRY_MARGIN_SECS)
+            .map(|(tok, _)| tok.clone())
+    }
+
+    fn cache_token(&self, account_id: &str, access_token: &str, expires_at_unix: i64) {
+        let mut cache = self.access_cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache.insert(account_id.to_string(), (access_token.to_string(), expires_at_unix));
+    }
+
     pub async fn get_valid_access_token(&self, account_id: &str) -> Result<String, String> {
-        if let Some(tok) = self.token_store.load(account_id)? {
-            if tok.expires_at_unix > chrono::Utc::now().timestamp() + 120 {
-                return Ok(tok.access_token);
-            }
+        if let Some(tok) = self.cached_token(account_id) {
+            return Ok(tok);
         }
 
         let _guard = self.refresh_lock.lock().await;
+        // Another caller may have refreshed (and cached) the token while we waited.
+        if let Some(tok) = self.cached_token(account_id) {
+            return Ok(tok);
+        }
         let stored = self
             .token_store
             .load(account_id)?
             .ok_or_else(|| "Kein gültiges Token gefunden. Bitte Konto erneut verbinden.".to_string())?;
 
-        if stored.expires_at_unix > chrono::Utc::now().timestamp() + 120 {
+        if stored.expires_at_unix > chrono::Utc::now().timestamp() + TOKEN_EXPIRY_MARGIN_SECS {
+            self.cache_token(account_id, &stored.access_token, stored.expires_at_unix);
             return Ok(stored.access_token);
         }
 
@@ -242,10 +266,15 @@ impl GoogleAuth {
                 .unwrap_or(stored.scopes),
         };
         self.token_store.save(&updated)?;
+        self.cache_token(account_id, &access_token, updated.expires_at_unix);
         Ok(access_token)
     }
 
     pub fn disconnect_account(&self, account_id: &str) -> Result<(), String> {
+        self.access_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(account_id);
         self.token_store.delete(account_id);
         self.db.delete_account(account_id)
     }

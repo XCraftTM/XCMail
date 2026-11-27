@@ -1,15 +1,24 @@
 use crate::models::*;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use std::path::PathBuf;
 use std::sync::Mutex;
 
+/// Schema version stored in `PRAGMA user_version`; see `migrate`.
+const SCHEMA_VERSION: i64 = 1;
+
 pub struct Database {
+    /// Connection for all writes (and the few reads that must happen inside a write).
     conn: Mutex<Connection>,
+    /// Separate read-only connection. In WAL mode readers don't wait for the writer, so the
+    /// UI's list/count queries keep working while a sync holds a large write transaction.
+    read: Mutex<Connection>,
 }
 
 impl Database {
     pub fn open(path: &PathBuf) -> Result<Self, String> {
         let conn = Connection::open(path).map_err(|e| e.to_string())?;
+        conn.busy_timeout(std::time::Duration::from_secs(10))
+            .map_err(|e| e.to_string())?;
         conn.execute_batch(
             "
             PRAGMA journal_mode = WAL;
@@ -148,18 +157,29 @@ impl Database {
         )
         .map_err(|e| e.to_string())?;
 
-        // Safe schema migration for existing DBs created before CID inline support
-        let _ = conn.execute("ALTER TABLE attachments ADD COLUMN content_id TEXT", []);
-        let _ = conn.execute("ALTER TABLE attachments ADD COLUMN is_inline INTEGER NOT NULL DEFAULT 0", []);
+        migrate(&conn)?;
+
+        let read = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_URI,
+        )
+        .map_err(|e| e.to_string())?;
+        read.busy_timeout(std::time::Duration::from_secs(10))
+            .map_err(|e| e.to_string())?;
 
         Ok(Self {
             conn: Mutex::new(conn),
+            read: Mutex::new(read),
         })
+    }
+
+    fn reader(&self) -> Result<std::sync::MutexGuard<'_, Connection>, String> {
+        self.read.lock().map_err(|e| e.to_string())
     }
 
     // ---- Accounts ----
     pub fn list_accounts(&self) -> Result<Vec<Account>, String> {
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let conn = self.reader()?;
         let mut stmt = conn
             .prepare(
                 "SELECT a.id, a.email, a.display_name, a.avatar_url, a.granted_scopes, a.is_default,
@@ -230,10 +250,8 @@ impl Database {
 
     pub fn delete_account(&self, account_id: &str) -> Result<(), String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        conn.execute("DELETE FROM messages_fts WHERE account_id = ?1", params![account_id])
-            .map_err(|e| e.to_string())?;
-        conn.execute("DELETE FROM contacts_fts WHERE account_id = ?1", params![account_id])
-            .map_err(|e| e.to_string())?;
+        // Messages and contacts go by ON DELETE CASCADE; their FTS rows by the
+        // AFTER DELETE triggers (see `migrate`).
         conn.execute("DELETE FROM accounts WHERE id = ?1", params![account_id])
             .map_err(|e| e.to_string())?;
         Ok(())
@@ -241,7 +259,7 @@ impl Database {
 
     // ---- Sync state ----
     pub fn get_sync_cursor(&self, account_id: &str, service: &str) -> Result<Option<String>, String> {
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let conn = self.reader()?;
         conn.query_row(
             "SELECT cursor FROM sync_states WHERE account_id = ?1 AND service = ?2",
             params![account_id, service],
@@ -275,7 +293,12 @@ impl Database {
 
         for msg in messages {
             let labels_json = serde_json::to_string(&msg.label_ids).unwrap_or_else(|_| "[]".into());
-            tx.execute(
+            let old_fts_rowid: Option<i64> = tx
+                .prepare_cached("SELECT fts_rowid FROM messages WHERE account_id = ?1 AND id = ?2")
+                .and_then(|mut st| st.query_row(params![msg.account_id, msg.id], |r| r.get(0)).optional())
+                .map_err(|e| e.to_string())?
+                .flatten();
+            tx.prepare_cached(
                 "INSERT INTO messages (
                     account_id, id, thread_id, from_raw, from_name, from_email, to_raw, cc_raw,
                     subject, snippet, body_text, body_html, date_unix_ms, is_unread, is_starred,
@@ -298,7 +321,8 @@ impl Database {
                     has_attachments = excluded.has_attachments,
                     label_ids_json = excluded.label_ids_json,
                     message_id_header = excluded.message_id_header",
-                params![
+            )
+            .and_then(|mut st| st.execute(params![
                     msg.account_id,
                     msg.id,
                     msg.thread_id,
@@ -317,35 +341,31 @@ impl Database {
                     if msg.has_attachments { 1 } else { 0 },
                     labels_json,
                     msg.message_id_header
-                ],
-            )
+                ]))
             .map_err(|e| e.to_string())?;
 
-            tx.execute(
-                "DELETE FROM message_labels WHERE account_id = ?1 AND message_id = ?2",
-                params![msg.account_id, msg.id],
-            )
-            .map_err(|e| e.to_string())?;
+            tx.prepare_cached("DELETE FROM message_labels WHERE account_id = ?1 AND message_id = ?2")
+                .and_then(|mut st| st.execute(params![msg.account_id, msg.id]))
+                .map_err(|e| e.to_string())?;
 
             for label in &msg.label_ids {
-                tx.execute(
+                tx.prepare_cached(
                     "INSERT OR IGNORE INTO message_labels (account_id, message_id, label_id) VALUES (?1, ?2, ?3)",
-                    params![msg.account_id, msg.id, label],
                 )
+                .and_then(|mut st| st.execute(params![msg.account_id, msg.id, label]))
                 .map_err(|e| e.to_string())?;
             }
 
-            tx.execute(
-                "DELETE FROM attachments WHERE account_id = ?1 AND message_id = ?2",
-                params![msg.account_id, msg.id],
-            )
-            .map_err(|e| e.to_string())?;
+            tx.prepare_cached("DELETE FROM attachments WHERE account_id = ?1 AND message_id = ?2")
+                .and_then(|mut st| st.execute(params![msg.account_id, msg.id]))
+                .map_err(|e| e.to_string())?;
 
             for att in &msg.attachments {
-                tx.execute(
+                tx.prepare_cached(
                     "INSERT INTO attachments (account_id, message_id, id, file_name, mime_type, size_bytes, content_id, is_inline)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                    params![
+                )
+                .and_then(|mut st| st.execute(params![
                         msg.account_id,
                         msg.id,
                         att.id,
@@ -354,30 +374,39 @@ impl Database {
                         att.size_bytes,
                         att.content_id,
                         if att.is_inline { 1 } else { 0 }
-                    ],
-                )
+                    ]))
                 .map_err(|e| e.to_string())?;
             }
 
-            tx.execute(
-                "DELETE FROM messages_fts WHERE account_id = ?1 AND message_id = ?2",
-                params![msg.account_id, msg.id],
+            // The FTS row is found by its rowid (stored in messages.fts_rowid), not by the
+            // UNINDEXED account_id/message_id columns, which would scan the whole index.
+            if let Some(rowid) = old_fts_rowid {
+                tx.prepare_cached("DELETE FROM messages_fts WHERE rowid = ?1")
+                    .and_then(|mut st| st.execute(params![rowid]))
+                    .map_err(|e| e.to_string())?;
+            }
+            tx.prepare_cached(
+                "INSERT INTO messages_fts (rowid, account_id, message_id, subject, from_raw, to_raw, body_text)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             )
-            .map_err(|e| e.to_string())?;
-
-            tx.execute(
-                "INSERT INTO messages_fts (account_id, message_id, subject, from_raw, to_raw, body_text)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![
+            .and_then(|mut st| {
+                st.execute(params![
+                    old_fts_rowid,
                     msg.account_id,
                     msg.id,
                     msg.subject,
                     msg.from_raw,
                     msg.to_raw,
                     msg.body_text
-                ],
-            )
+                ])
+            })
             .map_err(|e| e.to_string())?;
+            if old_fts_rowid.is_none() {
+                let rowid = tx.last_insert_rowid();
+                tx.prepare_cached("UPDATE messages SET fts_rowid = ?1 WHERE account_id = ?2 AND id = ?3")
+                    .and_then(|mut st| st.execute(params![rowid, msg.account_id, msg.id]))
+                    .map_err(|e| e.to_string())?;
+            }
         }
 
         tx.commit().map_err(|e| e.to_string())?;
@@ -386,11 +415,7 @@ impl Database {
 
     pub fn delete_message(&self, account_id: &str, message_id: &str) -> Result<(), String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        conn.execute(
-            "DELETE FROM messages_fts WHERE account_id = ?1 AND message_id = ?2",
-            params![account_id, message_id],
-        )
-        .map_err(|e| e.to_string())?;
+        // The FTS row is removed by the messages_fts_ad trigger.
         conn.execute(
             "DELETE FROM messages WHERE account_id = ?1 AND id = ?2",
             params![account_id, message_id],
@@ -400,7 +425,7 @@ impl Database {
     }
 
     pub fn message_exists(&self, account_id: &str, message_id: &str) -> Result<bool, String> {
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let conn = self.reader()?;
         conn.query_row(
             "SELECT 1 FROM messages WHERE account_id = ?1 AND id = ?2",
             params![account_id, message_id],
@@ -471,7 +496,7 @@ impl Database {
     }
 
     pub fn get_folder_counts(&self, account_id: Option<&str>) -> Result<FolderCounts, String> {
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let conn = self.reader()?;
 
         let count_for = |label: &str, acc: Option<&str>, unread_only: bool| -> Result<i64, String> {
             let unread_clause = if unread_only { "AND m.is_unread = 1" } else { "" };
@@ -516,7 +541,7 @@ impl Database {
         search_query: Option<&str>,
         limit: i64,
     ) -> Result<Vec<MailThreadSummary>, String> {
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let conn = self.reader()?;
         let is_unified = folder == "ALL_INBOXES" || account_id.is_none();
 
         let (label_filter_sql, label_param): (&str, Option<&str>) = match folder {
@@ -560,7 +585,9 @@ impl Database {
 
         let sql = format!(
             "WITH filtered AS (
-                SELECT m.*, a.email AS account_email
+                SELECT m.thread_id, m.account_id, m.id, m.from_name, m.from_email, m.subject,
+                       m.snippet, m.date_unix_ms, m.is_unread, m.is_starred, m.has_attachments,
+                       a.email AS account_email
                 FROM messages m
                 INNER JOIN accounts a ON a.id = m.account_id
                 {join_label}
@@ -643,7 +670,7 @@ impl Database {
     }
 
     pub fn get_thread_messages(&self, account_id: &str, thread_id: &str) -> Result<Vec<MailMessage>, String> {
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let conn = self.reader()?;
         let mut stmt = conn
             .prepare(
                 "SELECT id, thread_id, account_id, from_raw, from_name, from_email, to_raw, cc_raw,
@@ -712,7 +739,7 @@ impl Database {
     }
 
     pub fn get_message(&self, account_id: &str, message_id: &str) -> Result<Option<MailMessage>, String> {
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let conn = self.reader()?;
         let mut stmt = conn
             .prepare(
                 "SELECT id, thread_id, account_id, from_raw, from_name, from_email, to_raw, cc_raw,
@@ -810,7 +837,7 @@ impl Database {
     }
 
     pub fn list_calendars(&self, account_id: Option<&str>) -> Result<Vec<CalendarInfo>, String> {
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let conn = self.reader()?;
         let mut list = Vec::new();
         if let Some(acc) = account_id {
             let mut stmt = conn
@@ -951,7 +978,7 @@ impl Database {
     }
 
     pub fn list_events(&self, account_id: Option<&str>, start_ms: i64, end_ms: i64) -> Result<Vec<CalendarEvent>, String> {
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let conn = self.reader()?;
         let mut list = Vec::new();
         if let Some(acc) = account_id {
             let mut stmt = conn
@@ -1002,6 +1029,11 @@ impl Database {
         let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
         let tx = conn.transaction().map_err(|e| e.to_string())?;
         for c in contacts {
+            let old_fts_rowid: Option<i64> = tx
+                .prepare_cached("SELECT fts_rowid FROM contacts WHERE account_id = ?1 AND resource_name = ?2")
+                .and_then(|mut st| st.query_row(params![c.account_id, c.resource_name], |r| r.get(0)).optional())
+                .map_err(|e| e.to_string())?
+                .flatten();
             let emails_json = serde_json::to_string(&c.emails).unwrap_or_else(|_| "[]".into());
             let phones_json = serde_json::to_string(&c.phones).unwrap_or_else(|_| "[]".into());
             tx.execute(
@@ -1030,24 +1062,32 @@ impl Database {
             )
             .map_err(|e| e.to_string())?;
 
-            tx.execute(
-                "DELETE FROM contacts_fts WHERE account_id = ?1 AND resource_name = ?2",
-                params![c.account_id, c.resource_name],
+            if let Some(rowid) = old_fts_rowid {
+                tx.prepare_cached("DELETE FROM contacts_fts WHERE rowid = ?1")
+                    .and_then(|mut st| st.execute(params![rowid]))
+                    .map_err(|e| e.to_string())?;
+            }
+            tx.prepare_cached(
+                "INSERT INTO contacts_fts (rowid, account_id, resource_name, display_name, primary_email, organization)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             )
-            .map_err(|e| e.to_string())?;
-
-            tx.execute(
-                "INSERT INTO contacts_fts (account_id, resource_name, display_name, primary_email, organization)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![
+            .and_then(|mut st| {
+                st.execute(params![
+                    old_fts_rowid,
                     c.account_id,
                     c.resource_name,
                     c.display_name,
                     c.primary_email,
                     c.organization
-                ],
-            )
+                ])
+            })
             .map_err(|e| e.to_string())?;
+            if old_fts_rowid.is_none() {
+                let rowid = tx.last_insert_rowid();
+                tx.prepare_cached("UPDATE contacts SET fts_rowid = ?1 WHERE account_id = ?2 AND resource_name = ?3")
+                    .and_then(|mut st| st.execute(params![rowid, c.account_id, c.resource_name]))
+                    .map_err(|e| e.to_string())?;
+            }
         }
         tx.commit().map_err(|e| e.to_string())?;
         Ok(())
@@ -1056,11 +1096,7 @@ impl Database {
     pub fn delete_contacts(&self, account_id: &str, resource_names: &[String]) -> Result<(), String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         for res in resource_names {
-            conn.execute(
-                "DELETE FROM contacts_fts WHERE account_id = ?1 AND resource_name = ?2",
-                params![account_id, res],
-            )
-            .map_err(|e| e.to_string())?;
+            // The FTS row is removed by the contacts_fts_ad trigger.
             conn.execute(
                 "DELETE FROM contacts WHERE account_id = ?1 AND resource_name = ?2",
                 params![account_id, res],
@@ -1071,7 +1107,7 @@ impl Database {
     }
 
     pub fn search_contacts(&self, account_id: &str, query: Option<&str>, limit: i64) -> Result<Vec<Contact>, String> {
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let conn = self.reader()?;
         let fts = query.map(build_fts_query).filter(|q| !q.is_empty());
 
         let mut list = Vec::new();
@@ -1108,6 +1144,120 @@ impl Database {
             }
         }
         Ok(list)
+    }
+}
+
+fn has_column(conn: &Connection, table: &str, column: &str) -> Result<bool, String> {
+    let mut stmt = conn
+        .prepare(&format!("PRAGMA table_info({table})"))
+        .map_err(|e| e.to_string())?;
+    let names = stmt
+        .query_map([], |r| r.get::<_, String>(1))
+        .map_err(|e| e.to_string())?;
+    for n in names {
+        if n.map_err(|e| e.to_string())? == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Brings an existing database up to `SCHEMA_VERSION`, one step per version, each in its
+/// own transaction. New databases run through the same steps (on empty tables).
+fn migrate(conn: &Connection) -> Result<(), String> {
+    let version: i64 = conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .map_err(|e| e.to_string())?;
+    if version > SCHEMA_VERSION {
+        return Err(format!(
+            "Die Datenbank stammt von einer neueren XCMail-Version (Schema {version}, erwartet {SCHEMA_VERSION})."
+        ));
+    }
+
+    if version < 1 {
+        // v1: attachment CID columns (formerly added by ALTERs whose errors were ignored) and
+        // FTS rows addressed by rowid. Each message/contact stores the rowid of its FTS row in
+        // fts_rowid, so updates and deletes no longer scan the whole FTS table. AFTER DELETE
+        // triggers keep the index in sync on deletes, including ON DELETE CASCADE.
+        // The FTS tables are rebuilt once from the stored rows.
+        run_in_transaction(conn, 1, |conn| {
+            if !has_column(conn, "attachments", "content_id")? {
+                conn.execute("ALTER TABLE attachments ADD COLUMN content_id TEXT", [])
+                    .map_err(|e| e.to_string())?;
+            }
+            if !has_column(conn, "attachments", "is_inline")? {
+                conn.execute("ALTER TABLE attachments ADD COLUMN is_inline INTEGER NOT NULL DEFAULT 0", [])
+                    .map_err(|e| e.to_string())?;
+            }
+            if !has_column(conn, "messages", "fts_rowid")? {
+                conn.execute("ALTER TABLE messages ADD COLUMN fts_rowid INTEGER", [])
+                    .map_err(|e| e.to_string())?;
+            }
+            if !has_column(conn, "contacts", "fts_rowid")? {
+                conn.execute("ALTER TABLE contacts ADD COLUMN fts_rowid INTEGER", [])
+                    .map_err(|e| e.to_string())?;
+            }
+            conn.execute_batch(
+                "
+                DROP TABLE IF EXISTS messages_fts;
+                CREATE VIRTUAL TABLE messages_fts USING fts5(
+                    account_id UNINDEXED,
+                    message_id UNINDEXED,
+                    subject,
+                    from_raw,
+                    to_raw,
+                    body_text
+                );
+                UPDATE messages SET fts_rowid = rowid;
+                INSERT INTO messages_fts (rowid, account_id, message_id, subject, from_raw, to_raw, body_text)
+                    SELECT fts_rowid, account_id, id, subject, from_raw, to_raw, body_text FROM messages;
+                DROP TRIGGER IF EXISTS messages_fts_ad;
+                CREATE TRIGGER messages_fts_ad AFTER DELETE ON messages
+                WHEN old.fts_rowid IS NOT NULL BEGIN
+                    DELETE FROM messages_fts WHERE rowid = old.fts_rowid;
+                END;
+
+                DROP TABLE IF EXISTS contacts_fts;
+                CREATE VIRTUAL TABLE contacts_fts USING fts5(
+                    account_id UNINDEXED,
+                    resource_name UNINDEXED,
+                    display_name,
+                    primary_email,
+                    organization
+                );
+                UPDATE contacts SET fts_rowid = rowid;
+                INSERT INTO contacts_fts (rowid, account_id, resource_name, display_name, primary_email, organization)
+                    SELECT fts_rowid, account_id, resource_name, display_name, primary_email, organization FROM contacts;
+                DROP TRIGGER IF EXISTS contacts_fts_ad;
+                CREATE TRIGGER contacts_fts_ad AFTER DELETE ON contacts
+                WHEN old.fts_rowid IS NOT NULL BEGIN
+                    DELETE FROM contacts_fts WHERE rowid = old.fts_rowid;
+                END;
+                ",
+            )
+            .map_err(|e| e.to_string())
+        })?;
+    }
+    Ok(())
+}
+
+/// Runs one migration step and sets `user_version` to `version`, all or nothing.
+fn run_in_transaction(
+    conn: &Connection,
+    version: i64,
+    step: impl FnOnce(&Connection) -> Result<(), String>,
+) -> Result<(), String> {
+    conn.execute_batch("BEGIN IMMEDIATE").map_err(|e| e.to_string())?;
+    let res = step(conn).and_then(|()| {
+        conn.execute_batch(&format!("PRAGMA user_version = {version}"))
+            .map_err(|e| e.to_string())
+    });
+    match res {
+        Ok(()) => conn.execute_batch("COMMIT").map_err(|e| e.to_string()),
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(format!("Datenbank-Migration auf Version {version} fehlgeschlagen: {e}"))
+        }
     }
 }
 
@@ -1198,4 +1348,291 @@ pub fn build_fts_query(raw: &str) -> String {
         .map(|t| format!("\"{}\"*", t))
         .collect::<Vec<_>>()
         .join(" AND ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_db_path() -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("xcmail_db_test_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        (dir.join("xcmail.db"), dir)
+    }
+
+    fn account(id: &str) -> Account {
+        Account {
+            id: id.into(),
+            email: format!("{id}@gmail.com"),
+            display_name: id.into(),
+            avatar_url: None,
+            granted_scopes: "".into(),
+            is_default: false,
+            unread_count: 0,
+        }
+    }
+
+    fn msg(account_id: &str, id: &str, subject: &str, body: &str) -> MailMessage {
+        MailMessage {
+            id: id.into(),
+            thread_id: format!("t_{id}"),
+            account_id: account_id.into(),
+            from_raw: "A <a@x.de>".into(),
+            from_name: "A".into(),
+            from_email: "a@x.de".into(),
+            to_raw: "me@gmail.com".into(),
+            cc_raw: "".into(),
+            subject: subject.into(),
+            snippet: "".into(),
+            body_text: body.into(),
+            body_html: "<p>gross</p>".into(),
+            date_unix_ms: 1_700_000_000_000,
+            is_unread: false,
+            is_starred: false,
+            has_attachments: false,
+            label_ids: vec!["INBOX".into()],
+            message_id_header: None,
+            attachments: vec![],
+        }
+    }
+
+    fn contact(account_id: &str, res: &str, name: &str) -> Contact {
+        Contact {
+            id: res.into(),
+            account_id: account_id.into(),
+            resource_name: res.into(),
+            display_name: name.into(),
+            primary_email: format!("{}@example.com", res.replace('/', "_")),
+            emails: vec![],
+            phones: vec![],
+            organization: "".into(),
+            notes: "".into(),
+            etag: "e".into(),
+        }
+    }
+
+    fn search(db: &Database, account_id: &str, q: &str) -> Vec<String> {
+        db.list_threads(Some(account_id), "ALL", Some(q), 50)
+            .unwrap()
+            .into_iter()
+            .map(|t| t.latest_message_id)
+            .collect()
+    }
+
+    fn count(db: &Database, sql: &str) -> i64 {
+        db.conn.lock().unwrap().query_row(sql, [], |r| r.get(0)).unwrap()
+    }
+
+    #[test]
+    fn fts_follows_upsert_update_and_delete() {
+        let (path, dir) = temp_db_path();
+        let db = Database::open(&path).unwrap();
+        db.upsert_account(&account("u1")).unwrap();
+        db.upsert_messages(&[msg("u1", "m1", "Rechnung", "Ihre Rechnung"), msg("u1", "m2", "Hallo", "Gutschein")])
+            .unwrap();
+        assert_eq!(search(&db, "u1", "Rechnung"), vec!["m1"]);
+        assert_eq!(search(&db, "u1", "Gutschein"), vec!["m2"]);
+
+        // Re-upserting replaces the FTS row instead of adding a second one.
+        db.upsert_messages(&[msg("u1", "m1", "Mahnung", "Zweite Mahnung")]).unwrap();
+        assert!(search(&db, "u1", "Rechnung").is_empty());
+        assert_eq!(search(&db, "u1", "Mahnung"), vec!["m1"]);
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM messages_fts"), 2);
+
+        db.delete_message("u1", "m1").unwrap();
+        assert!(search(&db, "u1", "Mahnung").is_empty());
+        assert_eq!(search(&db, "u1", "Gutschein"), vec!["m2"]);
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM messages_fts"), 1);
+
+        // A later message gets a fresh FTS row and is searchable.
+        db.upsert_messages(&[msg("u1", "m3", "Neu", "Rechnung Nummer drei")]).unwrap();
+        assert_eq!(search(&db, "u1", "Rechnung"), vec!["m3"]);
+
+        // Deleting the account cascades to messages and contacts, and the triggers clean FTS.
+        db.upsert_contacts(&[contact("u1", "people/1", "Erika Muster")]).unwrap();
+        db.delete_account("u1").unwrap();
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM messages_fts"), 0);
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM contacts_fts"), 0);
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn contacts_fts_follows_upsert_and_delete() {
+        let (path, dir) = temp_db_path();
+        let db = Database::open(&path).unwrap();
+        db.upsert_account(&account("u1")).unwrap();
+        db.upsert_contacts(&[contact("u1", "people/1", "Erika Muster"), contact("u1", "people/2", "Max Beispiel")])
+            .unwrap();
+        db.upsert_contacts(&[contact("u1", "people/1", "Erika Neuname")]).unwrap();
+        let names = |q: &str| -> Vec<String> {
+            db.search_contacts("u1", Some(q), 50)
+                .unwrap()
+                .into_iter()
+                .map(|c| c.display_name)
+                .collect()
+        };
+        assert!(names("Muster").is_empty());
+        assert_eq!(names("Neuname"), vec!["Erika Neuname"]);
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM contacts_fts"), 2);
+        db.delete_contacts("u1", &["people/2".to_string()]).unwrap();
+        assert!(names("Max").is_empty());
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM contacts_fts"), 1);
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A database as written by XCMail <= 0.3.0 (user_version 0, FTS rows keyed only by the
+    /// UNINDEXED id columns, attachments without CID columns) is migrated once and stays
+    /// searchable.
+    #[test]
+    fn migrates_v0_database_and_keeps_search_working() {
+        let (path, dir) = temp_db_path();
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                r#"
+                PRAGMA journal_mode = WAL;
+                CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT NOT NULL, display_name TEXT NOT NULL,
+                    avatar_url TEXT, granted_scopes TEXT NOT NULL, is_default INTEGER NOT NULL DEFAULT 0);
+                CREATE TABLE messages (account_id TEXT NOT NULL, id TEXT NOT NULL, thread_id TEXT NOT NULL,
+                    from_raw TEXT NOT NULL, from_name TEXT NOT NULL, from_email TEXT NOT NULL, to_raw TEXT NOT NULL,
+                    cc_raw TEXT NOT NULL, subject TEXT NOT NULL, snippet TEXT NOT NULL, body_text TEXT NOT NULL,
+                    body_html TEXT NOT NULL, date_unix_ms INTEGER NOT NULL, is_unread INTEGER NOT NULL DEFAULT 0,
+                    is_starred INTEGER NOT NULL DEFAULT 0, has_attachments INTEGER NOT NULL DEFAULT 0,
+                    label_ids_json TEXT NOT NULL, message_id_header TEXT, PRIMARY KEY (account_id, id),
+                    FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE CASCADE);
+                CREATE TABLE attachments (account_id TEXT NOT NULL, message_id TEXT NOT NULL, id TEXT NOT NULL,
+                    file_name TEXT NOT NULL, mime_type TEXT NOT NULL, size_bytes INTEGER NOT NULL,
+                    PRIMARY KEY (account_id, message_id, id),
+                    FOREIGN KEY (account_id, message_id) REFERENCES messages(account_id, id) ON DELETE CASCADE);
+                CREATE VIRTUAL TABLE messages_fts USING fts5(account_id UNINDEXED, message_id UNINDEXED,
+                    subject, from_raw, to_raw, body_text);
+                CREATE TABLE contacts (account_id TEXT NOT NULL, resource_name TEXT NOT NULL, id TEXT NOT NULL,
+                    display_name TEXT NOT NULL, primary_email TEXT NOT NULL, emails_json TEXT NOT NULL,
+                    phones_json TEXT NOT NULL, organization TEXT NOT NULL, notes TEXT NOT NULL, etag TEXT NOT NULL,
+                    PRIMARY KEY (account_id, resource_name),
+                    FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE CASCADE);
+                CREATE VIRTUAL TABLE contacts_fts USING fts5(account_id UNINDEXED, resource_name UNINDEXED,
+                    display_name, primary_email, organization);
+
+                INSERT INTO accounts VALUES ('u1', 'u1@gmail.com', 'U1', NULL, '', 1);
+                INSERT INTO messages VALUES ('u1', 'old1', 't1', 'A <a@x.de>', 'A', 'a@x.de', 'me', '',
+                    'Altbestand', '', 'Archivierte Steuerunterlagen', '', 1700000000000, 0, 0, 0, '["INBOX"]', NULL);
+                INSERT INTO messages VALUES ('u1', 'old2', 't2', 'B <b@x.de>', 'B', 'b@x.de', 'me', '',
+                    'Zweite', '', 'Urlaubsfotos', '', 1700000001000, 0, 0, 0, '["INBOX"]', NULL);
+                INSERT INTO messages_fts VALUES ('u1', 'old1', 'Altbestand', 'A <a@x.de>', 'me', 'Archivierte Steuerunterlagen');
+                INSERT INTO messages_fts VALUES ('u1', 'old2', 'Zweite', 'B <b@x.de>', 'me', 'Urlaubsfotos');
+                -- an orphaned row whose message is gone
+                INSERT INTO messages_fts VALUES ('u1', 'gone', 'Weg', '', '', 'Steuerunterlagen');
+                INSERT INTO contacts VALUES ('u1', 'people/1', 'people/1', 'Erika Muster', 'e@x.de', '[]', '[]', '', '', 'e');
+                INSERT INTO contacts_fts VALUES ('u1', 'people/1', 'Erika Muster', 'e@x.de', '');
+                "#,
+            )
+            .unwrap();
+        }
+
+        let db = Database::open(&path).unwrap();
+        assert_eq!(count(&db, "PRAGMA user_version"), SCHEMA_VERSION);
+        // The FTS table was rebuilt from the messages table: one row per message.
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM messages_fts"), 2);
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM messages WHERE fts_rowid IS NULL"), 0);
+        assert_eq!(search(&db, "u1", "Steuerunterlagen"), vec!["old1"]);
+        assert_eq!(search(&db, "u1", "Urlaub"), vec!["old2"]);
+        assert_eq!(db.search_contacts("u1", Some("Erika"), 10).unwrap().len(), 1);
+
+        // Messages from before the migration update and delete cleanly afterwards.
+        db.upsert_messages(&[msg("u1", "old1", "Altbestand", "Neue Steuererklaerung")]).unwrap();
+        assert!(search(&db, "u1", "Steuerunterlagen").is_empty());
+        assert_eq!(search(&db, "u1", "Steuererklaerung"), vec!["old1"]);
+        db.delete_message("u1", "old2").unwrap();
+        assert!(search(&db, "u1", "Urlaub").is_empty());
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM messages_fts"), 1);
+
+        // Attachments got the CID columns.
+        let mut m = msg("u1", "withatt", "Bild", "");
+        m.attachments.push(MailAttachment {
+            id: "a1".into(),
+            message_id: "withatt".into(),
+            account_id: "u1".into(),
+            file_name: "logo.png".into(),
+            mime_type: "image/png".into(),
+            size_bytes: 10,
+            content_id: Some("logo".into()),
+            is_inline: true,
+        });
+        db.upsert_messages(&[m]).unwrap();
+        let stored = db.get_message("u1", "withatt").unwrap().unwrap();
+        assert_eq!(stored.attachments[0].content_id.as_deref(), Some("logo"));
+
+        // Opening again doesn't migrate (or rebuild) a second time.
+        drop(db);
+        let db = Database::open(&path).unwrap();
+        assert_eq!(search(&db, "u1", "Steuererklaerung"), vec!["old1"]);
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM messages_fts"), 2);
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn rejects_database_from_newer_version() {
+        let (path, dir) = temp_db_path();
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch("PRAGMA user_version = 99").unwrap();
+        }
+        assert!(Database::open(&path).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The UI's read queries use their own connection and must not wait for a write
+    /// transaction (e.g. a sync's large upsert) to finish.
+    #[test]
+    fn reads_are_not_blocked_by_an_open_write_transaction() {
+        let (path, dir) = temp_db_path();
+        let db = Database::open(&path).unwrap();
+        db.upsert_account(&account("u1")).unwrap();
+        db.upsert_messages(&[msg("u1", "m1", "Erste", "")]).unwrap();
+
+        let writer = db.conn.lock().unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        writer
+            .execute("UPDATE messages SET subject = 'Geaendert' WHERE id = 'm1'", [])
+            .unwrap();
+
+        // With a single shared connection this call would deadlock on the mutex.
+        let before = db.list_threads(Some("u1"), "ALL_INBOXES", None, 10).unwrap();
+        assert_eq!(before[0].subject, "Erste", "readers see the last committed state");
+        assert_eq!(db.get_folder_counts(Some("u1")).unwrap().starred, 0);
+
+        writer.execute_batch("COMMIT").unwrap();
+        drop(writer);
+        let after = db.list_threads(Some("u1"), "ALL_INBOXES", None, 10).unwrap();
+        assert_eq!(after[0].subject, "Geaendert", "committed writes are visible right away");
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn label_only_update_keeps_body_and_search() {
+        let (path, dir) = temp_db_path();
+        let db = Database::open(&path).unwrap();
+        db.upsert_account(&account("u1")).unwrap();
+        db.upsert_messages(&[msg("u1", "m1", "Betreff", "Inhalt bleibt")]).unwrap();
+        db.update_message_labels("u1", "m1", &["STARRED".to_string(), "UNREAD".to_string()])
+            .unwrap();
+        let m = db.get_message("u1", "m1").unwrap().unwrap();
+        assert!(m.is_starred && m.is_unread);
+        assert_eq!(m.body_text, "Inhalt bleibt");
+        assert_eq!(search(&db, "u1", "Inhalt"), vec!["m1"]);
+        assert!(db.list_threads(Some("u1"), "INBOX", None, 10).unwrap().is_empty());
+        assert_eq!(db.list_threads(Some("u1"), "STARRED", None, 10).unwrap().len(), 1);
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

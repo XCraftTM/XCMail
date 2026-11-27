@@ -285,47 +285,109 @@ impl GmailClient {
     /// 5xx, timeout) are retried once after a short pause. Returns the fetched messages and
     /// the IDs that still failed. Messages that no longer exist (404) count as done, not failed.
     pub async fn fetch_messages(&self, account_id: &str, ids: Vec<String>) -> (Vec<MailMessage>, Vec<String>) {
-        let (mut messages, failed) = self.fetch_messages_once(account_id, ids).await;
-        if failed.is_empty() {
-            return (messages, failed);
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
-        let (retried, still_failed) = self.fetch_messages_once(account_id, failed).await;
-        messages.extend(retried);
-        (messages, still_failed)
+        self.fetch_with_retry(account_id, ids, |client, acc, id| async move {
+            client.get_message(&acc, &id).await
+        })
+        .await
     }
 
-    async fn fetch_messages_once(&self, account_id: &str, ids: Vec<String>) -> (Vec<MailMessage>, Vec<String>) {
+    /// Current label IDs of a message (`format=minimal`, no body); None if it no longer exists.
+    pub async fn get_message_labels(&self, account_id: &str, message_id: &str) -> Result<Option<Vec<String>>, String> {
+        let token = self.auth.get_valid_access_token(account_id).await?;
+        let resp = self
+            .http
+            .get(format!("{GMAIL_ROOT}/messages/{}?format=minimal", encode_path(message_id)))
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        if resp.status().as_u16() == 404 {
+            return Ok(None);
+        }
+        if !resp.status().is_success() {
+            return Err(format!("Gmail Fehler ({})", resp.status()));
+        }
+        let json: Value = resp.json().await.map_err(|e| e.to_string())?;
+        Ok(Some(
+            json["labelIds"]
+                .as_array()
+                .map(|arr| arr.iter().filter_map(|l| l.as_str().map(|s| s.to_string())).collect())
+                .unwrap_or_default(),
+        ))
+    }
+
+    /// Like `fetch_messages`, but only the label sets: (message id, label IDs).
+    pub async fn fetch_label_sets(
+        &self,
+        account_id: &str,
+        ids: Vec<String>,
+    ) -> (Vec<(String, Vec<String>)>, Vec<String>) {
+        self.fetch_with_retry(account_id, ids, |client, acc, id| async move {
+            client
+                .get_message_labels(&acc, &id)
+                .await
+                .map(|labels| labels.map(|l| (id, l)))
+        })
+        .await
+    }
+
+    /// Runs `fetch` for every ID (max 6 in flight) and retries the failed ones once after a
+    /// short pause. `Ok(None)` means the item no longer exists and counts as done.
+    async fn fetch_with_retry<T, F, Fut>(&self, account_id: &str, ids: Vec<String>, fetch: F) -> (Vec<T>, Vec<String>)
+    where
+        T: Send + 'static,
+        F: Fn(GmailClient, String, String) -> Fut,
+        Fut: std::future::Future<Output = Result<Option<T>, String>> + Send + 'static,
+    {
+        if ids.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
+        let (mut items, failed) = self.fetch_concurrently(account_id, ids, &fetch).await;
+        if failed.is_empty() {
+            return (items, failed);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        let (retried, still_failed) = self.fetch_concurrently(account_id, failed, &fetch).await;
+        items.extend(retried);
+        (items, still_failed)
+    }
+
+    async fn fetch_concurrently<T, F, Fut>(&self, account_id: &str, ids: Vec<String>, fetch: &F) -> (Vec<T>, Vec<String>)
+    where
+        T: Send + 'static,
+        F: Fn(GmailClient, String, String) -> Fut,
+        Fut: std::future::Future<Output = Result<Option<T>, String>> + Send + 'static,
+    {
         let sem = Arc::new(Semaphore::new(6));
         let mut handles = Vec::with_capacity(ids.len());
 
         for id in ids {
             let sem = sem.clone();
-            let http = self.http.clone();
-            let auth = self.auth.clone();
-            let acc = account_id.to_string();
-
+            let client = GmailClient {
+                http: self.http.clone(),
+                auth: self.auth.clone(),
+            };
+            // Futures are lazy: nothing is sent before the permit is acquired below.
+            let fut = fetch(client, account_id.to_string(), id.clone());
             handles.push(tokio::spawn(async move {
                 let Ok(_permit) = sem.acquire_owned().await else {
                     return (id, Err("Semaphore geschlossen".to_string()));
                 };
-                let client = GmailClient { http, auth };
-                let res = client.get_message(&acc, &id).await;
-                (id, res)
+                (id, fut.await)
             }));
         }
 
-        let mut messages = Vec::new();
+        let mut items = Vec::new();
         let mut failed = Vec::new();
         for h in handles {
             match h.await {
-                Ok((_, Ok(Some(msg)))) => messages.push(msg),
+                Ok((_, Ok(Some(item)))) => items.push(item),
                 Ok((_, Ok(None))) => {} // deleted on the server meanwhile
                 Ok((id, Err(_))) => failed.push(id),
                 Err(_) => {} // task panicked; its id is unknown here
             }
         }
-        (messages, failed)
+        (items, failed)
     }
 
     pub async fn modify_thread_labels(

@@ -32,9 +32,25 @@ pub struct AppState {
     pub gmail: Arc<GmailClient>,
     pub calendar: Arc<CalendarClient>,
     pub contacts: Arc<ContactsClient>,
+    /// Short-timeout client for remote images in `render_mail_html` (shared so connections
+    /// and TLS sessions are reused).
+    pub image_http: reqwest::Client,
     pub sync_lock: Arc<tokio::sync::Mutex<()>>,
     /// When calendar + contacts were last synced, per account (see SECONDARY_SYNC_INTERVAL).
     pub last_secondary_sync: std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
+}
+
+/// Runs blocking database work on Tokio's blocking pool, so neither the main thread
+/// (non-async commands) nor the async workers wait on SQLite.
+async fn db_call<T, F>(db: &Arc<Database>, f: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce(&Database) -> Result<T, String> + Send + 'static,
+{
+    let db = db.clone();
+    tauri::async_runtime::spawn_blocking(move || f(&db))
+        .await
+        .map_err(|e| format!("Datenbank-Task fehlgeschlagen: {e}"))?
 }
 
 impl AppState {
@@ -66,8 +82,8 @@ fn import_client_config(state: State<'_, AppState>, path: String) -> Result<(), 
 }
 
 #[tauri::command]
-fn list_accounts(state: State<'_, AppState>) -> Result<Vec<Account>, String> {
-    state.db.list_accounts()
+async fn list_accounts(state: State<'_, AppState>) -> Result<Vec<Account>, String> {
+    db_call(&state.db, |db| db.list_accounts()).await
 }
 
 #[tauri::command]
@@ -76,26 +92,30 @@ async fn connect_google_account(state: State<'_, AppState>) -> Result<Account, S
 }
 
 #[tauri::command]
-fn disconnect_google_account(state: State<'_, AppState>, account_id: String) -> Result<(), String> {
-    state.auth.disconnect_account(&account_id)
+async fn disconnect_google_account(state: State<'_, AppState>, account_id: String) -> Result<(), String> {
+    let auth = state.auth.clone();
+    tauri::async_runtime::spawn_blocking(move || auth.disconnect_account(&account_id))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn get_folder_counts(state: State<'_, AppState>, account_id: Option<String>) -> Result<FolderCounts, String> {
-    state.db.get_folder_counts(account_id.as_deref())
+async fn get_folder_counts(state: State<'_, AppState>, account_id: Option<String>) -> Result<FolderCounts, String> {
+    db_call(&state.db, move |db| db.get_folder_counts(account_id.as_deref())).await
 }
 
 #[tauri::command]
-fn list_threads(
+async fn list_threads(
     state: State<'_, AppState>,
     account_id: Option<String>,
     folder: String,
     search_query: Option<String>,
     limit: Option<i64>,
 ) -> Result<Vec<MailThreadSummary>, String> {
-    state
-        .db
-        .list_threads(account_id.as_deref(), &folder, search_query.as_deref(), limit.unwrap_or(100))
+    db_call(&state.db, move |db| {
+        db.list_threads(account_id.as_deref(), &folder, search_query.as_deref(), limit.unwrap_or(100))
+    })
+    .await
 }
 
 #[tauri::command]
@@ -106,18 +126,23 @@ async fn search_gmail_remote(
 ) -> Result<usize, String> {
     let msgs = state.gmail.list_messages(&account_id, None, Some(&query), 30).await?;
     let count = msgs.len();
-    state.db.upsert_messages(&msgs)?;
+    db_call(&state.db, move |db| db.upsert_messages(&msgs)).await?;
     Ok(count)
 }
 
 #[tauri::command]
-fn get_thread_messages(
+async fn get_thread_messages(
     state: State<'_, AppState>,
     account_id: String,
     thread_id: String,
 ) -> Result<Vec<MailMessage>, String> {
-    state.db.get_thread_messages(&account_id, &thread_id)
+    db_call(&state.db, move |db| db.get_thread_messages(&account_id, &thread_id)).await
 }
+
+/// Largest remote image that is downloaded for dark-mode background removal.
+const MAX_REMOTE_IMAGE_BYTES: usize = 1_500_000;
+/// How many remote images per message get their white background removed.
+const MAX_REMOTE_IMAGES: usize = 8;
 
 #[tauri::command]
 async fn render_mail_html(
@@ -127,9 +152,9 @@ async fn render_mail_html(
     allow_remote_images: bool,
     dark_canvas: bool,
 ) -> Result<SanitizedHtmlResult, String> {
-    let mut msg = state
-        .db
-        .get_message(&account_id, &message_id)?
+    let (acc, mid) = (account_id.clone(), message_id.clone());
+    let mut msg = db_call(&state.db, move |db| db.get_message(&acc, &mid))
+        .await?
         .ok_or_else(|| "Nachricht nicht gefunden".to_string())?;
 
     let mut html = msg.body_html.clone();
@@ -138,7 +163,8 @@ async fn render_mail_html(
     // re-fetch once from Gmail to populate content_id & is_inline cleanly.
     if html.contains("cid:") && !msg.attachments.iter().any(|a| a.content_id.is_some()) {
         if let Ok(Some(fresh)) = state.gmail.get_message(&account_id, &message_id).await {
-            let _ = state.db.upsert_messages(&[fresh.clone()]);
+            let to_store = fresh.clone();
+            let _ = db_call(&state.db, move |db| db.upsert_messages(&[to_store])).await;
             msg = fresh;
             html = msg.body_html.clone();
         }
@@ -157,26 +183,32 @@ async fn render_mail_html(
                 .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '_' { c } else { '_' })
                 .collect();
             let cache_path = state.paths.attachments_dir.join(cache_key);
-            let bytes = if cache_path.exists() {
-                fs::read(&cache_path).ok()
-            } else {
-                match state.gmail.download_attachment(&account_id, &message_id, &att.id).await {
+            let bytes = match tokio::fs::read(&cache_path).await {
+                Ok(b) => Some(b),
+                Err(_) => match state.gmail.download_attachment(&account_id, &message_id, &att.id).await {
                     Ok(b) => {
-                        let _ = fs::write(&cache_path, &b);
+                        let _ = tokio::fs::write(&cache_path, &b).await;
                         Some(b)
                     }
                     Err(_) => None,
-                }
+                },
             };
             if let Some(data) = bytes {
-                let (final_bytes, mime) = if dark_canvas {
-                    if let Some(processed) = img_bg::remove_white_border_bg(&data) {
-                        (processed, "image/png")
-                    } else {
-                        (data, if att.mime_type.is_empty() { "image/png" } else { att.mime_type.as_str() })
-                    }
+                let fallback_mime = if att.mime_type.is_empty() {
+                    "image/png".to_string()
                 } else {
-                    (data, if att.mime_type.is_empty() { "image/png" } else { att.mime_type.as_str() })
+                    att.mime_type.clone()
+                };
+                let (final_bytes, mime) = if dark_canvas {
+                    // Image decoding is CPU-bound; keep it off the async workers.
+                    tauri::async_runtime::spawn_blocking(move || match img_bg::remove_white_border_bg(&data) {
+                        Some(processed) => (processed, "image/png".to_string()),
+                        None => (data, fallback_mime),
+                    })
+                    .await
+                    .map_err(|e| e.to_string())?
+                } else {
+                    (data, fallback_mime)
                 };
                 let b64 = base64::engine::general_purpose::STANDARD.encode(final_bytes);
                 let data_uri = format!("data:{mime};base64,{b64}");
@@ -185,8 +217,9 @@ async fn render_mail_html(
         }
     }
 
-    // In dark mode with remote images enabled, also process up to 8 remote logo/banner images
+    // In dark mode with remote images enabled, also process a few remote logo/banner images
     // so white backgrounds around external logos are cleanly stripped via edge-connected BFS.
+    // They are fetched concurrently (each with the shared client's 3 s timeout).
     if dark_canvas && allow_remote_images && html.contains("<img") {
         use base64::Engine;
         let img_re = regex::Regex::new(r#"(?i)<img\b[^>]*\bsrc\s*=\s*["'](https?://[^"']+)["']"#).unwrap();
@@ -195,52 +228,32 @@ async fn render_mail_html(
             .filter_map(|c| c.get(1).map(|m| m.as_str().to_string()))
             .collect::<std::collections::HashSet<_>>()
             .into_iter()
-            .take(8)
+            .take(MAX_REMOTE_IMAGES)
             .collect();
 
-        let http = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(3))
-            .build()
-            .ok();
-
-        if let Some(client) = http {
-            for url in urls {
-                use sha2::{Digest, Sha256};
-                let hash = format!("{:x}", Sha256::digest(url.as_bytes()));
-                let cache_path = state.paths.attachments_dir.join(format!("dm_{}.png", &hash[..20]));
-                let processed_opt = if cache_path.exists() {
-                    fs::read(&cache_path).ok()
-                } else if let Ok(resp) = client.get(&url).send().await {
-                    if resp.status().is_success() {
-                        if let Ok(raw_bytes) = resp.bytes().await {
-                            if raw_bytes.len() <= 1_500_000 {
-                                if let Some(proc_png) = img_bg::remove_white_border_bg(&raw_bytes) {
-                                    let _ = fs::write(&cache_path, &proc_png);
-                                    Some(proc_png)
-                                } else {
-                                    None
-                                }
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-
-                if let Some(png_bytes) = processed_opt {
-                    let data_uri = format!(
-                        "data:image/png;base64,{}",
-                        base64::engine::general_purpose::STANDARD.encode(png_bytes)
-                    );
-                    html = html.replace(&url, &data_uri);
-                }
+        let mut tasks = tokio::task::JoinSet::new();
+        for url in urls {
+            let client = state.image_http.clone();
+            let dir = state.paths.attachments_dir.clone();
+            tasks.spawn(async move {
+                let png = remote_image_without_white_bg(&client, &dir, &url).await;
+                (url, png)
+            });
+        }
+        let mut processed = Vec::new();
+        while let Some(res) = tasks.join_next().await {
+            if let Ok((url, Some(png))) = res {
+                processed.push((url, png));
             }
+        }
+        // Longest URL first, so a URL that is a prefix of another one doesn't break it.
+        processed.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+        for (url, png_bytes) in processed {
+            let data_uri = format!(
+                "data:image/png;base64,{}",
+                base64::engine::general_purpose::STANDARD.encode(png_bytes)
+            );
+            html = html.replace(&url, &data_uri);
         }
     }
 
@@ -250,6 +263,43 @@ async fn render_mail_html(
         allow_remote_images,
         dark_canvas,
     ))
+}
+
+/// Downloads a remote image (at most MAX_REMOTE_IMAGE_BYTES, streamed) and returns it as PNG
+/// with its white border background removed, using a disk cache keyed by the URL.
+/// None if it can't be fetched or has no white border to remove.
+async fn remote_image_without_white_bg(
+    client: &reqwest::Client,
+    cache_dir: &std::path::Path,
+    url: &str,
+) -> Option<Vec<u8>> {
+    use sha2::{Digest, Sha256};
+    let hash = format!("{:x}", Sha256::digest(url.as_bytes()));
+    let cache_path = cache_dir.join(format!("dm_{}.png", &hash[..20]));
+    if let Ok(cached) = tokio::fs::read(&cache_path).await {
+        return Some(cached);
+    }
+
+    let mut resp = client.get(url).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    if resp.content_length().is_some_and(|n| n > MAX_REMOTE_IMAGE_BYTES as u64) {
+        return None;
+    }
+    let mut raw = Vec::new();
+    while let Some(chunk) = resp.chunk().await.ok()? {
+        if raw.len() + chunk.len() > MAX_REMOTE_IMAGE_BYTES {
+            return None;
+        }
+        raw.extend_from_slice(&chunk);
+    }
+
+    let png = tauri::async_runtime::spawn_blocking(move || img_bg::remove_white_border_bg(&raw))
+        .await
+        .ok()??;
+    let _ = tokio::fs::write(&cache_path, &png).await;
+    Some(png)
 }
 
 #[tauri::command]
@@ -274,23 +324,25 @@ async fn modify_message_labels(
     let rem_refs: Vec<&str> = remove_labels.iter().map(|s| s.as_str()).collect();
     state.gmail.modify_labels(&account_id, &message_id, &add_refs, &rem_refs).await?;
     // Mirror the change locally instead of refetching the whole message from Gmail.
-    state
-        .db
-        .apply_label_delta(&account_id, None, Some(&message_id), &add_labels, &remove_labels)?;
-    Ok(())
+    db_call(&state.db, move |db| {
+        db.apply_label_delta(&account_id, None, Some(&message_id), &add_labels, &remove_labels)
+    })
+    .await
 }
 
 #[tauri::command]
 async fn trash_message(state: State<'_, AppState>, account_id: String, message_id: String) -> Result<(), String> {
     state.gmail.trash_message(&account_id, &message_id).await?;
-    state.db.apply_label_delta(
-        &account_id,
-        None,
-        Some(&message_id),
-        &["TRASH".to_string()],
-        &["INBOX".to_string()],
-    )?;
-    Ok(())
+    db_call(&state.db, move |db| {
+        db.apply_label_delta(
+            &account_id,
+            None,
+            Some(&message_id),
+            &["TRASH".to_string()],
+            &["INBOX".to_string()],
+        )
+    })
+    .await
 }
 
 /// Applies a label change to every message of a conversation (archive, read, move to
@@ -310,30 +362,32 @@ async fn modify_thread_labels(
         .gmail
         .modify_thread_labels(&account_id, &thread_id, &add_refs, &rem_refs)
         .await?;
-    state
-        .db
-        .apply_label_delta(&account_id, Some(&thread_id), None, &add_labels, &remove_labels)?;
-    Ok(())
+    db_call(&state.db, move |db| {
+        db.apply_label_delta(&account_id, Some(&thread_id), None, &add_labels, &remove_labels)
+    })
+    .await
 }
 
 #[tauri::command]
 async fn trash_thread(state: State<'_, AppState>, account_id: String, thread_id: String) -> Result<(), String> {
     state.gmail.trash_thread(&account_id, &thread_id).await?;
-    state.db.apply_label_delta(
-        &account_id,
-        Some(&thread_id),
-        None,
-        &["TRASH".to_string()],
-        &["INBOX".to_string()],
-    )?;
-    Ok(())
+    db_call(&state.db, move |db| {
+        db.apply_label_delta(
+            &account_id,
+            Some(&thread_id),
+            None,
+            &["TRASH".to_string()],
+            &["INBOX".to_string()],
+        )
+    })
+    .await
 }
 
 #[tauri::command]
 async fn send_mail(state: State<'_, AppState>, request: ComposeRequest) -> Result<String, String> {
-    let account = state
-        .db
-        .get_account(&request.account_id)?
+    let acc_id = request.account_id.clone();
+    let account = db_call(&state.db, move |db| db.get_account(&acc_id))
+        .await?
         .ok_or_else(|| "Account nicht gefunden".to_string())?;
     state
         .gmail
@@ -343,9 +397,9 @@ async fn send_mail(state: State<'_, AppState>, request: ComposeRequest) -> Resul
 
 #[tauri::command]
 async fn save_gmail_draft(state: State<'_, AppState>, request: ComposeRequest) -> Result<String, String> {
-    let account = state
-        .db
-        .get_account(&request.account_id)?
+    let acc_id = request.account_id.clone();
+    let account = db_call(&state.db, move |db| db.get_account(&acc_id))
+        .await?
         .ok_or_else(|| "Account nicht gefunden".to_string())?;
     let msg_id = state
         .gmail
@@ -353,7 +407,7 @@ async fn save_gmail_draft(state: State<'_, AppState>, request: ComposeRequest) -
         .await?;
     if !msg_id.is_empty() {
         if let Ok(Some(msg)) = state.gmail.get_message(&request.account_id, &msg_id).await {
-            let _ = state.db.upsert_messages(&[msg]);
+            let _ = db_call(&state.db, move |db| db.upsert_messages(&[msg])).await;
         }
     }
     Ok(msg_id)
@@ -471,25 +525,32 @@ async fn save_image_from_src(src: String, target_path: String) -> Result<(), Str
 }
 
 #[tauri::command]
-fn list_calendars(state: State<'_, AppState>, account_id: Option<String>) -> Result<Vec<CalendarInfo>, String> {
-    state.db.list_calendars(account_id.as_deref())
+async fn list_calendars(state: State<'_, AppState>, account_id: Option<String>) -> Result<Vec<CalendarInfo>, String> {
+    db_call(&state.db, move |db| db.list_calendars(account_id.as_deref())).await
 }
 
 #[tauri::command]
-fn set_calendar_visibility(
+async fn set_calendar_visibility(
     state: State<'_, AppState>,
     account_id: String,
     calendar_id: String,
     is_visible: bool,
 ) -> Result<(), String> {
-    state.db.set_calendar_visibility(&account_id, &calendar_id, is_visible)
+    db_call(&state.db, move |db| {
+        db.set_calendar_visibility(&account_id, &calendar_id, is_visible)
+    })
+    .await
 }
 
 #[tauri::command]
 async fn sync_calendar_now(state: State<'_, AppState>, account_id: Option<String>) -> Result<usize, String> {
     let target_accounts: Vec<String> = match account_id {
         Some(id) => vec![id],
-        None => state.db.list_accounts()?.into_iter().map(|a| a.id).collect(),
+        None => db_call(&state.db, |db| db.list_accounts())
+            .await?
+            .into_iter()
+            .map(|a| a.id)
+            .collect(),
     };
 
     let mut total = 0usize;
@@ -498,7 +559,8 @@ async fn sync_calendar_now(state: State<'_, AppState>, account_id: Option<String
     for acc_id in target_accounts {
         match state.calendar.list_calendars(&acc_id).await {
             Ok(cals) => {
-                state.db.upsert_calendars(&cals)?;
+                let to_store = cals.clone();
+                db_call(&state.db, move |db| db.upsert_calendars(&to_store)).await?;
                 for cal in cals {
                     if let Ok(n) = sync_calendar_into_db(&state, &acc_id, &cal.id).await {
                         total += n;
@@ -521,13 +583,13 @@ async fn sync_calendar_now(state: State<'_, AppState>, account_id: Option<String
 }
 
 #[tauri::command]
-fn list_calendar_events(
+async fn list_calendar_events(
     state: State<'_, AppState>,
     account_id: Option<String>,
     start_ms: i64,
     end_ms: i64,
 ) -> Result<Vec<CalendarEvent>, String> {
-    state.db.list_events(account_id.as_deref(), start_ms, end_ms)
+    db_call(&state.db, move |db| db.list_events(account_id.as_deref(), start_ms, end_ms)).await
 }
 
 #[tauri::command]
@@ -536,7 +598,8 @@ async fn upsert_calendar_event(
     request: UpsertEventRequest,
 ) -> Result<CalendarEvent, String> {
     let ev = state.calendar.upsert_event(&request).await?;
-    state.db.upsert_events(&[ev.clone()])?;
+    let to_store = ev.clone();
+    db_call(&state.db, move |db| db.upsert_events(&[to_store])).await?;
     Ok(ev)
 }
 
@@ -549,24 +612,27 @@ async fn delete_calendar_event(
 ) -> Result<(), String> {
     let cal = calendar_id.as_deref().filter(|s| !s.is_empty()).unwrap_or("primary");
     state.calendar.delete_event(&account_id, cal, &event_id).await?;
-    state.db.delete_events(&account_id, &[event_id])?;
-    Ok(())
+    db_call(&state.db, move |db| db.delete_events(&account_id, &[event_id])).await
 }
 
 #[tauri::command]
-fn search_contacts(
+async fn search_contacts(
     state: State<'_, AppState>,
     account_id: String,
     query: Option<String>,
     limit: Option<i64>,
 ) -> Result<Vec<Contact>, String> {
-    state.db.search_contacts(&account_id, query.as_deref(), limit.unwrap_or(200))
+    db_call(&state.db, move |db| {
+        db.search_contacts(&account_id, query.as_deref(), limit.unwrap_or(200))
+    })
+    .await
 }
 
 #[tauri::command]
 async fn upsert_contact(state: State<'_, AppState>, request: UpsertContactRequest) -> Result<Contact, String> {
     let c = state.contacts.upsert_contact(&request).await?;
-    state.db.upsert_contacts(&[c.clone()])?;
+    let to_store = c.clone();
+    db_call(&state.db, move |db| db.upsert_contacts(&[to_store])).await?;
     Ok(c)
 }
 
@@ -577,8 +643,7 @@ async fn delete_contact(
     resource_name: String,
 ) -> Result<(), String> {
     state.contacts.delete_contact(&account_id, &resource_name).await?;
-    state.db.delete_contacts(&account_id, &[resource_name])?;
-    Ok(())
+    db_call(&state.db, move |db| db.delete_contacts(&account_id, &[resource_name])).await
 }
 
 #[tauri::command]
@@ -594,7 +659,7 @@ fn save_settings(state: State<'_, AppState>, settings: AppSettings) -> Result<()
 #[tauri::command]
 async fn sync_all_accounts(app: AppHandle, state: State<'_, AppState>) -> Result<Vec<SyncResult>, String> {
     let _guard = state.sync_lock.lock().await;
-    let accounts = state.db.list_accounts()?;
+    let accounts = db_call(&state.db, |db| db.list_accounts()).await?;
     let mut results = Vec::new();
     for acc in accounts {
         // Started by the user (button, account connect, startup): refresh everything.
@@ -618,38 +683,68 @@ async fn sync_single_account(
 
     // 1. Mail sync
     let mail_res: Result<(), String> = async {
-        let cursor = state.db.get_sync_cursor(&account.id, "mail")?;
+        let acc_id = account.id.clone();
+        let cursor = db_call(&state.db, move |db| db.get_sync_cursor(&acc_id, "mail")).await?;
         if let Some(hist_id) = cursor {
             let (latest_hist, added, deleted, changed, expired) =
                 state.gmail.list_history(&account.id, &hist_id).await?;
             if expired {
                 full_initial_mail_sync(state, &account.id).await?;
             } else {
-                for del_id in deleted {
-                    let _ = state.db.delete_message(&account.id, &del_id);
-                }
+                // Apply deletions and sort the changes: label-only changes of messages we
+                // already store just need the new label set (format=minimal); messages we
+                // don't have yet are fetched in full.
+                let acc_id = account.id.clone();
+                let added_ids = added.clone();
+                let (already_stored, known_changed, unknown_changed) = db_call(&state.db, move |db| {
+                    for del_id in &deleted {
+                        let _ = db.delete_message(&acc_id, del_id);
+                    }
+                    // Only notify about mail we have never stored. A sync that is retried
+                    // after a partial failure sees the same "added" IDs again.
+                    let already_stored: std::collections::HashSet<String> = added_ids
+                        .into_iter()
+                        .filter(|id| db.message_exists(&acc_id, id).unwrap_or(true))
+                        .collect();
+                    let (known, unknown): (Vec<String>, Vec<String>) = changed
+                        .into_iter()
+                        .partition(|id| db.message_exists(&acc_id, id).unwrap_or(false));
+                    Ok((already_stored, known, unknown))
+                })
+                .await?;
+
+                let added_set: std::collections::HashSet<&str> = added.iter().map(|s| s.as_str()).collect();
                 let mut to_fetch = added.clone();
-                to_fetch.extend(changed);
-                let (fetched, failed) = state.gmail.fetch_messages(&account.id, to_fetch).await;
-                if !fetched.is_empty() {
-                    // Only notify about mail we have never stored. A sync that is retried after
-                    // a partial failure sees the same "added" IDs again.
-                    let added_set: std::collections::HashSet<&str> = added.iter().map(|s| s.as_str()).collect();
-                    let mut newly_seen = Vec::new();
-                    for m in &fetched {
-                        if added_set.contains(m.id.as_str())
+                to_fetch.extend(unknown_changed);
+                let (fetched, mut failed) = state.gmail.fetch_messages(&account.id, to_fetch).await;
+                let (label_sets, label_failed) = state.gmail.fetch_label_sets(&account.id, known_changed).await;
+                failed.extend(label_failed);
+
+                let mut newly_seen: Vec<MailMessage> = fetched
+                    .iter()
+                    .filter(|m| {
+                        added_set.contains(m.id.as_str())
                             && m.is_unread
                             && m.label_ids.iter().any(|l| l == "INBOX")
-                            && !state.db.message_exists(&account.id, &m.id).unwrap_or(true)
-                        {
-                            newly_seen.push(m.clone());
+                            && !already_stored.contains(&m.id)
+                    })
+                    .cloned()
+                    .collect();
+
+                if !fetched.is_empty() || !label_sets.is_empty() {
+                    let acc_id = account.id.clone();
+                    db_call(&state.db, move |db| {
+                        db.upsert_messages(&fetched)?;
+                        for (id, labels) in &label_sets {
+                            db.update_message_labels(&acc_id, id, labels)?;
                         }
-                    }
-                    state.db.upsert_messages(&fetched)?;
-                    new_inbox_count += newly_seen.len();
-                    if let Some(m) = newly_seen.pop() {
-                        latest_new = Some(m);
-                    }
+                        Ok(())
+                    })
+                    .await?;
+                }
+                new_inbox_count += newly_seen.len();
+                if let Some(m) = newly_seen.pop() {
+                    latest_new = Some(m);
                 }
                 if !failed.is_empty() {
                     // Keep the old cursor so the next sync asks Gmail for the same changes
@@ -659,7 +754,8 @@ async fn sync_single_account(
                         failed.len()
                     ));
                 }
-                state.db.set_sync_cursor(&account.id, "mail", &latest_hist)?;
+                let acc_id = account.id.clone();
+                db_call(&state.db, move |db| db.set_sync_cursor(&acc_id, "mail", &latest_hist)).await?;
             }
         } else {
             full_initial_mail_sync(state, &account.id).await?;
@@ -689,7 +785,8 @@ async fn sync_single_account(
     if run_secondary {
         match state.calendar.list_calendars(&account.id).await {
             Ok(cals) => {
-                let _ = state.db.upsert_calendars(&cals);
+                let to_store = cals.clone();
+                let _ = db_call(&state.db, move |db| db.upsert_calendars(&to_store)).await;
                 for cal in cals {
                     if let Ok(n) = sync_calendar_into_db(state, &account.id, &cal.id).await {
                         updated_events += n;
@@ -706,7 +803,8 @@ async fn sync_single_account(
 
     // 3. Contacts sync (best-effort, same interval as the calendar)
     let con_cursor = if run_secondary {
-        state.db.get_sync_cursor(&account.id, "contacts").ok()
+        let acc_id = account.id.clone();
+        db_call(&state.db, move |db| db.get_sync_cursor(&acc_id, "contacts")).await.ok()
     } else {
         None
     };
@@ -722,11 +820,16 @@ async fn sync_single_account(
                 }
             }
             updated_contacts = cons.len();
-            let _ = state.db.delete_contacts(&account.id, &del);
-            let _ = state.db.upsert_contacts(&cons);
-            if let Some(st) = next_st {
-                let _ = state.db.set_sync_cursor(&account.id, "contacts", &st);
-            }
+            let acc_id = account.id.clone();
+            let _ = db_call(&state.db, move |db| {
+                let _ = db.delete_contacts(&acc_id, &del);
+                let _ = db.upsert_contacts(&cons);
+                if let Some(st) = next_st {
+                    let _ = db.set_sync_cursor(&acc_id, "contacts", &st);
+                }
+                Ok(())
+            })
+            .await;
         }
     }
 
@@ -761,13 +864,17 @@ const SECONDARY_SYNC_INTERVAL: std::time::Duration = std::time::Duration::from_s
 /// Google returned and removes local events of that calendar that are gone.
 async fn sync_calendar_into_db(state: &AppState, account_id: &str, calendar_id: &str) -> Result<usize, String> {
     let batch = state.calendar.sync_events_for_calendar(account_id, calendar_id).await?;
-    let keep: std::collections::HashSet<String> = batch.events.iter().map(|e| e.id.clone()).collect();
-    state.db.delete_events(account_id, &batch.deleted)?;
-    state.db.upsert_events(&batch.events)?;
-    state
-        .db
-        .prune_calendar_window(account_id, calendar_id, batch.window_start_ms, batch.window_end_ms, &keep)?;
-    Ok(batch.events.len())
+    let count = batch.events.len();
+    let (acc_id, cal_id) = (account_id.to_string(), calendar_id.to_string());
+    db_call(&state.db, move |db| {
+        let keep: std::collections::HashSet<String> = batch.events.iter().map(|e| e.id.clone()).collect();
+        db.delete_events(&acc_id, &batch.deleted)?;
+        db.upsert_events(&batch.events)?;
+        db.prune_calendar_window(&acc_id, &cal_id, batch.window_start_ms, batch.window_end_ms, &keep)?;
+        Ok(())
+    })
+    .await?;
+    Ok(count)
 }
 
 async fn full_initial_mail_sync(state: &AppState, account_id: &str) -> Result<(), String> {
@@ -779,7 +886,7 @@ async fn full_initial_mail_sync(state: &AppState, account_id: &str) -> Result<()
         }
     }
     let (messages, failed) = state.gmail.fetch_messages(account_id, ids).await;
-    state.db.upsert_messages(&messages)?;
+    db_call(&state.db, move |db| db.upsert_messages(&messages)).await?;
     if !failed.is_empty() {
         // Don't set the cursor: the next sync repeats the initial load instead of starting
         // incremental sync with holes in the mailbox.
@@ -788,8 +895,8 @@ async fn full_initial_mail_sync(state: &AppState, account_id: &str) -> Result<()
             failed.len()
         ));
     }
-    state.db.set_sync_cursor(account_id, "mail", &history_id)?;
-    Ok(())
+    let acc_id = account_id.to_string();
+    db_call(&state.db, move |db| db.set_sync_cursor(&acc_id, "mail", &history_id)).await
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -804,6 +911,10 @@ pub fn run() {
     let gmail = Arc::new(GmailClient::new(http.clone(), auth.clone()));
     let calendar = Arc::new(CalendarClient::new(http.clone(), auth.clone()));
     let contacts = Arc::new(ContactsClient::new(http, auth.clone()));
+    let image_http = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(3))
+        .build()
+        .expect("HTTP Client Fehler");
 
     let app_state = AppState {
         paths,
@@ -812,6 +923,7 @@ pub fn run() {
         gmail,
         calendar,
         contacts,
+        image_http,
         sync_lock: Arc::new(tokio::sync::Mutex::new(())),
         last_secondary_sync: std::sync::Mutex::new(std::collections::HashMap::new()),
     };
@@ -866,7 +978,7 @@ pub fn run() {
                     };
                     tokio::time::sleep(std::time::Duration::from_secs(interval)).await;
                     let st = handle.state::<AppState>();
-                    if let Ok(accounts) = st.db.list_accounts() {
+                    if let Ok(accounts) = db_call(&st.db, |db| db.list_accounts()).await {
                         if !accounts.is_empty() {
                             let _guard = st.sync_lock.lock().await;
                             let mut results = Vec::new();
