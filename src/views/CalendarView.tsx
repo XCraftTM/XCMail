@@ -403,20 +403,36 @@ export function CalendarView({ accounts, activeAccount, sidebarOpen, onToggleSid
     });
   };
 
-  const eventsForDay = (day: Date) => {
-    const dayKey = toDateInput(day);
-    const localStart = new Date(day.getFullYear(), day.getMonth(), day.getDate()).getTime();
-    const localEnd = localStart + 86_400_000 - 1;
-    return events.filter((ev) => {
-      if (ev.isAllDay) {
-        // Google stores all-day start/end as UTC midnight dates with exclusive end date
-        const startKey = new Date(ev.startUnixMs).toISOString().slice(0, 10);
-        const endKey = new Date(ev.endUnixMs).toISOString().slice(0, 10);
-        return dayKey >= startKey && dayKey < endKey;
-      }
-      return ev.endUnixMs > localStart && ev.startUnixMs <= localEnd;
-    });
-  };
+  // Events per visible day, computed once per events/range change instead of filtering all
+  // events for every cell on every render.
+  const eventsByDay = useMemo(() => {
+    const prepared = events.map((ev) => ({
+      ev,
+      // Google stores all-day start/end as UTC midnight dates with exclusive end date
+      startKey: ev.isAllDay ? new Date(ev.startUnixMs).toISOString().slice(0, 10) : "",
+      endKey: ev.isAllDay ? new Date(ev.endUnixMs).toISOString().slice(0, 10) : "",
+    }));
+    const map = new Map<string, CalendarEvent[]>();
+    for (const day of [...monthDays, ...weekDays]) {
+      const dayKey = toDateInput(day);
+      if (map.has(dayKey)) continue;
+      const localStart = new Date(day.getFullYear(), day.getMonth(), day.getDate()).getTime();
+      const localEnd = localStart + 86_400_000 - 1;
+      map.set(
+        dayKey,
+        prepared
+          .filter(({ ev, startKey, endKey }) =>
+            ev.isAllDay
+              ? dayKey >= startKey && dayKey < endKey
+              : ev.endUnixMs > localStart && ev.startUnixMs <= localEnd
+          )
+          .map(({ ev }) => ev)
+      );
+    }
+    return map;
+  }, [events, monthDays, weekDays]);
+
+  const eventsForDay = (day: Date): CalendarEvent[] => eventsByDay.get(toDateInput(day)) ?? [];
 
   const getEventColor = (ev: CalendarEvent) =>
     calendarMetaMap.get(`${ev.accountId}:${ev.calendarId}`)?.colorHex ?? "#0f6cbd";

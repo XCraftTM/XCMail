@@ -56,6 +56,8 @@ import { ComposePane, type ComposeDraftTab } from "../components/ComposePane";
 import { ContextMenu, type ContextMenuEntry, type ContextMenuState } from "../components/ContextMenu";
 import { loadPaneWidth, ResizeHandle, savePaneWidth } from "../components/ResizeHandle";
 import { SenderAvatar } from "../components/SenderAvatar";
+import { ThreadRow } from "../components/ThreadRow";
+import { useStableCallback } from "../hooks/useStableCallback";
 import {
   Account,
   api,
@@ -607,28 +609,64 @@ export function MailView({
     setDarkCanvas(appTheme === "dark");
   }, [appTheme]);
 
-  const loadData = async () => {
+  // Typing in the search box shouldn't run a query per keystroke; clearing it applies at once.
+  const [debouncedSearch, setDebouncedSearch] = useState(searchQuery);
+  useEffect(() => {
+    if (!searchQuery.trim()) {
+      setDebouncedSearch(searchQuery);
+      return;
+    }
+    const timer = window.setTimeout(() => setDebouncedSearch(searchQuery), 250);
+    return () => window.clearTimeout(timer);
+  }, [searchQuery]);
+
+  // loadThreads/loadCounts read their inputs from this ref, so callers holding an old closure
+  // (effects, handlers resumed after an await) still load what is selected *now*.
+  const loadInputs = useRef({ folder, accountId: activeAccount?.id ?? null, search: debouncedSearch, accounts });
+  loadInputs.current = { folder, accountId: activeAccount?.id ?? null, search: debouncedSearch, accounts };
+  // Only the newest request may update the state; older responses that arrive late
+  // (fast folder clicks, typing) are dropped.
+  const threadsRequestSeq = useRef(0);
+  const countsRequestSeq = useRef(0);
+
+  const loadThreads = async () => {
+    const seq = ++threadsRequestSeq.current;
+    const { folder: f, accountId, search } = loadInputs.current;
     setLoadingThreads(true);
     try {
-      const accId = activeAccount?.id ?? null;
-      const [allCounts, perAccCounts, list] = await Promise.all([
-        api.getFolderCounts(null),
-        Promise.all(accounts.map(async (a) => [a.id, await api.getFolderCounts(a.id)] as const)),
-        api.listThreads(folder === "ALL_INBOXES" ? null : accId, folder, searchQuery),
-      ]);
-      setAllInboxesCount(allCounts.allInboxes);
-      const map: Record<string, FolderCounts> = {};
-      for (const [id, c] of perAccCounts) map[id] = c;
-      setCountsByAccount(map);
-      setThreads(list);
+      const list = await api.listThreads(f === "ALL_INBOXES" ? null : accountId, f, search);
+      if (seq === threadsRequestSeq.current) setThreads(list);
     } finally {
-      setLoadingThreads(false);
+      if (seq === threadsRequestSeq.current) setLoadingThreads(false);
     }
   };
 
+  const loadCounts = async () => {
+    const seq = ++countsRequestSeq.current;
+    const accs = loadInputs.current.accounts;
+    const [allCounts, perAccCounts] = await Promise.all([
+      api.getFolderCounts(null),
+      Promise.all(accs.map(async (a) => [a.id, await api.getFolderCounts(a.id)] as const)),
+    ]);
+    if (seq !== countsRequestSeq.current) return;
+    setAllInboxesCount(allCounts.allInboxes);
+    const map: Record<string, FolderCounts> = {};
+    for (const [id, c] of perAccCounts) map[id] = c;
+    setCountsByAccount(map);
+  };
+
+  const loadData = async () => {
+    await Promise.all([loadThreads(), loadCounts()]);
+  };
+
   useEffect(() => {
-    loadData();
-  }, [activeAccount?.id, accounts.length, folder, searchQuery, refreshTick]);
+    loadThreads();
+  }, [activeAccount?.id, accounts.length, folder, debouncedSearch, refreshTick]);
+
+  // Folder counts don't depend on the folder or the search text.
+  useEffect(() => {
+    loadCounts();
+  }, [accounts.length, refreshTick]);
 
   useEffect(() => {
     if (!selectedThread) {
@@ -676,27 +714,49 @@ export function MailView({
     setExpandedIds((prev) => ({ ...prev, [id]: !prev[id] }));
   };
 
+  const patchThread = (t: MailThreadSummary, patch: Partial<MailThreadSummary>) => {
+    setThreads((prev) =>
+      prev.map((x) => (x.accountId === t.accountId && x.threadId === t.threadId ? { ...x, ...patch } : x))
+    );
+  };
+
+  // Star/read toggles update the row at once and only roll back if Gmail rejects the change;
+  // afterwards just the counts are refreshed instead of reloading the whole list.
   const toggleStar = async (e: React.MouseEvent | null, t: MailThreadSummary) => {
     e?.stopPropagation();
-    if (t.isStarred) {
-      // Unstar the whole conversation; otherwise an older starred message keeps it starred.
-      await api.modifyThreadLabels(t.accountId, t.threadId, [], ["STARRED"]);
-    } else {
-      // Like Gmail: starring marks the newest message.
-      await api.modifyMessageLabels(t.accountId, t.latestMessageId, ["STARRED"], []);
+    patchThread(t, { isStarred: !t.isStarred });
+    try {
+      if (t.isStarred) {
+        // Unstar the whole conversation; otherwise an older starred message keeps it starred.
+        await api.modifyThreadLabels(t.accountId, t.threadId, [], ["STARRED"]);
+      } else {
+        // Like Gmail: starring marks the newest message.
+        await api.modifyMessageLabels(t.accountId, t.latestMessageId, ["STARRED"], []);
+      }
+    } catch (err) {
+      patchThread(t, { isStarred: t.isStarred });
+      console.error("Stern konnte nicht geändert werden", err);
+      return;
     }
-    await loadData();
+    loadCounts();
   };
 
   const toggleUnread = async (e: React.MouseEvent | null, t: MailThreadSummary) => {
     e?.stopPropagation();
-    if (t.isUnread) {
-      await api.modifyThreadLabels(t.accountId, t.threadId, [], ["UNREAD"]);
-    } else {
-      // Like Gmail: marking unread flags the newest message.
-      await api.modifyMessageLabels(t.accountId, t.latestMessageId, ["UNREAD"], []);
+    patchThread(t, { isUnread: !t.isUnread });
+    try {
+      if (t.isUnread) {
+        await api.modifyThreadLabels(t.accountId, t.threadId, [], ["UNREAD"]);
+      } else {
+        // Like Gmail: marking unread flags the newest message.
+        await api.modifyMessageLabels(t.accountId, t.latestMessageId, ["UNREAD"], []);
+      }
+    } catch (err) {
+      patchThread(t, { isUnread: t.isUnread });
+      console.error("Lesestatus konnte nicht geändert werden", err);
+      return;
     }
-    await loadData();
+    loadCounts();
     onAccountsUpdated();
   };
 
@@ -713,6 +773,74 @@ export function MailView({
     await loadData();
     onAccountsUpdated();
   };
+
+  // Stable handlers for the memoized ThreadRow (they always see the current state).
+  const selectThreadRow = useStableCallback((t: MailThreadSummary) => {
+    setSelectedThread(t);
+    onSelectRightTab("reader");
+  });
+  const archiveThreadRow = useStableCallback((t: MailThreadSummary) => archiveThread(t.accountId, t.threadId));
+  const trashThreadRow = useStableCallback((t: MailThreadSummary) => trashThread(t.accountId, t.threadId));
+  const toggleUnreadRow = useStableCallback(toggleUnread);
+  const toggleStarRow = useStableCallback(toggleStar);
+  const openThreadContextMenu = useStableCallback((e: React.MouseEvent, t: MailThreadSummary) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setContextMenu({
+      x: e.clientX,
+      y: e.clientY,
+      items: [
+        {
+          label: t.isUnread ? "Als gelesen markieren" : "Als ungelesen markieren",
+          icon: t.isUnread ? <MailRead20Regular /> : <MailUnread20Regular />,
+          onClick: () => toggleUnread(null, t),
+        },
+        {
+          label: t.isStarred ? "Stern entfernen" : "Mit Stern markieren",
+          icon: t.isStarred ? <Star20Filled /> : <Star20Regular />,
+          onClick: () => toggleStar(null, t),
+        },
+        { type: "separator" },
+        {
+          label: "Nach Allgemein verschieben",
+          icon: <MailInbox20Regular />,
+          onClick: () => moveToCategory(t.accountId, t.threadId, "PRIMARY"),
+        },
+        {
+          label: "Nach Werbung verschieben",
+          icon: <Tag20Regular />,
+          onClick: () => moveToCategory(t.accountId, t.threadId, "CATEGORY_PROMOTIONS"),
+        },
+        {
+          label: "Nach Soziale Netzwerke",
+          icon: <People20Regular />,
+          onClick: () => moveToCategory(t.accountId, t.threadId, "CATEGORY_SOCIAL"),
+        },
+        {
+          label: "Nach Benachrichtigungen",
+          icon: <Info20Regular />,
+          onClick: () => moveToCategory(t.accountId, t.threadId, "CATEGORY_UPDATES"),
+        },
+        { type: "separator" },
+        {
+          label: "Absender-E-Mail kopieren",
+          icon: <Copy20Regular />,
+          onClick: () => navigator.clipboard.writeText(t.fromEmail),
+        },
+        {
+          label: "Archivieren",
+          icon: <Archive20Regular />,
+          onClick: () => archiveThread(t.accountId, t.threadId),
+        },
+        {
+          label: "Löschen",
+          icon: <Delete20Regular />,
+          danger: true,
+          onClick: () => trashThread(t.accountId, t.threadId),
+        },
+      ],
+    });
+  });
 
   const handleReply = (m: MailMessage | null) => {
     if (!m) return;
@@ -1044,172 +1172,20 @@ export function MailView({
           {groupedThreads.map((group) => (
             <div key={group.label}>
               <div className="date-group-header">{group.label}</div>
-              {group.items.map((t) => {
-                const isSelected =
-                  selectedThread?.threadId === t.threadId && selectedThread?.accountId === t.accountId;
-                return (
-                  <div
-                    key={`${t.accountId}:${t.threadId}`}
-                    className={`thread-row ${isSelected ? "selected" : ""} ${t.isUnread ? "unread" : ""}`}
-                    draggable
-                    onDragStart={(e) => {
-                      e.dataTransfer.setData(
-                        "application/x-xcmail-thread",
-                        JSON.stringify({ accountId: t.accountId, threadId: t.threadId })
-                      );
-                      e.dataTransfer.effectAllowed = "move";
-                    }}
-                    onContextMenu={(e) => {
-                      e.preventDefault();
-                      e.stopPropagation();
-                      setContextMenu({
-                        x: e.clientX,
-                        y: e.clientY,
-                        items: [
-                          {
-                            label: t.isUnread ? "Als gelesen markieren" : "Als ungelesen markieren",
-                            icon: t.isUnread ? <MailRead20Regular /> : <MailUnread20Regular />,
-                            onClick: () => toggleUnread(null, t),
-                          },
-                          {
-                            label: t.isStarred ? "Stern entfernen" : "Mit Stern markieren",
-                            icon: t.isStarred ? <Star20Filled /> : <Star20Regular />,
-                            onClick: () => toggleStar(null, t),
-                          },
-                          { type: "separator" },
-                          {
-                            label: "Nach Allgemein verschieben",
-                            icon: <MailInbox20Regular />,
-                            onClick: () => moveToCategory(t.accountId, t.threadId, "PRIMARY"),
-                          },
-                          {
-                            label: "Nach Werbung verschieben",
-                            icon: <Tag20Regular />,
-                            onClick: () => moveToCategory(t.accountId, t.threadId, "CATEGORY_PROMOTIONS"),
-                          },
-                          {
-                            label: "Nach Soziale Netzwerke",
-                            icon: <People20Regular />,
-                            onClick: () => moveToCategory(t.accountId, t.threadId, "CATEGORY_SOCIAL"),
-                          },
-                          {
-                            label: "Nach Benachrichtigungen",
-                            icon: <Info20Regular />,
-                            onClick: () => moveToCategory(t.accountId, t.threadId, "CATEGORY_UPDATES"),
-                          },
-                          { type: "separator" },
-                          {
-                            label: "Absender-E-Mail kopieren",
-                            icon: <Copy20Regular />,
-                            onClick: () => navigator.clipboard.writeText(t.fromEmail),
-                          },
-                          {
-                            label: "Archivieren",
-                            icon: <Archive20Regular />,
-                            onClick: () => archiveThread(t.accountId, t.threadId),
-                          },
-                          {
-                            label: "Löschen",
-                            icon: <Delete20Regular />,
-                            danger: true,
-                            onClick: () => trashThread(t.accountId, t.threadId),
-                          },
-                        ],
-                      });
-                    }}
-                    onClick={() => {
-                      setSelectedThread(t);
-                      onSelectRightTab("reader");
-                    }}
-                  >
-                    <SenderAvatar
-                      name={t.fromName}
-                      email={t.fromEmail}
-                      accounts={accounts}
-                      size={36}
-                      style={{ marginTop: 2 }}
-                    />
-
-                    <div style={{ flex: 1, minWidth: 0 }}>
-                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
-                        <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0, flex: 1 }}>
-                          <span className="thread-sender" style={{ fontWeight: t.isUnread ? 600 : 400 }}>
-                            {t.fromName}
-                          </span>
-                          {t.messageCount > 1 && (
-                            <Badge appearance="tint" size="small">
-                              {t.messageCount}
-                            </Badge>
-                          )}
-                        </div>
-
-                        <Text className="thread-row-time" size={200} style={{ opacity: 0.65, flexShrink: 0 }}>
-                          {formatRelativeDate(t.latestDateUnixMs)}
-                        </Text>
-
-                        <div className="thread-row-actions">
-                          <Tooltip content="Archivieren" relationship="label">
-                            <Button
-                              appearance="subtle"
-                              size="small"
-                              icon={<Archive20Regular />}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                archiveThread(t.accountId, t.threadId);
-                              }}
-                            />
-                          </Tooltip>
-                          <Tooltip content={t.isUnread ? "Als gelesen markieren" : "Als ungelesen markieren"} relationship="label">
-                            <Button
-                              appearance="subtle"
-                              size="small"
-                              icon={t.isUnread ? <MailRead20Regular /> : <MailUnread20Regular />}
-                              onClick={(e) => toggleUnread(e, t)}
-                            />
-                          </Tooltip>
-                          <Tooltip content="Löschen" relationship="label">
-                            <Button
-                              appearance="subtle"
-                              size="small"
-                              icon={<Delete20Regular />}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                trashThread(t.accountId, t.threadId);
-                              }}
-                            />
-                          </Tooltip>
-                        </div>
-                      </div>
-
-                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6, marginTop: 2 }}>
-                        <span className="thread-subject" style={{ fontWeight: t.isUnread ? 600 : 400 }}>
-                          {t.subject}
-                        </span>
-                        {t.hasAttachments && <Attach16Regular style={{ opacity: 0.65, flexShrink: 0 }} />}
-                      </div>
-
-                      <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 6, marginTop: 2 }}>
-                        <span className="thread-snippet">{t.snippet}</span>
-                        <button
-                          onClick={(e) => toggleStar(e, t)}
-                          style={{
-                            background: "transparent",
-                            border: "none",
-                            cursor: "pointer",
-                            padding: 2,
-                            color: t.isStarred ? "#f5b400" : "var(--colorNeutralForeground3)",
-                            display: "flex",
-                            flexShrink: 0,
-                          }}
-                          title="Markieren"
-                        >
-                          {t.isStarred ? <Star20Filled /> : <Star20Regular />}
-                        </button>
-                      </div>
-                    </div>
-                  </div>
-                );
-              })}
+              {group.items.map((t) => (
+                <ThreadRow
+                  key={`${t.accountId}:${t.threadId}`}
+                  thread={t}
+                  isSelected={selectedThread?.threadId === t.threadId && selectedThread?.accountId === t.accountId}
+                  accounts={accounts}
+                  onSelect={selectThreadRow}
+                  onOpenContextMenu={openThreadContextMenu}
+                  onArchive={archiveThreadRow}
+                  onTrash={trashThreadRow}
+                  onToggleUnread={toggleUnreadRow}
+                  onToggleStar={toggleStarRow}
+                />
+              ))}
             </div>
           ))}
         </div>

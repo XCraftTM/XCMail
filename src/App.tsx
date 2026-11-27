@@ -90,19 +90,21 @@ export function App() {
       return list.find((a) => a.isDefault) ?? list[0] ?? null;
     });
     if (list.length === 0) setSection("settings");
+    return list;
   };
 
   useEffect(() => {
     (async () => {
       const s = await api.getSettings();
       setSettings(s);
-      await loadAccounts();
-      const list = await api.listAccounts();
+      const list = await loadAccounts();
       if (list.length > 0) {
         triggerSync();
       }
     })();
 
+    // Every sync (background or started here) ends with this event; it is the one place
+    // that refreshes accounts and views after a sync.
     const unlistenPromise = listen("sync-completed", () => {
       loadAccounts();
       setRefreshTick((t) => t + 1);
@@ -116,9 +118,8 @@ export function App() {
   const triggerSync = async () => {
     setSyncing(true);
     try {
+      // The refresh happens in the "sync-completed" listener.
       await api.syncAllAccounts();
-      await loadAccounts();
-      setRefreshTick((t) => t + 1);
     } finally {
       setSyncing(false);
     }
@@ -272,9 +273,8 @@ export function App() {
       const acc = await api.connectGoogleAccount();
       await loadAccounts();
       setActiveAccount(acc);
+      // Accounts and views are refreshed by the "sync-completed" listener.
       await api.syncAllAccounts();
-      await loadAccounts();
-      setRefreshTick((t) => t + 1);
       setSection("mail");
     } finally {
       setSyncing(false);
