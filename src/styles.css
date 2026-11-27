@@ -1288,5 +1288,11 @@ body,
   opacity: 0.72;
   user-select: text;
   cursor: text;
-  word-break: break-all;
+  /* Narrow panes: cut with "…" instead of breaking the address mid-word (full address in
+     the tooltip; selecting/copying still gets all of it). */
+  max-width: 100%;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }

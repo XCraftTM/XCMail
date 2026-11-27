@@ -48,6 +48,7 @@ import {
   Keyboard20Regular,
   Link20Regular,
   Mail20Regular,
+  MoreHorizontal20Regular,
   MailInbox20Regular,
   MailInboxAll20Regular,
   MailRead20Regular,
@@ -87,7 +88,7 @@ import {
   MailThreadSummary,
   openAttachmentSafely,
 } from "../api/tauri";
-import { ToolbarButton, useElementWidth } from "../components/ToolbarButton";
+import { ToolbarButton, useFitLevel } from "../components/ToolbarButton";
 import { errorText, useNotify } from "../components/Notifications";
 
 /** Email addresses in a raw header value like `"Doe, J." <j@x.de>, k@y.de`. */
@@ -767,9 +768,15 @@ export function MailView({
   const [draggingKey, setDraggingKey] = useState<string | null>(null);
   // The reading toolbar collapses labels in two steps instead of pushing buttons out of view:
   // first the secondary actions, then everything (labels stay available as tooltips).
-  const [readingToolbarRef, readingToolbarWidth] = useElementWidth<HTMLDivElement>();
-  const readingToolbarCompact = readingToolbarWidth < 760;
-  const readingToolbarAllCompact = readingToolbarWidth < 460;
+  // Collapses only as far as needed to stay on one line (see useFitLevel):
+  // 1 = Termin + Verschieben as icons, 2 = also Archivieren/Löschen/Allen antworten,
+  // 3 = everything (labels stay available as tooltips), 4 = the small view actions on the
+  // right (read, star, shortcuts, light/dark) move into a "…" menu.
+  const [readingToolbarRef, readingFitLevel] = useFitLevel<HTMLDivElement>(4);
+  const readingToolbarMinorCompact = readingFitLevel >= 1;
+  const readingToolbarCompact = readingFitLevel >= 2;
+  const readingToolbarAllCompact = readingFitLevel >= 3;
+  const readingToolbarOverflow = readingFitLevel >= 4;
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
   const [sidebarPrefs, setSidebarPrefs] = useState<SidebarPrefs>(() => loadSidebarPrefs());
   const [folderWidth, setFolderWidth] = useState(() => loadPaneWidth("mail.folder", 232, 170, 360));
@@ -1975,17 +1982,19 @@ export function MailView({
                 icon={<Delete20Regular />}
                 onClick={() => trashThread(latestMessage.accountId, latestMessage.threadId)}
               />
-              <ToolbarButton
-                compact={readingToolbarCompact}
-                label={readingToolbarCompact ? "Termin aus E-Mail erstellen" : "Termin"}
-                appearance="subtle"
-                icon={<CalendarAdd20Regular />}
-                onClick={() => onCreateEventFromMail(latestMessage)}
-              />
+              {!readingToolbarOverflow && (
+                <ToolbarButton
+                  compact={readingToolbarMinorCompact}
+                  label={readingToolbarMinorCompact ? "Termin aus E-Mail erstellen" : "Termin"}
+                  appearance="subtle"
+                  icon={<CalendarAdd20Regular />}
+                  onClick={() => onCreateEventFromMail(latestMessage)}
+                />
+              )}
 
               <Menu>
                 <MenuTrigger disableButtonEnhancement>
-                  {readingToolbarCompact ? (
+                  {readingToolbarMinorCompact ? (
                     <Tooltip content="Verschieben" relationship="label">
                       <Button appearance="subtle" icon={<FolderArrowRight20Regular />} />
                     </Tooltip>
@@ -2049,6 +2058,51 @@ export function MailView({
                 </MenuPopover>
               </Menu>
 
+              {readingToolbarOverflow ? (
+                // Narrowest stage: the small view actions move into one "…" menu, so the
+                // toolbar still fits on one line at the minimum window size.
+                <div style={{ marginLeft: "auto", display: "flex" }}>
+                  <Menu>
+                    <MenuTrigger disableButtonEnhancement>
+                      <Tooltip content="Weitere Aktionen" relationship="label">
+                        <Button appearance="subtle" icon={<MoreHorizontal20Regular />} />
+                      </Tooltip>
+                    </MenuTrigger>
+                    <MenuPopover>
+                      <MenuList>
+                        <MenuItem icon={<CalendarAdd20Regular />} onClick={() => onCreateEventFromMail(latestMessage)}>
+                          Termin aus E-Mail erstellen
+                        </MenuItem>
+                        {selectedSummary && (
+                          <>
+                            <MenuItem
+                              icon={selectedSummary.isUnread ? <MailRead20Regular /> : <MailUnread20Regular />}
+                              onClick={() => toggleUnread(null, selectedSummary)}
+                            >
+                              {selectedSummary.isUnread ? "Als gelesen markieren (U)" : "Als ungelesen markieren (U)"}
+                            </MenuItem>
+                            <MenuItem
+                              icon={selectedSummary.isStarred ? <Star20Filled style={{ color: "#f5b400" }} /> : <Star20Regular />}
+                              onClick={() => toggleStar(null, selectedSummary)}
+                            >
+                              {selectedSummary.isStarred ? "Stern entfernen (S)" : "Mit Stern markieren (S)"}
+                            </MenuItem>
+                          </>
+                        )}
+                        <MenuItem icon={<Keyboard20Regular />} onClick={() => setShortcutsOpen(true)}>
+                          Tastenkürzel (?)
+                        </MenuItem>
+                        <MenuItem
+                          icon={darkCanvas ? <WeatherSunny20Regular /> : <WeatherMoon20Regular />}
+                          onClick={() => setDarkCanvas((v) => !v)}
+                        >
+                          {darkCanvas ? "Helle E-Mail-Ansicht (Original)" : "Dunkle E-Mail-Ansicht"}
+                        </MenuItem>
+                      </MenuList>
+                    </MenuPopover>
+                  </Menu>
+                </div>
+              ) : (
               <div style={{ marginLeft: "auto", display: "flex", gap: 2 }}>
                 {selectedSummary && (
                   <>
@@ -2083,6 +2137,7 @@ export function MailView({
                   />
                 </Tooltip>
               </div>
+              )}
             </div>
 
             <div className="reading-content">

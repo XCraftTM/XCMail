@@ -50,7 +50,7 @@ import {
 import { open } from "@tauri-apps/plugin-dialog";
 import { Account, api } from "../api/tauri";
 import { EmailChipInput } from "./EmailChipInput";
-import { ToolbarButton, useElementWidth } from "./ToolbarButton";
+import { ToolbarButton, useElementWidth, useFitLevel } from "./ToolbarButton";
 import { errorText, useNotify } from "./Notifications";
 import {
   buildComposeBodies,
@@ -92,8 +92,6 @@ import { CodeBlockDialog, LinkDialog } from "./InsertDialogs";
 
 type TextRange = { start: number; end: number };
 
-// Below this toolbar width, Entwurf / Anhängen / Verwerfen show only their icons.
-const COMPOSE_TOOLBAR_COMPACT_BELOW = 600;
 // Markdown/HTML editing starts side by side with the preview when the pane is this wide.
 const SPLIT_VIEW_MIN_WIDTH = 860;
 
@@ -227,11 +225,12 @@ export function ComposePane({ tab, accounts, appTheme = "dark", onChange, onSent
   const imageInputRef = useRef<HTMLInputElement>(null);
   const bodyAreaRef = useRef<HTMLDivElement>(null);
   const lastTabIdRef = useRef<string | null>(null);
-  const [toolbarRef, toolbarWidth] = useElementWidth<HTMLDivElement>();
+  // Entwurf / Anhängen / Verwerfen collapse to icons only when the row would wrap.
+  const [toolbarRef, toolbarFitLevel] = useFitLevel<HTMLDivElement>(1);
   const [paneRef, paneWidth] = useElementWidth<HTMLDivElement>();
   const [sourceView, setSourceView] = useState<SourceView | null>(null);
   const notify = useNotify();
-  const compact = toolbarWidth < COMPOSE_TOOLBAR_COMPACT_BELOW;
+  const compact = toolbarFitLevel >= 1;
   const effectiveView: SourceView = sourceView ?? (paneWidth >= SPLIT_VIEW_MIN_WIDTH ? "split" : "edit");
 
   // Latest tab for async handlers (image reading, staging) that finish after other edits.
