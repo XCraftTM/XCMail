@@ -1282,3 +1282,11 @@ body,
   font-weight: 600;
   background: var(--colorNeutralBackground2);
 }
+
+/* Sender address next to the name in an opened message */
+.sender-address {
+  opacity: 0.72;
+  user-select: text;
+  cursor: text;
+  word-break: break-all;
+}

@@ -83,7 +83,11 @@ export const ThreadRow = memo(function ThreadRow({
       <div style={{ flex: 1, minWidth: 0 }}>
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
           <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0, flex: 1 }}>
-            <span className="thread-sender" style={{ fontWeight: t.isUnread ? 600 : 400 }}>
+            <span
+              className="thread-sender"
+              style={{ fontWeight: t.isUnread ? 600 : 400 }}
+              title={t.fromEmail && t.fromEmail !== t.fromName ? `${t.fromName} <${t.fromEmail}>` : t.fromEmail}
+            >
               {t.fromName}
             </span>
             {t.messageCount > 1 && (

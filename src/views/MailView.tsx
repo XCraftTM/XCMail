@@ -571,7 +571,7 @@ function ThreadMessageCard({
             />
             <div style={{ flex: 1, minWidth: 0 }}>
               <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                <Text weight="semibold" size={300}>
+                <Text weight="semibold" size={300} title={message.fromEmail}>
                   {message.fromName}
                 </Text>
                 {visibleAttachments.length > 0 && <Attach16Regular style={{ opacity: 0.65 }} />}
@@ -605,7 +605,23 @@ function ThreadMessageCard({
               <Text weight="semibold" size={300}>
                 {message.fromName}
               </Text>
-              <Text size={200} style={{ opacity: 0.65 }}>
+              {/* The address matters (phishing look-alikes), so it is always shown and can be
+                  selected/copied without toggling the card. */}
+              {message.fromEmail && message.fromEmail.toLowerCase() !== message.fromName.toLowerCase() && (
+                <Text
+                  size={200}
+                  className="sender-address"
+                  title={message.fromEmail}
+                  onClick={(e) => e.stopPropagation()}
+                >
+                  &lt;{message.fromEmail}&gt;
+                </Text>
+              )}
+              <Text
+                size={200}
+                style={{ opacity: 0.65 }}
+                title={new Date(message.dateUnixMs).toLocaleString("de-DE", { dateStyle: "full", timeStyle: "short" })}
+              >
                 {formatRelativeDate(message.dateUnixMs)}
               </Text>
             </div>
