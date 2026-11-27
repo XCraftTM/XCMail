@@ -40,11 +40,16 @@ impl ContactsClient {
 
             let token = self.auth.get_valid_access_token(account_id).await?;
             let resp = self.http.get(&url).bearer_auth(token).send().await.map_err(|e| e.to_string())?;
-            if resp.status().as_u16() == 410 {
+            let status = resp.status();
+            if status.as_u16() == 410 {
                 return Ok((vec![], vec![], None, true));
             }
-            if !resp.status().is_success() {
-                return Err(format!("People API Fehler ({})", resp.status()));
+            if !status.is_success() {
+                let body = resp.text().await.unwrap_or_default();
+                if sync_token.is_some() && is_expired_sync_token_error(status.as_u16(), &body) {
+                    return Ok((vec![], vec![], None, true));
+                }
+                return Err(format!("People API Fehler ({status})"));
             }
             let json: Value = resp.json().await.map_err(|e| e.to_string())?;
 
@@ -163,6 +168,33 @@ impl ContactsClient {
     }
 }
 
+/// True when a People API error response means the sync token has expired and a full
+/// resync is required. Google answers this with HTTP 410, or with HTTP 400
+/// (`FAILED_PRECONDITION`) whose details carry reason `EXPIRED_SYNC_TOKEN`.
+fn is_expired_sync_token_error(status: u16, body: &str) -> bool {
+    if status == 410 {
+        return true;
+    }
+    if status != 400 {
+        return false;
+    }
+    let Ok(json) = serde_json::from_str::<Value>(body) else {
+        return body.contains("EXPIRED_SYNC_TOKEN") || body.contains("Sync token is expired");
+    };
+    let err = &json["error"];
+    let reason_expired = err["details"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .chain(err["errors"].as_array().into_iter().flatten())
+        .any(|d| d["reason"].as_str() == Some("EXPIRED_SYNC_TOKEN"));
+    let message_expired = err["message"]
+        .as_str()
+        .is_some_and(|m| m.to_ascii_lowercase().contains("sync token is expired"));
+    // `FAILED_PRECONDITION` alone is not enough: it is also used for unrelated preconditions.
+    reason_expired || message_expired
+}
+
 fn names_from_display(display_name: &str) -> Value {
     let mut parts = display_name.trim().splitn(2, ' ');
     let given = parts.next().unwrap_or("").to_string();
@@ -241,6 +273,30 @@ mod tests {
         assert_eq!(merge_first(&existing, "value", "B@x.de"), json!([{ "value": "B@x.de" }]));
         assert_eq!(merge_first(&Value::Null, "name", "ACME"), json!([{ "name": "ACME" }]));
         assert_eq!(merge_first(&Value::Null, "value", "  "), json!([]));
+    }
+
+    #[test]
+    fn expired_sync_token_detection() {
+        let expired_400 = r#"{"error":{"code":400,"message":"Sync token is expired. Clear local cache and retry call without the sync token.","status":"FAILED_PRECONDITION","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"EXPIRED_SYNC_TOKEN","domain":"people.googleapis.com"}]}}"#;
+        assert!(is_expired_sync_token_error(400, expired_400));
+        assert!(is_expired_sync_token_error(410, ""));
+        // Reason alone, without the message
+        assert!(is_expired_sync_token_error(
+            400,
+            r#"{"error":{"code":400,"status":"FAILED_PRECONDITION","details":[{"reason":"EXPIRED_SYNC_TOKEN"}]}}"#
+        ));
+        // Other 400s and other precondition failures stay errors
+        assert!(!is_expired_sync_token_error(
+            400,
+            r#"{"error":{"code":400,"message":"Invalid personFields mask path","status":"INVALID_ARGUMENT"}}"#
+        ));
+        assert!(!is_expired_sync_token_error(
+            400,
+            r#"{"error":{"code":400,"message":"Precondition check failed.","status":"FAILED_PRECONDITION"}}"#
+        ));
+        assert!(!is_expired_sync_token_error(403, expired_400));
+        assert!(!is_expired_sync_token_error(400, "not json"));
+        assert!(is_expired_sync_token_error(400, "EXPIRED_SYNC_TOKEN"));
     }
 }
 

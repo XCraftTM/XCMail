@@ -30,12 +30,20 @@ impl CalendarClient {
 
             let token = self.auth.get_valid_access_token(account_id).await?;
             let resp = self.http.get(&url).bearer_auth(token).send().await.map_err(|e| e.to_string())?;
-            if resp.status().as_u16() == 403 {
-                return Err("SCOPE_UPGRADE_REQUIRED: Bitte verbinde dein Google-Konto einmal neu, um Zugriff auf alle deine Kalender freizugeben.".to_string());
-            }
             if !resp.status().is_success() {
                 let status = resp.status();
                 let body = resp.text().await.unwrap_or_default();
+                if status.as_u16() == 403 {
+                    match classify_forbidden(&body) {
+                        ForbiddenKind::MissingScope => {
+                            return Err("SCOPE_UPGRADE_REQUIRED: Bitte verbinde dein Google-Konto einmal neu, um Zugriff auf alle deine Kalender freizugeben.".to_string());
+                        }
+                        ForbiddenKind::RateLimited => {
+                            return Err("Kalender: Google-Limit erreicht, bitte später erneut versuchen (403)".to_string());
+                        }
+                        ForbiddenKind::Other => {}
+                    }
+                }
                 return Err(format!("CalendarList Fehler ({status}): {}", body.chars().take(180).collect::<String>()));
             }
 
@@ -338,9 +346,85 @@ fn merge_attendees(existing: &Value, wanted: &[String]) -> Option<Value> {
     Some(Value::Array(merged))
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum ForbiddenKind {
+    /// The token lacks the required scope/permission: the user has to reconnect.
+    MissingScope,
+    /// Usage or rate limit hit: retrying later helps, reconnecting does not.
+    RateLimited,
+    Other,
+}
+
+/// Classifies the JSON body of a Google Calendar 403 response by its error reasons
+/// (`error.errors[].reason` in the v3 format, `error.details[].reason` / `error.status`
+/// in the newer google.rpc format).
+fn classify_forbidden(body: &str) -> ForbiddenKind {
+    let json: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+    let err = &json["error"];
+    let reasons: Vec<&str> = err["errors"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .chain(err["details"].as_array().into_iter().flatten())
+        .filter_map(|e| e["reason"].as_str())
+        .collect();
+    let status = err["status"].as_str().unwrap_or("");
+
+    const RATE_LIMIT: &[&str] = &[
+        "rateLimitExceeded",
+        "userRateLimitExceeded",
+        "quotaExceeded",
+        "dailyLimitExceeded",
+        "RATE_LIMIT_EXCEEDED",
+    ];
+    if reasons.iter().any(|r| RATE_LIMIT.contains(r)) || status == "RESOURCE_EXHAUSTED" {
+        return ForbiddenKind::RateLimited;
+    }
+
+    const MISSING_SCOPE: &[&str] = &[
+        "insufficientPermissions",
+        "ACCESS_TOKEN_SCOPE_INSUFFICIENT",
+        "forbidden",
+    ];
+    if reasons.iter().any(|r| MISSING_SCOPE.contains(r))
+        || (reasons.is_empty() && status == "PERMISSION_DENIED")
+    {
+        return ForbiddenKind::MissingScope;
+    }
+    ForbiddenKind::Other
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn forbidden_classification() {
+        let scope = r#"{"error":{"code":403,"message":"Request had insufficient authentication scopes.","errors":[{"message":"Insufficient Permission","domain":"global","reason":"insufficientPermissions"}],"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"ACCESS_TOKEN_SCOPE_INSUFFICIENT","domain":"googleapis.com"}]}}"#;
+        assert_eq!(classify_forbidden(scope), ForbiddenKind::MissingScope);
+        assert_eq!(
+            classify_forbidden(r#"{"error":{"errors":[{"reason":"forbidden"}],"code":403}}"#),
+            ForbiddenKind::MissingScope
+        );
+
+        let rate = r#"{"error":{"errors":[{"domain":"usageLimits","reason":"rateLimitExceeded","message":"Rate Limit Exceeded"}],"code":403,"message":"Rate Limit Exceeded"}}"#;
+        assert_eq!(classify_forbidden(rate), ForbiddenKind::RateLimited);
+        for reason in ["userRateLimitExceeded", "quotaExceeded"] {
+            let body = format!(r#"{{"error":{{"errors":[{{"reason":"{reason}"}}],"code":403}}}}"#);
+            assert_eq!(classify_forbidden(&body), ForbiddenKind::RateLimited);
+        }
+        // A rate-limit reason wins even if "forbidden" is present too
+        assert_eq!(
+            classify_forbidden(r#"{"error":{"errors":[{"reason":"forbidden"},{"reason":"userRateLimitExceeded"}]}}"#),
+            ForbiddenKind::RateLimited
+        );
+
+        assert_eq!(classify_forbidden(""), ForbiddenKind::Other);
+        assert_eq!(
+            classify_forbidden(r#"{"error":{"errors":[{"reason":"accessNotConfigured"}],"code":403}}"#),
+            ForbiddenKind::Other
+        );
+    }
 
     #[test]
     fn attendees_unchanged_are_not_sent() {
