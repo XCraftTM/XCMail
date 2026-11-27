@@ -26,6 +26,7 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { Account, api } from "../api/tauri";
 import { EmailChipInput } from "./EmailChipInput";
 import { ToolbarButton, useElementWidth } from "./ToolbarButton";
+import { useNotify } from "./Notifications";
 
 // Below this toolbar width, Entwurf / Anhängen / Verwerfen show only their icons.
 const COMPOSE_TOOLBAR_COMPACT_BELOW = 600;
@@ -63,6 +64,7 @@ export function ComposePane({ tab, accounts, onChange, onSent, onSavedDraft, onD
   const editorRef = useRef<HTMLDivElement>(null);
   const lastTabIdRef = useRef<string | null>(null);
   const [toolbarRef, toolbarWidth] = useElementWidth<HTMLDivElement>();
+  const notify = useNotify();
   const compact = toolbarWidth < COMPOSE_TOOLBAR_COMPACT_BELOW;
 
   useEffect(() => {
@@ -142,6 +144,7 @@ export function ComposePane({ tab, accounts, onChange, onSent, onSavedDraft, onD
     try {
       await api.sendMail(buildRequest());
       onSent(tab.id);
+      notify({ intent: "success", title: "Nachricht gesendet", body: tab.subject.trim() || undefined });
     } catch (e) {
       setError(String(e));
     } finally {
@@ -155,6 +158,7 @@ export function ComposePane({ tab, accounts, onChange, onSent, onSavedDraft, onD
     try {
       await api.saveGmailDraft(buildRequest());
       onSavedDraft(tab.id);
+      notify({ intent: "success", title: "Entwurf in Gmail gespeichert" });
     } catch (e) {
       setError(String(e));
     } finally {

@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { ask } from "@tauri-apps/plugin-dialog";
 import {
   Button,
   Checkbox,
@@ -24,6 +25,7 @@ import {
   Clock20Regular,
   Copy20Regular,
   Delete20Regular,
+  Dismiss20Regular,
   Edit16Regular,
   Edit20Regular,
   Location20Regular,
@@ -52,6 +54,23 @@ const START_HOUR = 6;
 const END_HOUR = 22;
 const HOUR_HEIGHT = 54;
 const HOURS = Array.from({ length: END_HOUR - START_HOUR }, (_, i) => START_HOUR + i);
+const GRID_HEIGHT = HOURS.length * HOUR_HEIGHT;
+const MIN_EVENT_HEIGHT = 26;
+const HOUR_MS = 3_600_000;
+const LOAD_ERROR_PREFIX = "Kalender konnten nicht geladen werden: ";
+
+/** A timed event as drawn in one day column of the week/day grid. */
+interface TimedLayoutItem {
+  ev: CalendarEvent;
+  top: number;
+  height: number;
+  /** Column inside its overlap cluster (0-based) and the cluster's column count. */
+  col: number;
+  cols: number;
+  /** The event continues above / below the visible hours of this day (or into another day). */
+  cutTop: boolean;
+  cutBottom: boolean;
+}
 
 export function CalendarView({ accounts, activeAccount, sidebarOpen, onToggleSidebar, refreshTick, prefillMail, onConsumePrefill }: Props) {
   const [viewMode, setViewMode] = useState<ViewMode>("month");
@@ -60,15 +79,27 @@ export function CalendarView({ accounts, activeAccount, sidebarOpen, onToggleSid
   const [events, setEvents] = useState<CalendarEvent[]>([]);
   const [syncing, setSyncing] = useState(false);
   const [syncError, setSyncError] = useState("");
+  // Errors from loading, toggling visibility and deleting outside a dialog.
+  const [actionError, setActionError] = useState("");
+  // Initial loading indicator: until the first local load finished (and, if the local
+  // cache is still empty, until the first sync finished).
+  const [localLoaded, setLocalLoaded] = useState(false);
+  const [initialSyncDone, setInitialSyncDone] = useState(false);
+  const [deleting, setDeleting] = useState(false);
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
   const [sidebarWidth, setSidebarWidth] = useState(() => loadPaneWidth("cal.sidebar", 235, 180, 360));
+  // Roving tab stop of the month grid (one focusable day cell, arrow keys move it).
+  const [focusDayKey, setFocusDayKey] = useState(() => toDateInput(new Date()));
+  const monthGridRef = useRef<HTMLDivElement>(null);
 
   // Detail modal
   const [detailEvent, setDetailEvent] = useState<CalendarEvent | null>(null);
+  const [detailError, setDetailError] = useState("");
 
   // Create / Edit modal
   const [editorOpen, setEditorOpen] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
+  const [editingEvent, setEditingEvent] = useState<CalendarEvent | null>(null);
   const [editingAccountId, setEditingAccountId] = useState<string>("");
   const [editingCalendarId, setEditingCalendarId] = useState<string>("primary");
   const [title, setTitle] = useState("");
@@ -170,18 +201,41 @@ export function CalendarView({ accounts, activeAccount, sidebarOpen, onToggleSid
     };
   }, [anchorDate, viewMode]);
 
+  // The visible range as of the latest render. loadLocal reads it from here, so a load that
+  // runs after a long sync (whose closure is from an older render) still loads what is on
+  // screen now instead of the range that was visible when the sync started.
+  const loadParamsRef = useRef({ hasAccounts: accounts.length > 0, startMs: 0, endMs: 0 });
+  loadParamsRef.current = {
+    hasAccounts: accounts.length > 0,
+    startMs: rangeStart.getTime() - 86_400_000,
+    endMs: rangeEnd.getTime() + 86_400_000,
+  };
+  // Request counter: only the most recently started load may write its result, so a slow
+  // response for a previous month/week can't overwrite the one for the current page.
+  const loadSeqRef = useRef(0);
+
+  /** Loads calendars + events of the visible range from the local DB. Never throws. */
   const loadLocal = async () => {
-    if (accounts.length === 0) {
+    const seq = ++loadSeqRef.current;
+    const { hasAccounts, startMs, endMs } = loadParamsRef.current;
+    if (!hasAccounts) {
       setCalendars([]);
       setEvents([]);
+      setLocalLoaded(true);
       return;
     }
-    const [cals, evs] = await Promise.all([
-      api.listCalendars(null),
-      api.listCalendarEvents(null, rangeStart.getTime() - 86_400_000, rangeEnd.getTime() + 86_400_000),
-    ]);
-    setCalendars(cals);
-    setEvents(evs);
+    try {
+      const [cals, evs] = await Promise.all([api.listCalendars(null), api.listCalendarEvents(null, startMs, endMs)]);
+      if (seq !== loadSeqRef.current) return;
+      setCalendars(cals);
+      setEvents(evs);
+      setActionError((prev) => (prev.startsWith(LOAD_ERROR_PREFIX) ? "" : prev));
+    } catch (e) {
+      if (seq !== loadSeqRef.current) return;
+      setActionError(`${LOAD_ERROR_PREFIX}${String(e)}`);
+    } finally {
+      if (seq === loadSeqRef.current) setLocalLoaded(true);
+    }
   };
 
   const syncAllCalendars = async () => {
@@ -190,12 +244,13 @@ export function CalendarView({ accounts, activeAccount, sidebarOpen, onToggleSid
     setSyncError("");
     try {
       await api.syncCalendarNow(null);
-      await loadLocal();
     } catch (e) {
       setSyncError(String(e));
-      await loadLocal();
     } finally {
+      // Show whatever is cached locally, also when the sync failed.
+      await loadLocal();
       setSyncing(false);
+      setInitialSyncDone(true);
     }
   };
 
@@ -214,7 +269,12 @@ export function CalendarView({ accounts, activeAccount, sidebarOpen, onToggleSid
   };
 
   const toggleCalendar = async (cal: CalendarInfo) => {
-    await api.setCalendarVisibility(cal.accountId, cal.id, !cal.isVisible);
+    try {
+      await api.setCalendarVisibility(cal.accountId, cal.id, !cal.isVisible);
+    } catch (e) {
+      setActionError(`Sichtbarkeit von „${cal.summary}" konnte nicht geändert werden: ${String(e)}`);
+      return;
+    }
     await loadLocal();
   };
 
@@ -233,6 +293,7 @@ export function CalendarView({ accounts, activeAccount, sidebarOpen, onToggleSid
     const primary = calendars.find((c) => c.accountId === accId && c.isPrimary);
     setDetailEvent(null);
     setEditingId(null);
+    setEditingEvent(null);
     setEditingAccountId(accId);
     setEditingCalendarId(primary?.id ?? "primary");
     setTitle("");
@@ -257,6 +318,7 @@ export function CalendarView({ accounts, activeAccount, sidebarOpen, onToggleSid
   const openEditModal = (ev: CalendarEvent) => {
     setDetailEvent(null);
     setEditingId(ev.id);
+    setEditingEvent(ev);
     setEditingAccountId(ev.accountId);
     setEditingCalendarId(ev.calendarId || "primary");
     setTitle(ev.title);
@@ -371,25 +433,63 @@ export function CalendarView({ accounts, activeAccount, sidebarOpen, onToggleSid
     }
   };
 
-  const deleteEventById = async (ev: CalendarEvent) => {
+  const openDetail = (ev: CalendarEvent) => {
+    setDetailError("");
+    setDetailEvent(ev);
+  };
+
+  /**
+   * Asks before deleting and then deletes the event (locally and in Google Kalender).
+   * Errors go to `onError` (the open dialog) or, without a dialog, to the banner.
+   */
+  const deleteEventById = async (ev: CalendarEvent, onError: (msg: string) => void = setActionError) => {
+    if (deleting) return;
+    if (!(await confirmDeleteEvent(ev))) return;
+    setDeleting(true);
+    onError("");
     try {
       await api.deleteCalendarEvent(ev.accountId, ev.id, ev.calendarId);
-      if (detailEvent?.id === ev.id) setDetailEvent(null);
+      setDetailEvent((cur) => (cur?.id === ev.id ? null : cur));
       if (editingId === ev.id) setEditorOpen(false);
       await loadLocal();
     } catch (e) {
-      setSyncError(String(e));
+      onError(`Termin „${ev.title}" konnte nicht gelöscht werden: ${String(e)}`);
+    } finally {
+      setDeleting(false);
     }
   };
 
   const openEventContextMenu = (e: React.MouseEvent, ev: CalendarEvent) => {
     e.preventDefault();
     e.stopPropagation();
+    openEventContextMenuAt(e.clientX, e.clientY, ev);
+  };
+
+  /** Keyboard on an event chip: Enter/Space = Details, Entf = Löschen, Kontextmenü/Umschalt+F10 = Menü. */
+  const onEventKeyDown = (e: React.KeyboardEvent<HTMLElement>, ev: CalendarEvent) => {
+    if (e.target !== e.currentTarget) return; // keys on the edit button inside the chip
+    if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      e.stopPropagation();
+      openDetail(ev);
+    } else if (e.key === "Delete") {
+      e.preventDefault();
+      e.stopPropagation();
+      void deleteEventById(ev);
+    } else if (e.key === "ContextMenu" || (e.key === "F10" && e.shiftKey)) {
+      e.preventDefault();
+      e.stopPropagation();
+      const rect = e.currentTarget.getBoundingClientRect();
+      openEventContextMenuAt(rect.left + 12, rect.bottom, ev);
+    }
+  };
+
+  const openEventContextMenuAt = (x: number, y: number, ev: CalendarEvent) => {
     setContextMenu({
-      x: e.clientX,
-      y: e.clientY,
+      x,
+      y,
       items: [
-        { label: "Details anzeigen", icon: <CalendarLtr20Regular />, onClick: () => setDetailEvent(ev) },
+        { label: "Details anzeigen", icon: <CalendarLtr20Regular />, onClick: () => openDetail(ev) },
         { label: "Termin bearbeiten", icon: <Edit20Regular />, onClick: () => openEditModal(ev) },
         {
           label: "Titel & Zeit kopieren",
@@ -398,7 +498,7 @@ export function CalendarView({ accounts, activeAccount, sidebarOpen, onToggleSid
             navigator.clipboard.writeText(`${ev.title} (${formatEventRange(ev)})`),
         },
         { type: "separator" },
-        { label: "Termin löschen", icon: <Delete20Regular />, danger: true, onClick: () => deleteEventById(ev) },
+        { label: "Termin löschen", icon: <Delete20Regular />, danger: true, onClick: () => void deleteEventById(ev) },
       ],
     });
   };
@@ -434,6 +534,42 @@ export function CalendarView({ accounts, activeAccount, sidebarOpen, onToggleSid
 
   const eventsForDay = (day: Date): CalendarEvent[] => eventsByDay.get(toDateInput(day)) ?? [];
 
+  // Positions of the timed events per visible day of the week/day grid (clipped to the day
+  // and the visible hours, overlapping events side by side). Only recomputed when the
+  // events or the visible days change.
+  const timedLayoutByDay = useMemo(() => {
+    const map = new Map<string, TimedLayoutItem[]>();
+    if (viewMode === "month") return map;
+    for (const day of weekDays) {
+      const key = toDateInput(day);
+      map.set(key, layoutTimedDay(day, (eventsByDay.get(key) ?? []).filter((ev) => !ev.isAllDay)));
+    }
+    return map;
+  }, [eventsByDay, weekDays, viewMode]);
+
+  /** Arrow keys / Home / End move the roving focus between the month day cells. */
+  const onMonthCellKeyDown = (e: React.KeyboardEvent<HTMLDivElement>, index: number, day: Date) => {
+    if (e.target !== e.currentTarget) return; // keys on an event chip inside the cell
+    if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      openCreateModal(day);
+      return;
+    }
+    let next = index;
+    if (e.key === "ArrowLeft") next = index - 1;
+    else if (e.key === "ArrowRight") next = index + 1;
+    else if (e.key === "ArrowUp") next = index - 7;
+    else if (e.key === "ArrowDown") next = index + 7;
+    else if (e.key === "Home") next = index - (index % 7);
+    else if (e.key === "End") next = index - (index % 7) + 6;
+    else return;
+    e.preventDefault();
+    if (next < 0 || next >= monthDays.length) return;
+    const key = toDateInput(monthDays[next]);
+    setFocusDayKey(key);
+    monthGridRef.current?.querySelector<HTMLElement>(`[data-day="${key}"]`)?.focus();
+  };
+
   const getEventColor = (ev: CalendarEvent) =>
     calendarMetaMap.get(`${ev.accountId}:${ev.calendarId}`)?.colorHex ?? "#0f6cbd";
 
@@ -443,6 +579,24 @@ export function CalendarView({ accounts, activeAccount, sidebarOpen, onToggleSid
   const nowTopPx = (nowMinutes / 60) * HOUR_HEIGHT;
   const needsScopeUpgrade = syncError.includes("SCOPE_UPGRADE_REQUIRED") || syncError.includes("403");
   const editorCalendars = calendars.filter((c) => c.accountId === editingAccountId);
+  const initialLoading =
+    accounts.length > 0 &&
+    (!localLoaded || (!initialSyncDone && syncing && calendars.length === 0 && events.length === 0));
+  // The month cell that is the grid's tab stop: the last focused day if it is visible,
+  // otherwise today (if visible) or the first day of the shown month.
+  const monthTabKey = (() => {
+    const keys = monthDays.map(toDateInput);
+    if (keys.includes(focusDayKey)) return focusDayKey;
+    const today = toDateInput(now);
+    if (keys.includes(today)) return today;
+    return toDateInput(new Date(anchorDate.getFullYear(), anchorDate.getMonth(), 1));
+  })();
+  const stepLabel = (dir: -1 | 1) =>
+    viewMode === "day"
+      ? dir < 0 ? "Vorheriger Tag" : "Nächster Tag"
+      : viewMode === "week"
+        ? dir < 0 ? "Vorherige Woche" : "Nächste Woche"
+        : dir < 0 ? "Vorheriger Monat" : "Nächster Monat";
 
   return (
     <div className="cal-shell">
@@ -492,7 +646,18 @@ export function CalendarView({ accounts, activeAccount, sidebarOpen, onToggleSid
                   {accCals.map((cal) => (
                     <div
                       key={`${cal.accountId}:${cal.id}`}
+                      className="cal-calendar-toggle"
+                      role="checkbox"
+                      aria-checked={cal.isVisible}
+                      aria-label={`Kalender ${cal.summary} anzeigen`}
+                      tabIndex={0}
                       onClick={() => toggleCalendar(cal)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" || e.key === " ") {
+                          e.preventDefault();
+                          void toggleCalendar(cal);
+                        }
+                      }}
                       style={{
                         display: "flex",
                         alignItems: "center",
@@ -502,7 +667,14 @@ export function CalendarView({ accounts, activeAccount, sidebarOpen, onToggleSid
                         cursor: "pointer",
                       }}
                     >
-                      <Checkbox checked={cal.isVisible} onChange={() => {}} style={{ pointerEvents: "none" }} />
+                      {/* Visual only: the row is the checkbox (role, focus, keys). */}
+                      <Checkbox
+                        checked={cal.isVisible}
+                        onChange={() => {}}
+                        aria-hidden
+                        input={{ tabIndex: -1 }}
+                        style={{ pointerEvents: "none" }}
+                      />
                       <span
                         style={{
                           width: 10,
@@ -534,7 +706,7 @@ export function CalendarView({ accounts, activeAccount, sidebarOpen, onToggleSid
       )}
 
       {/* Full-Width Calendar Grid */}
-      <div className="cal-main">
+      <div className="cal-main" style={{ position: "relative" }} aria-busy={initialLoading}>
         <div
           style={{
             height: 52,
@@ -552,6 +724,8 @@ export function CalendarView({ accounts, activeAccount, sidebarOpen, onToggleSid
               appearance="subtle"
               icon={<PanelLeft20Regular />}
               title={sidebarOpen ? "Kalenderleiste ausblenden" : "Kalenderleiste einblenden"}
+              aria-label={sidebarOpen ? "Kalenderleiste ausblenden" : "Kalenderleiste einblenden"}
+              aria-expanded={sidebarOpen}
               onClick={onToggleSidebar}
             />
             {!sidebarOpen && (
@@ -559,12 +733,29 @@ export function CalendarView({ accounts, activeAccount, sidebarOpen, onToggleSid
                 Neuer Termin
               </Button>
             )}
-            <Button appearance="subtle" icon={<ChevronLeft20Regular />} onClick={() => step(-1)} />
+            <Button
+              appearance="subtle"
+              icon={<ChevronLeft20Regular />}
+              title={stepLabel(-1)}
+              aria-label={stepLabel(-1)}
+              onClick={() => step(-1)}
+            />
             <Button appearance="subtle" onClick={() => setAnchorDate(new Date())}>
               Heute
             </Button>
-            <Button appearance="subtle" icon={<ChevronRight20Regular />} onClick={() => step(1)} />
-            <Text size={400} weight="semibold" style={{ marginLeft: 8, textTransform: "capitalize" }}>
+            <Button
+              appearance="subtle"
+              icon={<ChevronRight20Regular />}
+              title={stepLabel(1)}
+              aria-label={stepLabel(1)}
+              onClick={() => step(1)}
+            />
+            <Text
+              size={400}
+              weight="semibold"
+              aria-live="polite"
+              style={{ marginLeft: 8, textTransform: "capitalize" }}
+            >
               {headerLabel}
             </Text>
           </div>
@@ -579,13 +770,28 @@ export function CalendarView({ accounts, activeAccount, sidebarOpen, onToggleSid
             >
               Sync
             </Button>
-            <Button appearance={viewMode === "day" ? "primary" : "subtle"} size="small" onClick={() => setViewMode("day")}>
+            <Button
+              appearance={viewMode === "day" ? "primary" : "subtle"}
+              size="small"
+              aria-pressed={viewMode === "day"}
+              onClick={() => setViewMode("day")}
+            >
               Tag
             </Button>
-            <Button appearance={viewMode === "week" ? "primary" : "subtle"} size="small" onClick={() => setViewMode("week")}>
+            <Button
+              appearance={viewMode === "week" ? "primary" : "subtle"}
+              size="small"
+              aria-pressed={viewMode === "week"}
+              onClick={() => setViewMode("week")}
+            >
               Woche
             </Button>
-            <Button appearance={viewMode === "month" ? "primary" : "subtle"} size="small" onClick={() => setViewMode("month")}>
+            <Button
+              appearance={viewMode === "month" ? "primary" : "subtle"}
+              size="small"
+              aria-pressed={viewMode === "month"}
+              onClick={() => setViewMode("month")}
+            >
               Monat
             </Button>
           </div>
@@ -619,6 +825,40 @@ export function CalendarView({ accounts, activeAccount, sidebarOpen, onToggleSid
           </div>
         )}
 
+        {actionError && (
+          <div
+            role="alert"
+            style={{
+              padding: "10px 16px",
+              background: "var(--colorNeutralBackground3)",
+              borderBottom: "1px solid var(--colorNeutralStroke2)",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 12,
+            }}
+          >
+            <Text size={200} style={{ color: "var(--colorPaletteRedForeground1)" }}>
+              {actionError}
+            </Text>
+            <Button
+              appearance="subtle"
+              size="small"
+              icon={<Dismiss20Regular />}
+              title="Meldung schließen"
+              aria-label="Meldung schließen"
+              onClick={() => setActionError("")}
+            />
+          </div>
+        )}
+
+        {initialLoading && (
+          <div className="cal-loading" role="status">
+            <Spinner size="tiny" />
+            <Text size={200}>Kalender wird geladen…</Text>
+          </div>
+        )}
+
         {/* MONTH GRID */}
         {viewMode === "month" && (
           <>
@@ -629,18 +869,29 @@ export function CalendarView({ accounts, activeAccount, sidebarOpen, onToggleSid
                 </div>
               ))}
             </div>
-            <div className="cal-month-grid">
-              {monthDays.map((day) => {
+            <div className="cal-month-grid" ref={monthGridRef}>
+              {monthDays.map((day, index) => {
                 const isToday = day.toDateString() === todayStr;
                 const isOtherMonth = day.getMonth() !== anchorDate.getMonth();
                 const dayEvents = eventsForDay(day);
+                const dayKey = toDateInput(day);
                 return (
                   <div
                     key={day.toISOString()}
                     className={`cal-day-cell ${isOtherMonth ? "other-month" : ""}`}
+                    data-day={dayKey}
+                    role="group"
+                    aria-label={`${day.toLocaleDateString("de-DE", { weekday: "long", day: "numeric", month: "long", year: "numeric" })}, ${countLabel(dayEvents.length)}`}
+                    aria-description="Eingabetaste: neuer Termin an diesem Tag. Pfeiltasten: anderer Tag."
+                    aria-current={isToday ? "date" : undefined}
+                    tabIndex={dayKey === monthTabKey ? 0 : -1}
+                    onFocus={() => setFocusDayKey(dayKey)}
+                    onKeyDown={(e) => onMonthCellKeyDown(e, index, day)}
                     onClick={() => openCreateModal(day)}
                   >
-                    <div className={`cal-day-num ${isToday ? "today" : ""}`}>{day.getDate()}</div>
+                    <div className={`cal-day-num ${isToday ? "today" : ""}`} aria-hidden>
+                      {day.getDate()}
+                    </div>
                     {dayEvents.slice(0, 4).map((ev) => {
                       const color = getEventColor(ev);
                       return (
@@ -648,10 +899,14 @@ export function CalendarView({ accounts, activeAccount, sidebarOpen, onToggleSid
                           key={`${ev.accountId}:${ev.calendarId}:${ev.id}`}
                           className="cal-event-pill"
                           style={{ borderLeftColor: color, background: `${color}2b`, color: "var(--colorNeutralForeground1)" }}
+                          role="button"
+                          tabIndex={0}
+                          aria-label={eventAriaLabel(ev)}
                           onClick={(e) => {
                             e.stopPropagation();
-                            setDetailEvent(ev);
+                            openDetail(ev);
                           }}
+                          onKeyDown={(e) => onEventKeyDown(e, ev)}
                           onContextMenu={(e) => openEventContextMenu(e, ev)}
                           title={ev.title}
                         >
@@ -666,6 +921,7 @@ export function CalendarView({ accounts, activeAccount, sidebarOpen, onToggleSid
                           <button
                             className="cal-event-edit-btn"
                             title="Termin bearbeiten"
+                            aria-label={`${ev.title} bearbeiten`}
                             onClick={(e) => {
                               e.stopPropagation();
                               openEditModal(ev);
@@ -754,13 +1010,19 @@ export function CalendarView({ accounts, activeAccount, sidebarOpen, onToggleSid
                           key={`${ev.accountId}:${ev.calendarId}:${ev.id}`}
                           className="cal-event-pill"
                           style={{ borderLeftColor: color, background: `${color}2b`, color: "var(--colorNeutralForeground1)" }}
-                          onClick={() => setDetailEvent(ev)}
+                          role="button"
+                          tabIndex={0}
+                          aria-label={eventAriaLabel(ev)}
+                          title={ev.title}
+                          onClick={() => openDetail(ev)}
+                          onKeyDown={(e) => onEventKeyDown(e, ev)}
                           onContextMenu={(e) => openEventContextMenu(e, ev)}
                         >
                           <span className="cal-event-pill-text">{ev.title}</span>
                           <button
                             className="cal-event-edit-btn"
                             title="Termin bearbeiten"
+                            aria-label={`${ev.title} bearbeiten`}
                             onClick={(e) => {
                               e.stopPropagation();
                               openEditModal(ev);
@@ -788,40 +1050,73 @@ export function CalendarView({ accounts, activeAccount, sidebarOpen, onToggleSid
 
                 {weekDays.map((day) => {
                   const isToday = day.toDateString() === todayStr;
-                  const timedEvents = eventsForDay(day).filter((ev) => !ev.isAllDay);
+                  const timedLayout = timedLayoutByDay.get(toDateInput(day)) ?? [];
                   return (
-                    <div key={`col-${day.toISOString()}`} className="cal-time-col">
+                    // Keyboard: the day column is one tab stop (instead of 16 hour slots per
+                    // day); Enter creates an event on that day at the default time 09:00.
+                    <div
+                      key={`col-${day.toISOString()}`}
+                      className="cal-time-col"
+                      role="group"
+                      tabIndex={0}
+                      aria-label={`${day.toLocaleDateString("de-DE", { weekday: "long", day: "numeric", month: "long", year: "numeric" })}, ${countLabel(timedLayout.length)} mit Uhrzeit`}
+                      aria-description="Eingabetaste: neuer Termin an diesem Tag um 09:00."
+                      aria-current={isToday ? "date" : undefined}
+                      onKeyDown={(e) => {
+                        if (e.target !== e.currentTarget) return;
+                        if (e.key === "Enter" || e.key === " ") {
+                          e.preventDefault();
+                          openCreateModal(day);
+                        }
+                      }}
+                    >
                       {HOURS.map((h) => (
                         <div key={h} className="cal-hour-slot" onClick={() => openCreateModal(day, h)} />
                       ))}
 
-                      {isToday && nowTopPx >= 0 && nowTopPx <= HOURS.length * HOUR_HEIGHT && (
+                      {isToday && nowTopPx >= 0 && nowTopPx <= GRID_HEIGHT && (
                         <div className="cal-now-line" style={{ top: nowTopPx }} />
                       )}
 
-                      {timedEvents.map((ev) => {
-                        const s = new Date(ev.startUnixMs);
-                        const e = new Date(ev.endUnixMs);
-                        const startMin = (s.getHours() - START_HOUR) * 60 + s.getMinutes();
-                        const durMin = Math.max(30, (e.getTime() - s.getTime()) / 60_000);
-                        const top = Math.max(0, (startMin / 60) * HOUR_HEIGHT);
-                        const height = Math.max(26, (durMin / 60) * HOUR_HEIGHT - 2);
+                      {timedLayout.map(({ ev, top, height, col, cols, cutTop, cutBottom }) => {
                         const color = getEventColor(ev);
+                        const widthPct = 100 / cols;
+                        const padLeft = col === 0 ? 3 : 1;
+                        const padRight = col === cols - 1 ? 3 : 1;
                         return (
                           <div
                             key={`${ev.accountId}:${ev.calendarId}:${ev.id}`}
                             className="cal-time-event"
+                            role="button"
+                            tabIndex={0}
+                            aria-label={eventAriaLabel(ev)}
+                            title={`${ev.title} (${formatEventRange(ev)})`}
                             style={{
                               top,
                               height,
+                              left: `calc(${col * widthPct}% + ${padLeft}px)`,
+                              width: `calc(${widthPct}% - ${padLeft + padRight}px)`,
+                              right: "auto",
                               borderLeftColor: color,
                               background: `${color}30`,
                               color: "var(--colorNeutralForeground1)",
+                              // Flat, dashed edge where the event continues outside the visible hours.
+                              ...(cutTop && {
+                                borderTopLeftRadius: 0,
+                                borderTopRightRadius: 0,
+                                borderTop: `1px dashed ${color}`,
+                              }),
+                              ...(cutBottom && {
+                                borderBottomLeftRadius: 0,
+                                borderBottomRightRadius: 0,
+                                borderBottom: `1px dashed ${color}`,
+                              }),
                             }}
                             onClick={(clickEv) => {
                               clickEv.stopPropagation();
-                              setDetailEvent(ev);
+                              openDetail(ev);
                             }}
+                            onKeyDown={(keyEv) => onEventKeyDown(keyEv, ev)}
                             onContextMenu={(ctxEv) => openEventContextMenu(ctxEv, ev)}
                           >
                             <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
@@ -831,6 +1126,7 @@ export function CalendarView({ accounts, activeAccount, sidebarOpen, onToggleSid
                               <button
                                 className="cal-event-edit-btn"
                                 title="Termin bearbeiten"
+                                aria-label={`${ev.title} bearbeiten`}
                                 onClick={(btnEv) => {
                                   btnEv.stopPropagation();
                                   openEditModal(ev);
@@ -839,9 +1135,18 @@ export function CalendarView({ accounts, activeAccount, sidebarOpen, onToggleSid
                                 <Edit16Regular />
                               </button>
                             </div>
-                            <div style={{ fontSize: 11, opacity: 0.78 }}>
-                              {s.toLocaleTimeString("de-DE", { hour: "2-digit", minute: "2-digit" })} –{" "}
-                              {e.toLocaleTimeString("de-DE", { hour: "2-digit", minute: "2-digit" })}
+                            <div
+                              style={{
+                                fontSize: 11,
+                                opacity: 0.78,
+                                whiteSpace: "nowrap",
+                                overflow: "hidden",
+                                textOverflow: "ellipsis",
+                              }}
+                            >
+                              {cutTop && <span aria-hidden>↑ </span>}
+                              {formatTimeSpan(ev)}
+                              {cutBottom && <span aria-hidden> ↓</span>}
                             </div>
                           </div>
                         );
@@ -937,12 +1242,19 @@ export function CalendarView({ accounts, activeAccount, sidebarOpen, onToggleSid
                     {detailEvent.description}
                   </div>
                 )}
+
+                {detailError && (
+                  <Text role="alert" size={200} style={{ color: "var(--colorPaletteRedForeground1)" }}>
+                    {detailError}
+                  </Text>
+                )}
               </DialogContent>
               <DialogActions>
                 <Button
                   appearance="subtle"
-                  icon={<Delete20Regular />}
-                  onClick={() => deleteEventById(detailEvent)}
+                  icon={deleting ? <Spinner size="tiny" /> : <Delete20Regular />}
+                  disabled={deleting}
+                  onClick={() => void deleteEventById(detailEvent, setDetailError)}
                 >
                   Löschen
                 </Button>
@@ -1062,12 +1374,23 @@ export function CalendarView({ accounts, activeAccount, sidebarOpen, onToggleSid
               <Textarea placeholder="Beschreibung" value={description} onChange={(_, d) => setDescription(d.value)} rows={4} />
 
               {editorError && (
-                <Text size={200} style={{ color: "var(--colorPaletteRedForeground1)" }}>
+                <Text role="alert" size={200} style={{ color: "var(--colorPaletteRedForeground1)" }}>
                   {editorError}
                 </Text>
               )}
             </DialogContent>
             <DialogActions>
+              {editingEvent && (
+                <Button
+                  appearance="subtle"
+                  icon={deleting ? <Spinner size="tiny" /> : <Delete20Regular />}
+                  disabled={deleting || saving}
+                  style={{ marginRight: "auto" }}
+                  onClick={() => void deleteEventById(editingEvent, setEditorError)}
+                >
+                  Löschen
+                </Button>
+              )}
               <Button appearance="secondary" onClick={() => setEditorOpen(false)}>
                 Abbrechen
               </Button>
@@ -1100,5 +1423,122 @@ function formatEventRange(ev: CalendarEvent): string {
   }
   const s = new Date(ev.startUnixMs);
   const e = new Date(ev.endUnixMs);
-  return `${s.toLocaleDateString("de-DE", { weekday: "long", day: "2-digit", month: "long", year: "numeric" })}, ${s.toLocaleTimeString("de-DE", { hour: "2-digit", minute: "2-digit" })} – ${e.toLocaleTimeString("de-DE", { hour: "2-digit", minute: "2-digit" })}`;
+  const longDate: Intl.DateTimeFormatOptions = { weekday: "long", day: "2-digit", month: "long", year: "numeric" };
+  if (s.toDateString() !== e.toDateString()) {
+    // Overnight / multi-day timed event: name both days.
+    return `${s.toLocaleDateString("de-DE", longDate)}, ${formatTime(s)} – ${e.toLocaleDateString("de-DE", longDate)}, ${formatTime(e)}`;
+  }
+  return `${s.toLocaleDateString("de-DE", longDate)}, ${formatTime(s)} – ${formatTime(e)}`;
+}
+
+function formatTime(d: Date): string {
+  return d.toLocaleTimeString("de-DE", { hour: "2-digit", minute: "2-digit" });
+}
+
+/** Short time range for a chip: "09:00 – 10:00", or with dates when it spans midnight. */
+function formatTimeSpan(ev: CalendarEvent): string {
+  const s = new Date(ev.startUnixMs);
+  const e = new Date(ev.endUnixMs);
+  if (s.toDateString() === e.toDateString()) return `${formatTime(s)} – ${formatTime(e)}`;
+  const shortDate = (d: Date) => d.toLocaleDateString("de-DE", { day: "2-digit", month: "2-digit" });
+  return `${shortDate(s)} ${formatTime(s)} – ${shortDate(e)} ${formatTime(e)}`;
+}
+
+function countLabel(n: number): string {
+  return n === 0 ? "keine Termine" : n === 1 ? "1 Termin" : `${n} Termine`;
+}
+
+function eventAriaLabel(ev: CalendarEvent): string {
+  return `${ev.title}, ${formatEventRange(ev)}${ev.location ? `, ${ev.location}` : ""}`;
+}
+
+/**
+ * Whether the event is one occurrence of a recurring series. The sync expands series with
+ * `singleEvents=true` and does not store `recurringEventId`, but Google gives occurrences the
+ * id `<seriesId>_<originalStart>` (e.g. `abc123_20261127T090000Z`, all-day `abc123_20261127`);
+ * Google event ids themselves only use the characters a–v and 0–9, so the suffix is unambiguous.
+ */
+function isRecurringOccurrence(ev: CalendarEvent): boolean {
+  return /_\d{8}(T\d{6}Z?)?$/.test(ev.id);
+}
+
+/** Confirmation before deleting an event; the deletion also happens in Google Kalender. */
+async function confirmDeleteEvent(ev: CalendarEvent): Promise<boolean> {
+  const name = ev.title.trim() || "(Ohne Titel)";
+  let text: string;
+  if (isRecurringOccurrence(ev)) {
+    text =
+      `Soll dieses Vorkommen der Terminserie „${name}" (${formatEventRange(ev)}) gelöscht werden?\n\n` +
+      "Es wird auch in Google Kalender gelöscht. Die übrigen Termine der Serie bleiben erhalten.";
+  } else if (ev.recurrenceRule) {
+    text =
+      `Soll die gesamte Terminserie „${name}" gelöscht werden?\n\n` +
+      "Alle Termine der Serie werden auch in Google Kalender gelöscht.";
+  } else {
+    text = `Soll der Termin „${name}" (${formatEventRange(ev)}) gelöscht werden?\n\nEr wird auch in Google Kalender gelöscht.`;
+  }
+  return ask(text, { title: "Termin löschen", kind: "warning", okLabel: "Löschen", cancelLabel: "Abbrechen" });
+}
+
+/**
+ * Lays out the timed events of one day column:
+ * - clips each event to this day (continuation days start at 00:00, the first day ends at
+ *   midnight) and then to the visible hours START_HOUR–END_HOUR; `cutTop`/`cutBottom` mark
+ *   the clipped edges. Events completely outside the visible hours are pinned as a minimum
+ *   height chip to the top or bottom edge so they stay reachable.
+ * - places overlapping events side by side: sorted by top, split into clusters of
+ *   transitively overlapping events, each event goes into the first free column of its
+ *   cluster, and all events of a cluster share its column count (width = 1/columns).
+ *   Sorting dominates: O(n log n) plus O(n · columns).
+ * Overlap is decided on the drawn pixel boxes, so short events stretched to the minimum
+ * height don't cover each other either.
+ */
+function layoutTimedDay(day: Date, evs: CalendarEvent[]): TimedLayoutItem[] {
+  const y = day.getFullYear();
+  const m = day.getMonth();
+  const d = day.getDate();
+  const dayStart = new Date(y, m, d).getTime();
+  const dayEnd = new Date(y, m, d + 1).getTime(); // DST-safe next midnight
+  const visStart = new Date(y, m, d, START_HOUR).getTime();
+  const visEnd = new Date(y, m, d, END_HOUR).getTime();
+  const clamp = (v: number) => Math.min(visEnd, Math.max(visStart, v));
+
+  const items: TimedLayoutItem[] = evs.map((ev) => {
+    const segStart = Math.max(ev.startUnixMs, dayStart);
+    const segEnd = Math.min(Math.max(ev.endUnixMs, ev.startUnixMs), dayEnd);
+    const vs = clamp(segStart);
+    const ve = clamp(segEnd);
+    const height = Math.max(MIN_EVENT_HEIGHT, ((ve - vs) / HOUR_MS) * HOUR_HEIGHT - 2);
+    let top = ((vs - visStart) / HOUR_MS) * HOUR_HEIGHT;
+    if (top + height > GRID_HEIGHT) top = Math.max(0, GRID_HEIGHT - height);
+    return { ev, top, height, col: 0, cols: 1, cutTop: segStart < visStart, cutBottom: segEnd > visEnd };
+  });
+
+  items.sort((a, b) => a.top - b.top || b.top + b.height - (a.top + a.height));
+
+  let cluster: TimedLayoutItem[] = [];
+  let columnEnds: number[] = [];
+  let clusterEnd = -Infinity;
+  const closeCluster = () => {
+    for (const it of cluster) it.cols = columnEnds.length;
+    cluster = [];
+    columnEnds = [];
+    clusterEnd = -Infinity;
+  };
+  for (const it of items) {
+    const bottom = it.top + it.height;
+    if (cluster.length > 0 && it.top >= clusterEnd) closeCluster();
+    let col = columnEnds.findIndex((end) => end <= it.top);
+    if (col === -1) {
+      col = columnEnds.length;
+      columnEnds.push(bottom);
+    } else {
+      columnEnds[col] = bottom;
+    }
+    it.col = col;
+    cluster.push(it);
+    clusterEnd = Math.max(clusterEnd, bottom);
+  }
+  closeCluster();
+  return items;
 }

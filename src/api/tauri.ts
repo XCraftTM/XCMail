@@ -205,7 +205,10 @@ export const api = {
   /** Label change for every message of a conversation (archive, read, move, unstar …). */
   modifyThreadLabels: (accountId: string, threadId: string, addLabels: string[], removeLabels: string[]) =>
     invoke<void>("modify_thread_labels", { accountId, threadId, addLabels, removeLabels }),
-  trashThread: (accountId: string, threadId: string) => invoke<void>("trash_thread", { accountId, threadId }),
+  /** Resolves to whether the thread was in the inbox (pass that to untrashThread for undo). */
+  trashThread: (accountId: string, threadId: string) => invoke<boolean>("trash_thread", { accountId, threadId }),
+  untrashThread: (accountId: string, threadId: string, restoreInbox: boolean) =>
+    invoke<void>("untrash_thread", { accountId, threadId, restoreInbox }),
   sendMail: (request: ComposeRequest) => invoke<string>("send_mail", { request }),
   saveGmailDraft: (request: ComposeRequest) => invoke<string>("save_gmail_draft", { request }),
   /** Rejects with an error starting with DANGEROUS_ATTACHMENT_PREFIX for executable files

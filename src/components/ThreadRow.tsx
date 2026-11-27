@@ -15,10 +15,13 @@ import { SenderAvatar } from "./SenderAvatar";
 interface Props {
   thread: MailThreadSummary;
   isSelected: boolean;
+  /** The one row reachable with Tab (roving tabindex): the selected row, or the first. */
+  tabbable: boolean;
   accounts: Account[];
   /** All handlers must have stable identities (see useStableCallback), or memo is useless. */
   onSelect: (t: MailThreadSummary) => void;
-  onOpenContextMenu: (e: React.MouseEvent, t: MailThreadSummary) => void;
+  /** Right-click, or the context-menu key / Shift+F10 on a focused row. */
+  onOpenContextMenu: (at: { x: number; y: number }, t: MailThreadSummary) => void;
   onArchive: (t: MailThreadSummary) => void;
   onTrash: (t: MailThreadSummary) => void;
   onToggleUnread: (e: React.MouseEvent | null, t: MailThreadSummary) => void;
@@ -32,6 +35,7 @@ interface Props {
 export const ThreadRow = memo(function ThreadRow({
   thread: t,
   isSelected,
+  tabbable,
   accounts,
   onSelect,
   onOpenContextMenu,
@@ -43,15 +47,35 @@ export const ThreadRow = memo(function ThreadRow({
   return (
     <div
       className={`thread-row ${isSelected ? "selected" : ""} ${t.isUnread ? "unread" : ""}`}
+      data-thread-key={`${t.accountId}:${t.threadId}`}
+      role="option"
+      aria-selected={isSelected}
+      aria-label={`${t.isUnread ? "Ungelesen, " : ""}${t.fromName}: ${t.subject}, ${formatRelativeDate(t.latestDateUnixMs)}`}
+      tabIndex={tabbable ? 0 : -1}
+      onKeyDown={(e) => {
+        if (e.target !== e.currentTarget) return;
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          onSelect(t);
+        } else if (e.key === "ContextMenu" || (e.shiftKey && e.key === "F10")) {
+          e.preventDefault();
+          const r = e.currentTarget.getBoundingClientRect();
+          onOpenContextMenu({ x: r.left + 24, y: r.top + r.height / 2 }, t);
+        }
+      }}
       draggable
       onDragStart={(e) => {
         e.dataTransfer.setData(
-          "application/x-xcmail-thread",
+          "application/x-xcmail-thread", // = DND_THREAD in MailView
           JSON.stringify({ accountId: t.accountId, threadId: t.threadId })
         );
         e.dataTransfer.effectAllowed = "move";
       }}
-      onContextMenu={(e) => onOpenContextMenu(e, t)}
+      onContextMenu={(e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        onOpenContextMenu({ x: e.clientX, y: e.clientY }, t);
+      }}
       onClick={() => onSelect(t)}
     >
       <SenderAvatar name={t.fromName} email={t.fromEmail} accounts={accounts} size={36} style={{ marginTop: 2 }} />
@@ -69,7 +93,12 @@ export const ThreadRow = memo(function ThreadRow({
             )}
           </div>
 
-          <Text className="thread-row-time" size={200} style={{ opacity: 0.65, flexShrink: 0 }}>
+          <Text
+            className="thread-row-time"
+            size={200}
+            style={{ opacity: 0.65, flexShrink: 0 }}
+            title={new Date(t.latestDateUnixMs).toLocaleString("de-DE", { dateStyle: "full", timeStyle: "short" })}
+          >
             {formatRelativeDate(t.latestDateUnixMs)}
           </Text>
 
@@ -117,6 +146,10 @@ export const ThreadRow = memo(function ThreadRow({
         <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 6, marginTop: 2 }}>
           <span className="thread-snippet">{t.snippet}</span>
           <button
+            type="button"
+            tabIndex={-1}
+            aria-label={t.isStarred ? "Stern entfernen" : "Mit Stern markieren"}
+            aria-pressed={t.isStarred}
             onClick={(e) => onToggleStar(e, t)}
             style={{
               background: "transparent",
@@ -127,7 +160,7 @@ export const ThreadRow = memo(function ThreadRow({
               display: "flex",
               flexShrink: 0,
             }}
-            title="Markieren"
+            title={t.isStarred ? "Stern entfernen (S)" : "Mit Stern markieren (S)"}
           >
             {t.isStarred ? <Star20Filled /> : <Star20Regular />}
           </button>

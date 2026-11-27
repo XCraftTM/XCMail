@@ -6,6 +6,12 @@ use std::sync::Mutex;
 /// Schema version stored in `PRAGMA user_version`; see `migrate`.
 const SCHEMA_VERSION: i64 = 1;
 
+/// Which messages belong to the "Primary" folder: in the inbox and not sorted into
+/// Promotions / Social / Updates. Shared by `list_threads` and `get_folder_counts`, so the
+/// unread badge always matches the list.
+const PRIMARY_FILTER_SQL: &str = "INNER JOIN message_labels ml ON ml.account_id = m.account_id AND ml.message_id = m.id AND ml.label_id = 'INBOX'
+     AND NOT EXISTS (SELECT 1 FROM message_labels mlc WHERE mlc.account_id = m.account_id AND mlc.message_id = m.id AND mlc.label_id IN ('CATEGORY_PROMOTIONS','CATEGORY_SOCIAL','CATEGORY_UPDATES'))";
+
 pub struct Database {
     /// Connection for all writes (and the few reads that must happen inside a write).
     conn: Mutex<Connection>,
@@ -424,6 +430,22 @@ impl Database {
         Ok(())
     }
 
+    /// Whether any message of the conversation carries `label` locally.
+    pub fn thread_has_label(&self, account_id: &str, thread_id: &str, label: &str) -> Result<bool, String> {
+        let conn = self.reader()?;
+        conn.query_row(
+            "SELECT 1 FROM messages m
+             INNER JOIN message_labels ml ON ml.account_id = m.account_id AND ml.message_id = m.id
+             WHERE m.account_id = ?1 AND m.thread_id = ?2 AND ml.label_id = ?3
+             LIMIT 1",
+            params![account_id, thread_id, label],
+            |_| Ok(()),
+        )
+        .optional()
+        .map(|r| r.is_some())
+        .map_err(|e| e.to_string())
+    }
+
     pub fn message_exists(&self, account_id: &str, message_id: &str) -> Result<bool, String> {
         let conn = self.reader()?;
         conn.query_row(
@@ -482,6 +504,51 @@ impl Database {
         Ok(())
     }
 
+    /// After a full mail resync that re-listed the newest messages of `label`, removes local
+    /// messages with that label that are newer than `after_ms` (the oldest re-listed message)
+    /// but were not fetched again: they were deleted (or lost the label) on the server while
+    /// incremental history was unavailable. Older mail was not re-checked and is kept.
+    /// Returns how many messages were removed.
+    pub fn prune_label_window(
+        &self,
+        account_id: &str,
+        label: &str,
+        after_ms: i64,
+        keep_ids: &std::collections::HashSet<String>,
+    ) -> Result<usize, String> {
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let local_ids: Vec<String> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT m.id FROM messages m
+                     INNER JOIN message_labels ml ON ml.account_id = m.account_id AND ml.message_id = m.id AND ml.label_id = ?2
+                     WHERE m.account_id = ?1 AND m.date_unix_ms > ?3",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![account_id, label, after_ms], |r| r.get(0))
+                .map_err(|e| e.to_string())?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_err(|e| e.to_string())?);
+            }
+            out
+        };
+        let mut removed = 0;
+        for id in local_ids.iter().filter(|id| !keep_ids.contains(*id)) {
+            // Attachments and labels go by ON DELETE CASCADE, the FTS row by its trigger.
+            removed += tx
+                .execute(
+                    "DELETE FROM messages WHERE account_id = ?1 AND id = ?2",
+                    params![account_id, id],
+                )
+                .map_err(|e| e.to_string())?;
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(removed)
+    }
+
     pub fn update_message_labels(
         &self,
         account_id: &str,
@@ -521,10 +588,30 @@ impl Database {
             }
         };
 
+        // Unread threads with the exact filter `list_threads(.., "PRIMARY", ..)` uses.
+        let primary: i64 = match account_id {
+            Some(a) => conn.query_row(
+                &format!(
+                    "SELECT COUNT(DISTINCT m.thread_id) FROM messages m {PRIMARY_FILTER_SQL}
+                     WHERE m.account_id = ?1 AND m.is_unread = 1"
+                ),
+                params![a],
+                |r| r.get(0),
+            ),
+            None => conn.query_row(
+                &format!(
+                    "SELECT COUNT(DISTINCT m.account_id || ':' || m.thread_id) FROM messages m {PRIMARY_FILTER_SQL}
+                     WHERE m.is_unread = 1"
+                ),
+                [],
+                |r| r.get(0),
+            ),
+        }
+        .map_err(|e| e.to_string())?;
+
         Ok(FolderCounts {
             all_inboxes: count_for("INBOX", None, true)?,
-            primary: count_for("CATEGORY_PERSONAL", account_id, true)?
-                .max(count_for("INBOX", account_id, true)?),
+            primary,
             promotions: count_for("CATEGORY_PROMOTIONS", account_id, true)?,
             social: count_for("CATEGORY_SOCIAL", account_id, true)?,
             updates: count_for("CATEGORY_UPDATES", account_id, true)?,
@@ -549,11 +636,7 @@ impl Database {
                 "INNER JOIN message_labels ml ON ml.account_id = m.account_id AND ml.message_id = m.id AND ml.label_id = 'INBOX'",
                 None,
             ),
-            "PRIMARY" => (
-                "INNER JOIN message_labels ml ON ml.account_id = m.account_id AND ml.message_id = m.id AND ml.label_id = 'INBOX'
-                 AND NOT EXISTS (SELECT 1 FROM message_labels mlc WHERE mlc.account_id = m.account_id AND mlc.message_id = m.id AND mlc.label_id IN ('CATEGORY_PROMOTIONS','CATEGORY_SOCIAL','CATEGORY_UPDATES'))",
-                None,
-            ),
+            "PRIMARY" => (PRIMARY_FILTER_SQL, None),
             "ALL" => (
                 "AND NOT EXISTS (SELECT 1 FROM message_labels ml2 WHERE ml2.account_id = m.account_id AND ml2.message_id = m.id AND ml2.label_id IN ('TRASH','SPAM'))",
                 None,
@@ -1612,6 +1695,91 @@ mod tests {
         drop(writer);
         let after = db.list_threads(Some("u1"), "ALL_INBOXES", None, 10).unwrap();
         assert_eq!(after[0].subject, "Geaendert", "committed writes are visible right away");
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn primary_count_matches_primary_list() {
+        let (path, dir) = temp_db_path();
+        let db = Database::open(&path).unwrap();
+        db.upsert_account(&account("u1")).unwrap();
+        db.upsert_account(&account("u2")).unwrap();
+        let m = |acc: &str, id: &str, thread: &str, labels: &[&str]| {
+            let mut m = msg(acc, id, "Betreff", "");
+            m.thread_id = thread.into();
+            m.is_unread = labels.contains(&"UNREAD");
+            m.label_ids = labels.iter().map(|s| s.to_string()).collect();
+            m
+        };
+        db.upsert_messages(&[
+            m("u1", "a1", "t1", &["INBOX", "UNREAD"]),
+            m("u1", "a2", "t1", &["INBOX", "UNREAD", "CATEGORY_PERSONAL"]), // same thread
+            m("u1", "b1", "t2", &["INBOX", "UNREAD", "CATEGORY_PROMOTIONS"]),
+            m("u1", "c1", "t3", &["INBOX"]),                                  // read
+            m("u1", "d1", "t4", &["INBOX", "UNREAD", "CATEGORY_PERSONAL"]),
+            m("u1", "e1", "t5", &["UNREAD", "CATEGORY_PERSONAL"]),            // archived
+            m("u1", "f1", "t6", &["INBOX", "UNREAD", "CATEGORY_UPDATES"]),
+            m("u1", "g1", "t7", &["INBOX", "CATEGORY_PERSONAL"]),             // read
+            m("u1", "g2", "t7", &["UNREAD", "CATEGORY_PERSONAL"]),            // unread, but not in the inbox
+            m("u2", "h1", "t1", &["INBOX", "UNREAD"]),                        // other account
+        ])
+        .unwrap();
+
+        let unread_in_list = |acc: Option<&str>| {
+            db.list_threads(acc, "PRIMARY", None, 1000)
+                .unwrap()
+                .iter()
+                .filter(|t| t.is_unread)
+                .count() as i64
+        };
+        let counts = db.get_folder_counts(Some("u1")).unwrap();
+        assert_eq!(counts.primary, unread_in_list(Some("u1")));
+        assert_eq!(counts.primary, 2, "t1 and t4");
+        let unified = db.get_folder_counts(None).unwrap();
+        assert_eq!(unified.primary, unread_in_list(None));
+        assert_eq!(unified.primary, 3);
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn label_window_prune_only_touches_the_relisted_window() {
+        let (path, dir) = temp_db_path();
+        let db = Database::open(&path).unwrap();
+        db.upsert_account(&account("u1")).unwrap();
+        db.upsert_account(&account("u2")).unwrap();
+        let m = |acc: &str, id: &str, date: i64, labels: &[&str]| {
+            let mut m = msg(acc, id, id, "inhalt");
+            m.date_unix_ms = date;
+            m.label_ids = labels.iter().map(|s| s.to_string()).collect();
+            m
+        };
+        db.upsert_messages(&[
+            m("u1", "old", 1_000, &["INBOX"]),         // older than the window: not re-checked
+            m("u1", "oldest_kept", 2_000, &["INBOX"]), // the oldest re-fetched message
+            m("u1", "kept", 3_000, &["INBOX"]),
+            m("u1", "gone", 4_000, &["INBOX"]),        // deleted on the server meanwhile
+            m("u1", "archived", 5_000, &["CATEGORY_PERSONAL"]), // no INBOX label
+            m("u1", "sent", 6_000, &["SENT"]),         // other label, other window
+            m("u2", "other_acc", 4_000, &["INBOX"]),
+        ])
+        .unwrap();
+
+        let keep: std::collections::HashSet<String> =
+            ["oldest_kept", "kept"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(db.prune_label_window("u1", "INBOX", 2_000, &keep).unwrap(), 1);
+
+        assert!(!db.message_exists("u1", "gone").unwrap());
+        for id in ["old", "oldest_kept", "kept", "archived", "sent"] {
+            assert!(db.message_exists("u1", id).unwrap(), "{id} must stay");
+        }
+        assert!(db.message_exists("u2", "other_acc").unwrap());
+        // The FTS row went with the message.
+        assert!(search(&db, "u1", "gone").is_empty());
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM messages_fts"), 6);
 
         drop(db);
         let _ = std::fs::remove_dir_all(dir);

@@ -336,18 +336,44 @@ body,
   background: var(--colorBrandForeground1);
 }
 
+/* Hover / keyboard-focus actions float over the right edge of the row (below the time),
+   so the date stays readable and nothing shifts. */
 .thread-row-actions {
   display: none;
+  position: absolute;
+  right: 10px;
+  top: 50%;
+  transform: translateY(-50%);
   align-items: center;
   gap: 2px;
+  padding: 2px;
+  border-radius: 8px;
+  background: var(--colorNeutralBackground1);
+  box-shadow: var(--shadow4);
+  z-index: 1;
 }
 
-.thread-row:hover .thread-row-actions {
+.thread-row:hover .thread-row-actions,
+.thread-row:focus-within .thread-row-actions {
   display: flex;
 }
 
-.thread-row:hover .thread-row-time {
-  display: none;
+.thread-row:focus-visible {
+  outline: 2px solid var(--colorStrokeFocus2);
+  outline-offset: -2px;
+}
+
+.xc-kbd {
+  display: inline-block;
+  min-width: 18px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  border: 1px solid var(--colorNeutralStroke1);
+  border-bottom-width: 2px;
+  background: var(--colorNeutralBackground3);
+  font-family: inherit;
+  font-size: 12px;
+  text-align: center;
 }
 
 .reading-pane {
@@ -484,6 +510,12 @@ body,
   cursor: pointer;
   user-select: none;
   flex-shrink: 0;
+  /* It is a <button> now (keyboard reachable): reset the native button look. */
+  width: 100%;
+  border: none;
+  background: transparent;
+  color: inherit;
+  font: inherit;
 }
 
 .thread-collapse-line {
@@ -910,4 +942,45 @@ body,
   color: var(--colorNeutralForeground4);
   opacity: 1;
   user-select: none;
+}
+
+/* CalendarView */
+/* Visible keyboard focus for the focusable calendar parts (day cells, day columns, event
+   chips, calendar toggles). Inset so overflow:hidden parents don't clip it. */
+.cal-day-cell:focus-visible,
+.cal-time-col:focus-visible,
+.cal-event-pill:focus-visible,
+.cal-time-event:focus-visible,
+.cal-calendar-toggle:focus-visible,
+.cal-event-edit-btn:focus-visible {
+  outline: 2px solid var(--colorStrokeFocus2);
+  outline-offset: -2px;
+}
+
+.cal-time-event:focus-visible {
+  z-index: 4;
+}
+
+/* Keyboard users reach the edit button by tabbing from its chip. */
+.cal-event-pill:focus-within .cal-event-edit-btn,
+.cal-time-event:focus-within .cal-event-edit-btn {
+  display: flex;
+}
+
+/* Initial loading hint, floating over the grid below the toolbar. */
+.cal-loading {
+  position: absolute;
+  top: 64px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 5;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 14px;
+  border-radius: 16px;
+  background: var(--colorNeutralBackground1);
+  border: 1px solid var(--colorNeutralStroke2);
+  box-shadow: var(--shadow8);
+  pointer-events: none;
 }

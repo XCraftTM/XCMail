@@ -32,6 +32,8 @@ pub struct AppState {
     pub gmail: Arc<GmailClient>,
     pub calendar: Arc<CalendarClient>,
     pub contacts: Arc<ContactsClient>,
+    /// The shared HTTP client (30 s timeout) the API clients use.
+    pub http: reqwest::Client,
     /// Short-timeout client for remote images in `render_mail_html` (shared so connections
     /// and TLS sessions are reused).
     pub image_http: reqwest::Client,
@@ -369,7 +371,11 @@ async fn modify_thread_labels(
 }
 
 #[tauri::command]
-async fn trash_thread(state: State<'_, AppState>, account_id: String, thread_id: String) -> Result<(), String> {
+/// Moves a conversation to the trash. Returns whether it was in the inbox before, so an undo
+/// (`untrash_thread`) can put exactly those conversations back into the inbox.
+async fn trash_thread(state: State<'_, AppState>, account_id: String, thread_id: String) -> Result<bool, String> {
+    let (acc, tid) = (account_id.clone(), thread_id.clone());
+    let was_in_inbox = db_call(&state.db, move |db| db.thread_has_label(&acc, &tid, "INBOX")).await?;
     state.gmail.trash_thread(&account_id, &thread_id).await?;
     db_call(&state.db, move |db| {
         db.apply_label_delta(
@@ -380,11 +386,49 @@ async fn trash_thread(state: State<'_, AppState>, account_id: String, thread_id:
             &["INBOX".to_string()],
         )
     })
-    .await
+    .await?;
+    Ok(was_in_inbox)
+}
+
+/// Undo for `trash_thread`. Gmail's untrash only removes TRASH (trashing dropped INBOX), so
+/// `restore_inbox` (the value `trash_thread` returned) re-adds INBOX on both sides — only for
+/// conversations that really were in the inbox; a trashed sent-only thread stays out of it.
+#[tauri::command]
+async fn untrash_thread(
+    state: State<'_, AppState>,
+    account_id: String,
+    thread_id: String,
+    restore_inbox: bool,
+) -> Result<(), String> {
+    state.gmail.untrash_thread(&account_id, &thread_id).await?;
+    let inbox = if restore_inbox {
+        state
+            .gmail
+            .modify_thread_labels(&account_id, &thread_id, &["INBOX"], &[])
+            .await
+    } else {
+        Ok(())
+    };
+    let add: Vec<String> = if restore_inbox && inbox.is_ok() { vec!["INBOX".to_string()] } else { vec![] };
+    db_call(&state.db, move |db| {
+        db.apply_label_delta(&account_id, Some(&thread_id), None, &add, &["TRASH".to_string()])
+    })
+    .await?;
+    inbox.map_err(|e| format!("Aus dem Papierkorb geholt, aber nicht in den Posteingang verschoben: {e}"))
+}
+
+/// The attachment paths come from the frontend: only accept absolute paths to existing
+/// regular files outside XCMail's data directory (see `AppPaths::check_attachment_path`).
+fn check_attachment_paths(state: &AppState, request: &ComposeRequest) -> Result<(), String> {
+    request
+        .attachment_paths
+        .iter()
+        .try_for_each(|p| state.paths.check_attachment_path(p))
 }
 
 #[tauri::command]
 async fn send_mail(state: State<'_, AppState>, request: ComposeRequest) -> Result<String, String> {
+    check_attachment_paths(&state, &request)?;
     let acc_id = request.account_id.clone();
     let account = db_call(&state.db, move |db| db.get_account(&acc_id))
         .await?
@@ -397,6 +441,7 @@ async fn send_mail(state: State<'_, AppState>, request: ComposeRequest) -> Resul
 
 #[tauri::command]
 async fn save_gmail_draft(state: State<'_, AppState>, request: ComposeRequest) -> Result<String, String> {
+    check_attachment_paths(&state, &request)?;
     let acc_id = request.account_id.clone();
     let account = db_call(&state.db, move |db| db.get_account(&acc_id))
         .await?
@@ -498,30 +543,58 @@ fn open_external_url(url: String) -> Result<(), String> {
     tauri_plugin_opener::open_url(&url, None::<&str>).map_err(|e| e.to_string())
 }
 
+/// Largest image "Bild speichern unter…" writes.
+const MAX_SAVED_IMAGE_BYTES: usize = 25 * 1024 * 1024;
+
+/// "Bild speichern unter…": writes an image (data: URI or http(s) URL) to the path the user
+/// picked in the save dialog. The path is checked by `AppPaths::check_image_save_path`.
 #[tauri::command]
-async fn save_image_from_src(src: String, target_path: String) -> Result<(), String> {
-    if let Some(rest) = src.strip_prefix("data:") {
+async fn save_image_from_src(state: State<'_, AppState>, src: String, target_path: String) -> Result<(), String> {
+    let target = state.paths.check_image_save_path(&target_path)?;
+    let too_large = || "Das Bild ist zu groß (maximal 25 MiB).".to_string();
+
+    let bytes = if let Some(rest) = src.strip_prefix("data:") {
         let (_, b64) = rest
             .split_once(";base64,")
             .ok_or_else(|| "Nicht unterstütztes Data-URI-Format".to_string())?;
+        if b64.len() / 4 * 3 > MAX_SAVED_IMAGE_BYTES {
+            return Err(too_large());
+        }
         use base64::Engine;
-        let bytes = base64::engine::general_purpose::STANDARD
-            .decode(b64)
-            .map_err(|e| e.to_string())?;
-        fs::write(&target_path, bytes).map_err(|e| e.to_string())?;
-        return Ok(());
-    }
-    if src.starts_with("http://") || src.starts_with("https://") {
-        let bytes = reqwest::get(&src)
-            .await
+        base64::engine::general_purpose::STANDARD
+            .decode(b64.trim())
             .map_err(|e| e.to_string())?
-            .bytes()
+    } else if src.starts_with("http://") || src.starts_with("https://") {
+        let mut resp = state
+            .http
+            .get(&src)
+            .timeout(std::time::Duration::from_secs(20))
+            .send()
             .await
-            .map_err(|e| e.to_string())?;
-        fs::write(&target_path, &bytes).map_err(|e| e.to_string())?;
-        return Ok(());
-    }
-    Err("Nicht unterstützte Bildquelle".to_string())
+            .map_err(|e| format!("Bild konnte nicht geladen werden: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("Bild konnte nicht geladen werden ({})", resp.status()));
+        }
+        if resp.content_length().is_some_and(|n| n > MAX_SAVED_IMAGE_BYTES as u64) {
+            return Err(too_large());
+        }
+        let mut raw = Vec::new();
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|e| format!("Bild konnte nicht geladen werden: {e}"))?
+        {
+            if raw.len() + chunk.len() > MAX_SAVED_IMAGE_BYTES {
+                return Err(too_large());
+            }
+            raw.extend_from_slice(&chunk);
+        }
+        raw
+    } else {
+        return Err("Nicht unterstützte Bildquelle".to_string());
+    };
+
+    tokio::fs::write(&target, bytes).await.map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -878,25 +951,52 @@ async fn sync_calendar_into_db(state: &AppState, account_id: &str, calendar_id: 
 }
 
 async fn full_initial_mail_sync(state: &AppState, account_id: &str) -> Result<(), String> {
+    use std::collections::HashSet;
     let (_, history_id) = state.gmail.get_profile(account_id).await?;
-    let mut ids = state.gmail.list_message_ids(account_id, Some("INBOX"), None, 50).await?;
-    for id in state.gmail.list_message_ids(account_id, Some("SENT"), None, 15).await? {
-        if !ids.contains(&id) {
-            ids.push(id);
+    let inbox_ids = state.gmail.list_message_ids(account_id, Some("INBOX"), None, 50).await?;
+    let sent_ids = state.gmail.list_message_ids(account_id, Some("SENT"), None, 15).await?;
+    let mut ids = inbox_ids.clone();
+    for id in &sent_ids {
+        if !ids.contains(id) {
+            ids.push(id.clone());
         }
     }
     let (messages, failed) = state.gmail.fetch_messages(account_id, ids).await;
+
+    // The window each label was re-listed for: from its oldest fetched message on. Local
+    // messages with that label inside the window that weren't fetched again are gone on the
+    // server (this matters after expired history, when deletions were never reported).
+    let fetched: HashSet<String> = messages.iter().map(|m| m.id.clone()).collect();
+    let windows: Vec<(&'static str, i64)> = [("INBOX", &inbox_ids), ("SENT", &sent_ids)]
+        .into_iter()
+        .filter_map(|(label, listed)| {
+            let listed: HashSet<&str> = listed.iter().map(String::as_str).collect();
+            messages
+                .iter()
+                .filter(|m| listed.contains(m.id.as_str()))
+                .map(|m| m.date_unix_ms)
+                .min()
+                .map(|oldest| (label, oldest))
+        })
+        .collect();
+
     db_call(&state.db, move |db| db.upsert_messages(&messages)).await?;
     if !failed.is_empty() {
-        // Don't set the cursor: the next sync repeats the initial load instead of starting
-        // incremental sync with holes in the mailbox.
+        // Don't set the cursor (or prune): the next sync repeats the initial load instead of
+        // starting incremental sync with holes in the mailbox.
         return Err(format!(
             "{} Nachricht(en) konnten nicht geladen werden, erneuter Versuch beim nächsten Sync.",
             failed.len()
         ));
     }
     let acc_id = account_id.to_string();
-    db_call(&state.db, move |db| db.set_sync_cursor(&acc_id, "mail", &history_id)).await
+    db_call(&state.db, move |db| {
+        for (label, oldest) in &windows {
+            db.prune_label_window(&acc_id, label, *oldest, &fetched)?;
+        }
+        db.set_sync_cursor(&acc_id, "mail", &history_id)
+    })
+    .await
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -910,7 +1010,7 @@ pub fn run() {
     let auth = Arc::new(GoogleAuth::new(http.clone(), paths.clone(), db.clone()));
     let gmail = Arc::new(GmailClient::new(http.clone(), auth.clone()));
     let calendar = Arc::new(CalendarClient::new(http.clone(), auth.clone()));
-    let contacts = Arc::new(ContactsClient::new(http, auth.clone()));
+    let contacts = Arc::new(ContactsClient::new(http.clone(), auth.clone()));
     let image_http = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(3))
         .build()
@@ -923,6 +1023,7 @@ pub fn run() {
         gmail,
         calendar,
         contacts,
+        http,
         image_http,
         sync_lock: Arc::new(tokio::sync::Mutex::new(())),
         last_secondary_sync: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -1018,6 +1119,7 @@ pub fn run() {
             trash_message,
             modify_thread_labels,
             trash_thread,
+            untrash_thread,
             send_mail,
             save_gmail_draft,
             download_and_open_attachment,

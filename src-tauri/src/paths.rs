@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 
 #[derive(Debug, Clone)]
 pub struct AppPaths {
@@ -35,5 +35,187 @@ impl AppPaths {
             settings_path: root.join("settings_v2.json"),
             root,
         })
+    }
+}
+
+/// File types "Bild speichern unter…" may write.
+const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp", "bmp", "svg"];
+
+impl AppPaths {
+    /// Checks the target of "Bild speichern unter…". The path comes from the frontend, so it
+    /// is only accepted if it looks like what a save dialog returns: an absolute local path
+    /// with an image extension, in an existing folder outside XCMail's data directory
+    /// (tokens, database, settings). Returns the path to write to.
+    pub fn check_image_save_path(&self, target: &str) -> Result<PathBuf, String> {
+        let path = Path::new(target);
+        check_local_absolute(path)?;
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| "Ungültiger Dateiname.".to_string())?;
+        // A ':' in the name would address an NTFS alternate data stream of another file.
+        if file_name.contains(':') {
+            return Err("Ungültiger Dateiname.".to_string());
+        }
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .unwrap_or_default();
+        if !IMAGE_EXTENSIONS.contains(&ext.as_str()) {
+            return Err("Bilder können nur als PNG, JPG, GIF, WebP, BMP oder SVG gespeichert werden.".to_string());
+        }
+        let parent = path.parent().ok_or_else(|| "Ungültiger Zielordner.".to_string())?;
+        let parent = fs::canonicalize(parent).map_err(|e| format!("Zielordner nicht gefunden: {e}"))?;
+        let target = parent.join(file_name);
+        if self.is_in_data_dir(&target) {
+            return Err("In den Datenordner von XCMail kann nicht gespeichert werden.".to_string());
+        }
+        // An existing link could point somewhere else (e.g. into the data directory).
+        if let Ok(meta) = fs::symlink_metadata(&target) {
+            if meta.is_dir() {
+                return Err("Das Ziel ist ein Ordner.".to_string());
+            }
+            if meta.file_type().is_symlink() {
+                let resolved = fs::canonicalize(&target).map_err(|e| e.to_string())?;
+                if resolved.is_dir() || self.is_in_data_dir(&resolved) {
+                    return Err("In den Datenordner von XCMail kann nicht gespeichert werden.".to_string());
+                }
+            }
+        }
+        Ok(target)
+    }
+
+    /// Checks a file the user wants to attach: an absolute local path to an existing regular
+    /// file. XCMail's own data (tokens, database, settings, OAuth client) can't be attached;
+    /// downloaded attachments (`attachments_dir`) can.
+    pub fn check_attachment_path(&self, path: &str) -> Result<(), String> {
+        let p = Path::new(path);
+        check_local_absolute(p).map_err(|e| format!("Anhang '{path}': {e}"))?;
+        let resolved = fs::canonicalize(p).map_err(|e| format!("Anhang '{path}' nicht gefunden: {e}"))?;
+        let meta = fs::metadata(&resolved).map_err(|e| format!("Anhang '{path}': {e}"))?;
+        if !meta.is_file() {
+            return Err(format!("Anhang ist keine Datei: {path}"));
+        }
+        let in_attachments = fs::canonicalize(&self.attachments_dir)
+            .map(|dir| resolved.starts_with(dir))
+            .unwrap_or(false);
+        if self.is_in_data_dir(&resolved) && !in_attachments {
+            return Err(format!("Dateien aus dem Datenordner von XCMail können nicht angehängt werden: {path}"));
+        }
+        Ok(())
+    }
+
+    /// `path` must already be canonical.
+    fn is_in_data_dir(&self, path: &Path) -> bool {
+        fs::canonicalize(&self.root)
+            .map(|root| path.starts_with(root))
+            .unwrap_or(false)
+    }
+}
+
+/// Accepts only absolute paths on a drive letter (`C:\…`, mapped network drives included)
+/// without `..`. Rejected on Windows: UNC paths (`\\server\share`; opening one makes Windows
+/// authenticate to that server), `\\?\` and `\\.\` verbatim/device paths, and drive- or
+/// root-relative paths.
+fn check_local_absolute(path: &Path) -> Result<(), String> {
+    if !path.is_absolute() {
+        return Err("Pfad muss absolut sein.".to_string());
+    }
+    #[cfg(windows)]
+    {
+        use std::path::Prefix;
+        match path.components().next() {
+            Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_)) => {}
+            _ => return Err("Netzwerk- und Gerätepfade werden nicht unterstützt.".to_string()),
+        }
+    }
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err("Pfad darf kein '..' enthalten.".to_string());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_paths() -> (AppPaths, PathBuf) {
+        let base = std::env::temp_dir().join(format!("xcmail_paths_test_{}", uuid::Uuid::new_v4()));
+        let paths = AppPaths::new(Some(base.join("data"))).unwrap();
+        fs::create_dir_all(base.join("outside")).unwrap();
+        (paths, base)
+    }
+
+    fn s(p: &Path) -> String {
+        p.to_string_lossy().to_string()
+    }
+
+    #[test]
+    fn image_save_path_rules() {
+        let (paths, base) = temp_paths();
+        let outside = base.join("outside");
+
+        let ok = paths.check_image_save_path(&s(&outside.join("Bild.PNG"))).unwrap();
+        assert_eq!(ok.file_name().unwrap(), "Bild.PNG");
+        for ext in ["jpg", "jpeg", "gif", "webp", "bmp", "svg"] {
+            assert!(paths.check_image_save_path(&s(&outside.join(format!("x.{ext}")))).is_ok(), "{ext}");
+        }
+
+        // Wrong type, relative, data directory, '..', missing folder, directory as target
+        assert!(paths.check_image_save_path(&s(&outside.join("x.exe"))).is_err());
+        assert!(paths.check_image_save_path(&s(&outside.join("noext"))).is_err());
+        assert!(paths.check_image_save_path("bild.png").is_err());
+        assert!(paths.check_image_save_path(&s(&paths.root.join("x.png"))).is_err());
+        assert!(paths.check_image_save_path(&s(&paths.tokens_dir.join("x.png"))).is_err());
+        assert!(paths
+            .check_image_save_path(&s(&outside.join("..").join("data").join("x.png")))
+            .is_err());
+        assert!(paths.check_image_save_path(&s(&outside.join("fehlt").join("x.png"))).is_err());
+        fs::create_dir_all(outside.join("ordner.png")).unwrap();
+        assert!(paths.check_image_save_path(&s(&outside.join("ordner.png"))).is_err());
+
+        #[cfg(windows)]
+        {
+            assert!(paths.check_image_save_path(r"\\server\share\x.png").is_err());
+            assert!(paths.check_image_save_path(r"\\?\C:\x.png").is_err());
+            assert!(paths.check_image_save_path(r"\\.\C:\x.png").is_err());
+            assert!(paths.check_image_save_path(r"C:x.png").is_err());
+            assert!(paths
+                .check_image_save_path(&format!("{}:stream.png", s(&outside.join("a.txt"))))
+                .is_err());
+        }
+
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn attachment_path_rules() {
+        let (paths, base) = temp_paths();
+        let outside = base.join("outside");
+        let file = outside.join("Bericht.pdf");
+        fs::write(&file, b"%PDF").unwrap();
+        let downloaded = paths.attachments_dir.join("m1_rechnung.pdf");
+        fs::write(&downloaded, b"%PDF").unwrap();
+        fs::write(&paths.settings_path, b"{}").unwrap();
+
+        assert!(paths.check_attachment_path(&s(&file)).is_ok());
+        assert!(paths.check_attachment_path(&s(&downloaded)).is_ok(), "downloaded attachments may be forwarded");
+
+        assert!(paths.check_attachment_path("Bericht.pdf").is_err());
+        assert!(paths.check_attachment_path(&s(&outside)).is_err(), "directory");
+        assert!(paths.check_attachment_path(&s(&outside.join("fehlt.pdf"))).is_err());
+        assert!(paths.check_attachment_path(&s(&paths.settings_path)).is_err(), "app data");
+        assert!(paths
+            .check_attachment_path(&s(&outside.join("..").join("outside").join("Bericht.pdf")))
+            .is_err());
+        #[cfg(windows)]
+        {
+            assert!(paths.check_attachment_path(r"\\server\share\x.pdf").is_err());
+            assert!(paths.check_attachment_path(&format!(r"\\?\{}", s(&file))).is_err());
+            assert!(paths.check_attachment_path(r"\\.\PhysicalDrive0").is_err());
+        }
+
+        let _ = fs::remove_dir_all(base);
     }
 }

@@ -1,7 +1,6 @@
 use crate::html_sanitize::{decode_basic_entities, html_to_plain_text};
 use crate::models::{ComposeRequest, MailAttachment, MailMessage};
 use crate::oauth::GoogleAuth;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use lettre::message::{Attachment, Mailbox, MultiPart, SinglePart};
 use lettre::Message;
@@ -14,7 +13,10 @@ use std::sync::Arc;
 use tokio::sync::Semaphore;
 
 const GMAIL_ROOT: &str = "https://gmail.googleapis.com/gmail/v1/users/me";
+const GMAIL_UPLOAD_ROOT: &str = "https://gmail.googleapis.com/upload/gmail/v1/users/me";
 const MAX_ATTACHMENT_BYTES: u64 = 25 * 1024 * 1024;
+/// `mediaUpload.maxSize` of messages.send / drafts.create in Gmail's discovery document.
+const MAX_UPLOAD_BYTES: u64 = 36_700_160;
 
 pub struct GmailClient {
     http: Client,
@@ -223,23 +225,19 @@ impl GmailClient {
         decode_base64url(data)
     }
 
+    /// Sends a message through the media upload endpoint (raw RFC 822 bytes instead of a
+    /// base64 string inside JSON), which accepts messages up to 35 MiB. The JSON endpoint
+    /// rejects requests above a few MB, although attachments of up to 25 MiB are allowed.
     pub async fn send_message(&self, from_email: &str, from_name: &str, req: &ComposeRequest) -> Result<String, String> {
-        let raw = build_mime_raw(from_email, from_name, req)?;
-        let token = self.auth.get_valid_access_token(&req.account_id).await?;
-        let body = if let Some(ref tid) = req.thread_id {
-            json!({ "raw": raw, "threadId": tid })
-        } else {
-            json!({ "raw": raw })
+        let raw = build_mime_blocking(from_email, from_name, req.clone()).await?;
+        // `threadId` must be in the metadata part for a reply to stay in its conversation.
+        let metadata = match req.thread_id.as_deref().filter(|t| !t.is_empty()) {
+            Some(tid) => json!({ "threadId": tid }),
+            None => json!({}),
         };
-
         let resp = self
-            .http
-            .post(format!("{GMAIL_ROOT}/messages/send"))
-            .bearer_auth(token)
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| e.to_string())?;
+            .upload_message(&req.account_id, &format!("{GMAIL_UPLOAD_ROOT}/messages/send"), &metadata, raw)
+            .await?;
 
         if !resp.status().is_success() {
             let status = resp.status();
@@ -256,21 +254,14 @@ impl GmailClient {
             // Allow saving drafts without a recipient yet by using sender as placeholder only if needed
             draft_req.to = from_email.to_string();
         }
-        let raw = build_mime_raw(from_email, from_name, &draft_req)?;
-        let token = self.auth.get_valid_access_token(&req.account_id).await?;
-        let msg_obj = if let Some(ref tid) = req.thread_id {
-            json!({ "raw": raw, "threadId": tid })
-        } else {
-            json!({ "raw": raw })
+        let raw = build_mime_blocking(from_email, from_name, draft_req).await?;
+        let metadata = match req.thread_id.as_deref().filter(|t| !t.is_empty()) {
+            Some(tid) => json!({ "message": { "threadId": tid } }),
+            None => json!({ "message": {} }),
         };
         let resp = self
-            .http
-            .post(format!("{GMAIL_ROOT}/drafts"))
-            .bearer_auth(token)
-            .json(&json!({ "message": msg_obj }))
-            .send()
-            .await
-            .map_err(|e| e.to_string())?;
+            .upload_message(&req.account_id, &format!("{GMAIL_UPLOAD_ROOT}/drafts"), &metadata, raw)
+            .await?;
 
         if !resp.status().is_success() {
             let status = resp.status();
@@ -279,6 +270,34 @@ impl GmailClient {
         }
         let json: Value = resp.json().await.map_err(|e| e.to_string())?;
         Ok(json["message"]["id"].as_str().unwrap_or("").to_string())
+    }
+
+    /// Posts JSON metadata plus the raw message as one `multipart/related` upload
+    /// (`uploadType=multipart`, media part `message/rfc822`).
+    async fn upload_message(
+        &self,
+        account_id: &str,
+        url: &str,
+        metadata: &Value,
+        raw: Vec<u8>,
+    ) -> Result<reqwest::Response, String> {
+        if raw.len() as u64 > MAX_UPLOAD_BYTES {
+            return Err("Die Nachricht ist zu groß (Gmail erlaubt höchstens 35 MiB inklusive Anhängen).".to_string());
+        }
+        let size = raw.len() as u64;
+        let (content_type, body) = multipart_related_body(metadata, raw);
+        let token = self.auth.get_valid_access_token(account_id).await?;
+        self.http
+            .post(format!("{url}?uploadType=multipart"))
+            .bearer_auth(token)
+            .header(reqwest::header::CONTENT_TYPE, content_type)
+            .body(body)
+            // The shared client's 30 s limit is too short for a 30 MB upload on a slow line:
+            // allow 60 s plus one second per 64 KiB.
+            .timeout(std::time::Duration::from_secs(60 + size / (64 * 1024)))
+            .send()
+            .await
+            .map_err(|e| e.to_string())
     }
 
     /// Fetches messages concurrently (max 6 in flight). Messages that fail (rate limit,
@@ -428,6 +447,22 @@ impl GmailClient {
         Ok(())
     }
 
+    pub async fn untrash_thread(&self, account_id: &str, thread_id: &str) -> Result<(), String> {
+        let token = self.auth.get_valid_access_token(account_id).await?;
+        let resp = self
+            .http
+            .post(format!("{GMAIL_ROOT}/threads/{}/untrash", encode_path(thread_id)))
+            .bearer_auth(token)
+            .json(&json!({}))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        if !resp.status().is_success() {
+            return Err(format!("Wiederherstellen fehlgeschlagen ({})", resp.status()));
+        }
+        Ok(())
+    }
+
     async fn get_json(&self, account_id: &str, url: &str) -> Result<Value, String> {
         let token = self.auth.get_valid_access_token(account_id).await?;
         let resp = self
@@ -444,7 +479,16 @@ impl GmailClient {
     }
 }
 
-pub fn build_mime_raw(from_email: &str, from_name: &str, req: &ComposeRequest) -> Result<String, String> {
+/// Builds the message on the blocking pool: attachments are read from disk (up to 25 MiB).
+async fn build_mime_blocking(from_email: &str, from_name: &str, req: ComposeRequest) -> Result<Vec<u8>, String> {
+    let (from_email, from_name) = (from_email.to_string(), from_name.to_string());
+    tokio::task::spawn_blocking(move || build_mime_raw(&from_email, &from_name, &req))
+        .await
+        .map_err(|e| format!("Nachricht konnte nicht erstellt werden: {e}"))?
+}
+
+/// Builds the complete RFC 822 message (raw bytes, not base64).
+pub fn build_mime_raw(from_email: &str, from_name: &str, req: &ComposeRequest) -> Result<Vec<u8>, String> {
     if req.subject.contains('\r') || req.subject.contains('\n') {
         return Err("Betreff darf keine Zeilenumbrüche enthalten.".to_string());
     }
@@ -460,24 +504,17 @@ pub fn build_mime_raw(from_email: &str, from_name: &str, req: &ComposeRequest) -
     let mut builder = Message::builder().from(from_mb).subject(req.subject.trim());
 
     let mut has_recipient = false;
-    for addr in req.to.split([',', ';']).map(str::trim).filter(|s| !s.is_empty()) {
-        let mb: Mailbox = addr.parse().map_err(|e| format!("Ungültige Empfängeradresse '{addr}': {e}"))?;
+    for mb in parse_address_list(&req.to, "Ungültige Empfängeradresse")? {
         builder = builder.to(mb);
         has_recipient = true;
     }
-    if let Some(ref cc) = req.cc {
-        for addr in cc.split([',', ';']).map(str::trim).filter(|s| !s.is_empty()) {
-            let mb: Mailbox = addr.parse().map_err(|e| format!("Ungültige CC-Adresse '{addr}': {e}"))?;
-            builder = builder.cc(mb);
-            has_recipient = true;
-        }
+    for mb in parse_address_list(req.cc.as_deref().unwrap_or(""), "Ungültige CC-Adresse")? {
+        builder = builder.cc(mb);
+        has_recipient = true;
     }
-    if let Some(ref bcc) = req.bcc {
-        for addr in bcc.split([',', ';']).map(str::trim).filter(|s| !s.is_empty()) {
-            let mb: Mailbox = addr.parse().map_err(|e| format!("Ungültige BCC-Adresse '{addr}': {e}"))?;
-            builder = builder.bcc(mb);
-            has_recipient = true;
-        }
+    for mb in parse_address_list(req.bcc.as_deref().unwrap_or(""), "Ungültige BCC-Adresse")? {
+        builder = builder.bcc(mb);
+        has_recipient = true;
     }
 
     if !has_recipient {
@@ -515,11 +552,16 @@ pub fn build_mime_raw(from_email: &str, from_name: &str, req: &ComposeRequest) -
         let mut total: u64 = 0;
         for p in &req.attachment_paths {
             let path = Path::new(p);
-            let bytes = fs::read(path).map_err(|e| format!("Anhang konnte nicht gelesen werden: {e}"))?;
-            total += bytes.len() as u64;
+            let meta = fs::metadata(path).map_err(|e| format!("Anhang konnte nicht gelesen werden: {e}"))?;
+            if !meta.is_file() {
+                return Err(format!("Anhang ist keine Datei: {p}"));
+            }
+            // Check the size before reading, so a huge file is never loaded into memory.
+            total += meta.len();
             if total > MAX_ATTACHMENT_BYTES {
                 return Err("Anhänge dürfen insgesamt maximal 25 MiB groß sein.".to_string());
             }
+            let bytes = fs::read(path).map_err(|e| format!("Anhang konnte nicht gelesen werden: {e}"))?;
             let file_name = path
                 .file_name()
                 .and_then(|n| n.to_str())
@@ -531,7 +573,71 @@ pub fn build_mime_raw(from_email: &str, from_name: &str, req: &ComposeRequest) -
         builder.multipart(mixed).map_err(|e| e.to_string())?
     };
 
-    Ok(URL_SAFE_NO_PAD.encode(email.formatted()))
+    Ok(email.formatted())
+}
+
+/// Parses a recipient field (`a@x.de, "Doe, John" <john@x.de>; b@y.de`) into mailboxes.
+/// Commas and semicolons separate addresses only outside quotes, `<...>` and comments.
+fn parse_address_list(field: &str, error_label: &str) -> Result<Vec<Mailbox>, String> {
+    split_address_list(field)
+        .into_iter()
+        .map(|addr| {
+            addr.parse::<Mailbox>()
+                .map_err(|e| format!("{error_label} '{addr}': {e}"))
+        })
+        .collect()
+}
+
+/// Splits an address list on `,` / `;` that are not inside a quoted string, angle brackets
+/// or a (comment). Entries are trimmed and empty ones dropped.
+fn split_address_list(field: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    let (mut in_quotes, mut escaped) = (false, false);
+    let (mut angle, mut paren) = (0usize, 0usize);
+    for (i, c) in field.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match c {
+            '\\' if in_quotes || paren > 0 => escaped = true,
+            '"' if paren == 0 => in_quotes = !in_quotes,
+            '<' if !in_quotes && paren == 0 => angle += 1,
+            '>' if !in_quotes && paren == 0 => angle = angle.saturating_sub(1),
+            '(' if !in_quotes => paren += 1,
+            ')' if !in_quotes => paren = paren.saturating_sub(1),
+            ',' | ';' if !in_quotes && angle == 0 && paren == 0 => {
+                out.push(&field[start..i]);
+                start = i + c.len_utf8();
+            }
+            _ => {}
+        }
+    }
+    out.push(&field[start..]);
+    out.into_iter().map(str::trim).filter(|s| !s.is_empty()).collect()
+}
+
+/// Body of a `multipart/related` upload: JSON metadata first, then the raw message.
+/// Returns (Content-Type header value, body).
+fn multipart_related_body(metadata: &Value, raw: Vec<u8>) -> (String, Vec<u8>) {
+    // The boundary must not occur in the message. A random one practically never does,
+    // but check anyway.
+    let mut boundary = format!("xcmail_{}", uuid::Uuid::new_v4().simple());
+    while raw.windows(boundary.len()).any(|w| w == boundary.as_bytes()) {
+        boundary = format!("xcmail_{}", uuid::Uuid::new_v4().simple());
+    }
+    let mut body = Vec::with_capacity(raw.len() + 512);
+    body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{metadata}\r\n\
+             --{boundary}\r\nContent-Type: message/rfc822\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(&raw);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    (format!("multipart/related; boundary={boundary}"), body)
 }
 
 fn parse_message(account_id: &str, json: &Value) -> MailMessage {
@@ -733,6 +839,118 @@ pub fn decode_text_bytes(bytes: &[u8], charset: Option<&str>) -> String {
     match std::str::from_utf8(bytes) {
         Ok(s) => s.to_string(),
         Err(_) => encoding_rs::WINDOWS_1252.decode(bytes).0.into_owned(),
+    }
+}
+
+#[cfg(test)]
+mod mime_tests {
+    use super::*;
+
+    fn req(to: &str, cc: Option<&str>, bcc: Option<&str>) -> ComposeRequest {
+        ComposeRequest {
+            account_id: "a1".into(),
+            to: to.into(),
+            cc: cc.map(Into::into),
+            bcc: bcc.map(Into::into),
+            subject: "Test".into(),
+            body_text: "Hallo".into(),
+            body_html: "".into(),
+            attachment_paths: vec![],
+            in_reply_to: None,
+            references: None,
+            thread_id: None,
+        }
+    }
+
+    /// Value of a (possibly folded) header in the formatted message.
+    fn header(raw: &str, name: &str) -> String {
+        let mut lines = raw.split("\r\n");
+        let prefix = format!("{name}: ");
+        let mut value = match lines.by_ref().find_map(|l| l.strip_prefix(prefix.as_str())) {
+            Some(v) => v.to_string(),
+            None => return String::new(),
+        };
+        for l in lines {
+            if l.starts_with(' ') || l.starts_with('\t') {
+                value.push_str(l);
+            } else {
+                break;
+            }
+        }
+        value
+    }
+
+    #[test]
+    fn splitter_respects_quotes_brackets_and_comments() {
+        assert_eq!(
+            split_address_list(r#""Doe, John" <john@x.de>, b@y.de; "Semi; Colon" <s@z.de>"#),
+            vec![r#""Doe, John" <john@x.de>"#, "b@y.de", r#""Semi; Colon" <s@z.de>"#]
+        );
+        assert_eq!(
+            split_address_list(r#""Escaped \" quote, still name" <e@x.de>;;  , c@x.de ,"#),
+            vec![r#""Escaped \" quote, still name" <e@x.de>"#, "c@x.de"]
+        );
+        assert_eq!(
+            split_address_list("a@x.de (Büro, Raum 2), b@x.de"),
+            vec!["a@x.de (Büro, Raum 2)", "b@x.de"]
+        );
+        assert!(split_address_list(" ,; ").is_empty());
+    }
+
+    #[test]
+    fn quoted_names_with_commas_and_semicolons_are_one_recipient() {
+        let r = req(
+            r#""Doe, John" <john@x.de>, plain@y.de"#,
+            Some(r#""Müller; Anna" <anna@z.de>"#),
+            Some("geheim@x.de"),
+        );
+        let raw = String::from_utf8(build_mime_raw("me@x.de", "Ich", &r).expect("mime")).unwrap();
+        let to = header(&raw, "To");
+        assert!(to.contains("<john@x.de>") && to.contains("plain@y.de"), "To: {to}");
+        // lettre writes names with special characters as RFC 2047 encoded words.
+        assert!(to.contains("=?utf-8?b?RG9lLCBKb2hu?="), "display name kept: {to}"); // "Doe, John"
+        assert!(header(&raw, "Cc").contains("<anna@z.de>"), "{raw}");
+
+        let to = parse_address_list(&r.to, "x").unwrap();
+        assert_eq!(to.len(), 2);
+        assert_eq!(to[0].name.as_deref(), Some("Doe, John"));
+        assert_eq!(to[0].email.to_string(), "john@x.de");
+        let cc = parse_address_list(r.cc.as_deref().unwrap(), "x").unwrap();
+        assert_eq!(cc.len(), 1);
+        assert_eq!(cc[0].name.as_deref(), Some("Müller; Anna"));
+    }
+
+    #[test]
+    fn invalid_or_missing_recipients_keep_their_errors() {
+        let err = build_mime_raw("me@x.de", "", &req("Doe, John <john@x.de>", None, None)).unwrap_err();
+        assert!(err.starts_with("Ungültige Empfängeradresse 'Doe'"), "{err}");
+        let err = build_mime_raw("me@x.de", "", &req("a@x.de", Some("kaputt"), None)).unwrap_err();
+        assert!(err.starts_with("Ungültige CC-Adresse 'kaputt'"), "{err}");
+        let err = build_mime_raw("me@x.de", "", &req("a@x.de", None, Some("@@"))).unwrap_err();
+        assert!(err.starts_with("Ungültige BCC-Adresse '@@'"), "{err}");
+        let err = build_mime_raw("me@x.de", "", &req(" ; , ", Some(""), None)).unwrap_err();
+        assert_eq!(err, "Bitte mindestens einen gültigen Empfänger angeben.");
+    }
+
+    #[test]
+    fn attachment_must_be_a_regular_file() {
+        let mut r = req("a@x.de", None, None);
+        r.attachment_paths = vec![std::env::temp_dir().to_string_lossy().to_string()];
+        let err = build_mime_raw("me@x.de", "", &r).unwrap_err();
+        assert!(err.starts_with("Anhang ist keine Datei"), "{err}");
+    }
+
+    #[test]
+    fn multipart_upload_body_has_metadata_then_message() {
+        let raw = b"Subject: x\r\n\r\nHallo".to_vec();
+        let (ct, body) = multipart_related_body(&json!({ "threadId": "t1" }), raw);
+        let boundary = ct.strip_prefix("multipart/related; boundary=").unwrap();
+        let body = String::from_utf8(body).unwrap();
+        assert!(body.starts_with(&format!(
+            "--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{{\"threadId\":\"t1\"}}\r\n--{boundary}\r\n"
+        )));
+        assert!(body.contains("Content-Type: message/rfc822\r\n\r\nSubject: x\r\n\r\nHallo\r\n"));
+        assert!(body.ends_with(&format!("\r\n--{boundary}--\r\n")));
     }
 }
 

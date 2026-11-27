@@ -9,6 +9,10 @@ import {
   DialogTitle,
   FluentProvider,
   Input,
+  MessageBar,
+  MessageBarActions,
+  MessageBarBody,
+  MessageBarTitle,
   Spinner,
   Text,
   Tooltip,
@@ -19,6 +23,7 @@ import {
   ArrowSync20Regular,
   CalendarLtr24Regular,
   Delete20Regular,
+  Dismiss16Regular,
   Mail24Regular,
   People24Regular,
   Save20Regular,
@@ -26,9 +31,10 @@ import {
   Settings24Regular,
 } from "@fluentui/react-icons";
 import { listen } from "@tauri-apps/api/event";
-import { Account, api, AppSettings, ComposeRequest, MailMessage } from "./api/tauri";
+import { Account, api, AppSettings, ComposeRequest, MailMessage, SyncResult } from "./api/tauri";
 import { AccountSwitcher } from "./components/AccountSwitcher";
 import { type ComposeDraftTab } from "./components/ComposePane";
+import { AppToaster, errorText, useNotify } from "./components/Notifications";
 import { CalendarView } from "./views/CalendarView";
 import { ContactsView } from "./views/ContactsView";
 import { MailView } from "./views/MailView";
@@ -77,8 +83,32 @@ export function App() {
   const [pendingCloseTabId, setPendingCloseTabId] = useState<string | null>(null);
   const [savingDraftOnClose, setSavingDraftOnClose] = useState(false);
   const [prefillMail, setPrefillMail] = useState<MailMessage | null>(null);
+  // Banner under the top bar when a sync failed or the computer is offline.
+  const [syncProblem, setSyncProblem] = useState<string | null>(null);
+  const [offline, setOffline] = useState(() => !navigator.onLine);
+  // Sections are mounted on first visit and then kept (hidden), so the mail view keeps its
+  // folder, selection and scroll position and the calendar doesn't re-sync on every visit.
+  const [visitedSections, setVisitedSections] = useState<Set<Section>>(() => new Set(["mail"]));
 
+  const notify = useNotify();
   const searchInputRef = useRef<HTMLInputElement>(null);
+  const composeTabsRef = useRef(composeTabs);
+  composeTabsRef.current = composeTabs;
+
+  useEffect(() => {
+    setVisitedSections((prev) => (prev.has(section) ? prev : new Set(prev).add(section)));
+  }, [section]);
+
+  useEffect(() => {
+    const goOnline = () => setOffline(false);
+    const goOffline = () => setOffline(true);
+    window.addEventListener("online", goOnline);
+    window.addEventListener("offline", goOffline);
+    return () => {
+      window.removeEventListener("online", goOnline);
+      window.removeEventListener("offline", goOffline);
+    };
+  }, []);
 
   const loadAccounts = async () => {
     const list = await api.listAccounts();
@@ -105,9 +135,11 @@ export function App() {
 
     // Every sync (background or started here) ends with this event; it is the one place
     // that refreshes accounts and views after a sync.
-    const unlistenPromise = listen("sync-completed", () => {
+    const unlistenPromise = listen<SyncResult[]>("sync-completed", (event) => {
       loadAccounts();
       setRefreshTick((t) => t + 1);
+      const failed = (event.payload ?? []).filter((r) => r.error);
+      setSyncProblem(failed.length > 0 ? failed.map((r) => r.error).join(" · ") : null);
     });
 
     return () => {
@@ -118,22 +150,40 @@ export function App() {
   const triggerSync = async () => {
     setSyncing(true);
     try {
-      // The refresh happens in the "sync-completed" listener.
+      // The refresh (and the error banner) happens in the "sync-completed" listener.
       await api.syncAllAccounts();
+    } catch (e) {
+      setSyncProblem(errorText(e));
     } finally {
       setSyncing(false);
     }
   };
 
-  const handleRemoteSearch = async (e: React.KeyboardEvent) => {
-    if (e.key !== "Enter" || !activeAccount || !searchQuery.trim()) return;
+  /** Searches Gmail on the server (beyond the locally synced mail) and adds the hits. */
+  const searchGmail = async () => {
+    const query = searchQuery.trim();
+    if (!activeAccount || !query) return;
     setSyncing(true);
     try {
-      await api.searchGmailRemote(activeAccount.id, searchQuery.trim());
+      const found = await api.searchGmailRemote(activeAccount.id, query);
       setRefreshTick((t) => t + 1);
+      notify({
+        intent: found > 0 ? "success" : "info",
+        title: found > 0 ? `${found} Treffer aus Gmail geladen` : "Keine weiteren Treffer in Gmail",
+      });
+    } catch (e) {
+      notify({ intent: "error", title: "Gmail-Suche fehlgeschlagen", body: errorText(e) });
     } finally {
       setSyncing(false);
     }
+  };
+
+  const handleRemoteSearch = (e: React.KeyboardEvent) => {
+    if (e.key === "Escape" && searchQuery) {
+      setSearchQuery("");
+      return;
+    }
+    if (e.key === "Enter") searchGmail();
   };
 
   const openComposeTab = (template?: Partial<ComposeRequest>) => {
@@ -167,13 +217,11 @@ export function App() {
   };
 
   const forceCloseComposeTab = (tabId: string) => {
-    setComposeTabs((prev) => {
-      const next = prev.filter((t) => t.id !== tabId);
-      if (activeRightTabId === tabId) {
-        setActiveRightTabId(next[next.length - 1]?.id ?? "reader");
-      }
-      return next;
-    });
+    // Uses the latest tabs and the *current* active tab (functional update). Before, a send
+    // that finished after the user switched tabs read a stale active tab and jumped away.
+    const remaining = composeTabsRef.current.filter((t) => t.id !== tabId);
+    setComposeTabs((prev) => prev.filter((t) => t.id !== tabId));
+    setActiveRightTabId((current) => (current === tabId ? remaining[remaining.length - 1]?.id ?? "reader" : current));
   };
 
   const requestCloseComposeTab = (tabId: string) => {
@@ -210,6 +258,9 @@ export function App() {
       forceCloseComposeTab(tab.id);
       setPendingCloseTabId(null);
       setRefreshTick((t) => t + 1);
+      notify({ intent: "success", title: "Entwurf gespeichert" });
+    } catch (e) {
+      notify({ intent: "error", title: "Entwurf konnte nicht gespeichert werden", body: errorText(e) });
     } finally {
       setSavingDraftOnClose(false);
     }
@@ -276,6 +327,8 @@ export function App() {
       // Accounts and views are refreshed by the "sync-completed" listener.
       await api.syncAllAccounts();
       setSection("mail");
+    } catch (e) {
+      notify({ intent: "error", title: "Konto konnte nicht verbunden werden", body: errorText(e) });
     } finally {
       setSyncing(false);
     }
@@ -302,6 +355,22 @@ export function App() {
           <Input
             ref={searchInputRef}
             contentBefore={<Search20Regular />}
+            contentAfter={
+              searchQuery ? (
+                <Button
+                  appearance="transparent"
+                  size="small"
+                  icon={<Dismiss16Regular />}
+                  aria-label="Suche löschen"
+                  title="Suche löschen (Esc)"
+                  onClick={() => {
+                    setSearchQuery("");
+                    searchInputRef.current?.focus();
+                  }}
+                />
+              ) : undefined
+            }
+            aria-label="In E-Mails suchen"
             placeholder="In E-Mails suchen (Strg+F · Enter für Gmail-Suche)..."
             value={searchQuery}
             onChange={(_, d) => setSearchQuery(d.value)}
@@ -328,6 +397,34 @@ export function App() {
             />
           </div>
         </header>
+
+        {(offline || syncProblem) && (
+          <MessageBar intent={offline ? "warning" : "error"} layout="singleline" style={{ borderRadius: 0, flexShrink: 0 }}>
+            <MessageBarBody>
+              <MessageBarTitle>{offline ? "Offline" : "Synchronisierung fehlgeschlagen"}</MessageBarTitle>
+              {offline
+                ? "Keine Internetverbindung. Gespeicherte E-Mails bleiben lesbar; Änderungen sind erst wieder online möglich."
+                : syncProblem}
+            </MessageBarBody>
+            {!offline && (
+              <MessageBarActions
+                containerAction={
+                  <Button
+                    appearance="transparent"
+                    size="small"
+                    icon={<Dismiss16Regular />}
+                    aria-label="Hinweis schließen"
+                    onClick={() => setSyncProblem(null)}
+                  />
+                }
+              >
+                <Button size="small" onClick={triggerSync} disabled={syncing}>
+                  Erneut versuchen
+                </Button>
+              </MessageBarActions>
+            )}
+          </MessageBar>
+        )}
 
         {/* Body: Compact Left Rail + Active View */}
         <div className="workspace">
@@ -375,8 +472,11 @@ export function App() {
             </div>
           </nav>
 
-          {section === "mail" && (
+          {/* Mail and calendar stay mounted once visited (hidden via display:none). */}
+          <div style={{ display: section === "mail" ? "contents" : "none" }}>
             <MailView
+              active={section === "mail"}
+              onSearchGmail={searchGmail}
               accounts={accounts}
               activeAccount={activeAccount}
               onSelectAccount={(acc) => setActiveAccount(acc)}
@@ -399,18 +499,20 @@ export function App() {
               }}
               onAccountsUpdated={loadAccounts}
             />
-          )}
+          </div>
 
-          {section === "calendar" && (
-            <CalendarView
-              accounts={accounts}
-              activeAccount={activeAccount}
-              sidebarOpen={calendarSidebarOpen}
-              onToggleSidebar={() => setCalendarSidebarOpen((v) => !v)}
-              refreshTick={refreshTick}
-              prefillMail={prefillMail}
-              onConsumePrefill={() => setPrefillMail(null)}
-            />
+          {visitedSections.has("calendar") && (
+            <div style={{ display: section === "calendar" ? "contents" : "none" }}>
+              <CalendarView
+                accounts={accounts}
+                activeAccount={activeAccount}
+                sidebarOpen={calendarSidebarOpen}
+                onToggleSidebar={() => setCalendarSidebarOpen((v) => !v)}
+                refreshTick={refreshTick}
+                prefillMail={prefillMail}
+                onConsumePrefill={() => setPrefillMail(null)}
+              />
+            </div>
           )}
 
           {section === "contacts" && (
@@ -480,6 +582,7 @@ export function App() {
             </DialogBody>
           </DialogSurface>
         </Dialog>
+        <AppToaster />
       </div>
     </FluentProvider>
   );

@@ -3,11 +3,22 @@ import {
   Avatar,
   Badge,
   Button,
+  Dialog,
+  DialogActions,
+  DialogBody,
+  DialogContent,
+  DialogSurface,
+  DialogTitle,
   Menu,
   MenuItem,
   MenuList,
   MenuPopover,
   MenuTrigger,
+  MessageBar,
+  MessageBarActions,
+  MessageBarBody,
+  Skeleton,
+  SkeletonItem,
   Spinner,
   Text,
   Tooltip,
@@ -18,6 +29,7 @@ import {
   ArrowResetRegular,
   ArrowForward20Regular,
   ArrowReply20Regular,
+  ArrowReplyAll20Regular,
   ArrowUp16Regular,
   Attach16Regular,
   CalendarAdd20Regular,
@@ -32,6 +44,7 @@ import {
   Image20Regular,
   Important20Regular,
   Info20Regular,
+  Keyboard20Regular,
   Link20Regular,
   Mail20Regular,
   MailInbox20Regular,
@@ -44,6 +57,7 @@ import {
   Pin16Filled,
   Pin16Regular,
   Save20Regular,
+  Search20Regular,
   SelectAllOn20Regular,
   Send20Regular,
   Star20Filled,
@@ -72,8 +86,54 @@ import {
   openAttachmentSafely,
 } from "../api/tauri";
 import { ToolbarButton, useElementWidth } from "../components/ToolbarButton";
+import { errorText, useNotify } from "../components/Notifications";
+
+/** Email addresses in a raw header value like `"Doe, J." <j@x.de>, k@y.de`. */
+function extractAddresses(raw: string): string[] {
+  return raw.match(/[^\s<>,;"']+@[^\s<>,;"']+/g) ?? [];
+}
+
+function folderLabelOf(folderId: string): string {
+  if (folderId === "ALL_INBOXES") return "Alle Posteingänge";
+  return DEFAULT_FOLDER_DEFS.find((f) => f.id === folderId)?.label ?? folderId;
+}
+
+/** True when keyboard shortcuts must not fire because the user is typing or in a menu/dialog. */
+function isTypingTarget(target: EventTarget | null): boolean {
+  const el = target as HTMLElement | null;
+  if (!el || !(el instanceof HTMLElement)) return false;
+  if (el.isContentEditable) return true;
+  if (el.closest("input, textarea, select, [role='menu'], [role='dialog']")) return true;
+  return false;
+}
+
+const THREAD_PAGE_SIZE = 100;
+
+/** Folders that only show mail with the INBOX label (archiving removes a thread from them). */
+const INBOX_FOLDERS = new Set(["ALL_INBOXES", "PRIMARY", "CATEGORY_PROMOTIONS", "CATEGORY_SOCIAL", "CATEGORY_UPDATES"]);
+
+const SHORTCUTS: [string, string][] = [
+  ["J / ↓", "Nächste E-Mail"],
+  ["K / ↑", "Vorherige E-Mail"],
+  ["E", "Archivieren"],
+  ["Entf / #", "Löschen"],
+  ["R", "Antworten"],
+  ["A", "Allen antworten"],
+  ["F", "Weiterleiten"],
+  ["S", "Stern setzen / entfernen"],
+  ["U", "Gelesen / ungelesen"],
+  ["Strg+N", "Neue E-Mail"],
+  ["Strg+Enter", "Senden (beim Verfassen)"],
+  ["Strg+F", "Suchen"],
+  ["F5", "Synchronisieren"],
+  ["?", "Diese Übersicht"],
+];
 
 interface Props {
+  /** False while another section (calendar, contacts, …) is shown; the view stays mounted. */
+  active: boolean;
+  /** Searches Gmail on the server for the current search text. */
+  onSearchGmail: () => void;
   accounts: Account[];
   activeAccount: Account | null;
   onSelectAccount: (account: Account) => void;
@@ -190,7 +250,10 @@ interface MessageCardProps {
   onToggleExpand: () => void;
   onToggleDarkCanvas: () => void;
   onReply: (m: MailMessage) => void;
+  onReplyAll: (m: MailMessage) => void;
   onForward: (m: MailMessage) => void;
+  /** A mailto: link in the mail was clicked. */
+  onMailto: (address: string) => void;
   onOpenContextMenu: (menu: ContextMenuState) => void;
 }
 
@@ -203,11 +266,14 @@ function ThreadMessageCard({
   onToggleExpand,
   onToggleDarkCanvas,
   onReply,
+  onReplyAll,
   onForward,
+  onMailto,
   onOpenContextMenu,
 }: MessageCardProps) {
   const [allowRemoteImages, setAllowRemoteImages] = useState(autoLoadRemoteImages);
   const [renderedHtml, setRenderedHtml] = useState("");
+  const [renderError, setRenderError] = useState("");
   const [hasBlockedImages, setHasBlockedImages] = useState(false);
   const [frameHeight, setFrameHeight] = useState(220);
   const iframeRef = useRef<HTMLIFrameElement>(null);
@@ -232,9 +298,12 @@ function ThreadMessageCard({
         if (!cancelled) {
           setRenderedHtml(res.html);
           setHasBlockedImages(res.hasBlockedRemoteImages);
+          setRenderError("");
         }
       })
-      .catch(() => {});
+      .catch((e) => {
+        if (!cancelled) setRenderError(errorText(e));
+      });
     return () => {
       cancelled = true;
     };
@@ -264,6 +333,40 @@ function ThreadMessageCard({
     const ro = new ResizeObserver(updateHeight);
     ro.observe(root);
     observerRef.current = ro;
+
+    // Link clicks go through the app: http(s) via open_external_url (which checks the
+    // scheme), mailto: opens a compose tab. Without this the WebView handled them as popups
+    // outside the sandbox and without any check.
+    doc.addEventListener("click", (ev) => {
+      const link = (ev.target as HTMLElement | null)?.closest("a") as HTMLAnchorElement | null;
+      if (!link) return;
+      ev.preventDefault();
+      const href = link.getAttribute("href")?.trim() ?? "";
+      if (/^mailto:/i.test(href)) {
+        onMailto(decodeURIComponent(href.slice(7).split("?")[0]));
+      } else if (/^https?:\/\//i.test(href)) {
+        api.openExternalUrl(href).catch(() => {});
+      }
+      // Anything else (anchors, cid:, javascript:, …) is ignored.
+    });
+
+    // Keys pressed while the mail has focus are handed to the app, so shortcuts work there
+    // too and F5 / Strg+R / Strg+P can't reload or print the WebView (losing unsent drafts).
+    doc.addEventListener("keydown", (ev) => {
+      const forwarded = new KeyboardEvent("keydown", {
+        key: ev.key,
+        code: ev.code,
+        ctrlKey: ev.ctrlKey,
+        metaKey: ev.metaKey,
+        altKey: ev.altKey,
+        shiftKey: ev.shiftKey,
+        bubbles: true,
+        cancelable: true,
+      });
+      const ctrl = ev.ctrlKey || ev.metaKey;
+      const blocked = ev.key === "F5" || (ctrl && ["r", "p", "f", "n", "w"].includes(ev.key.toLowerCase()));
+      if (!window.dispatchEvent(forwarded) || blocked) ev.preventDefault();
+    });
 
     // Intercept right-click inside the email iframe for rich native context menu
     doc.addEventListener("contextmenu", (ev) => {
@@ -355,6 +458,11 @@ function ThreadMessageCard({
         onClick: () => onReply(message),
       });
       items.push({
+        label: "Allen antworten",
+        icon: <ArrowReplyAll20Regular />,
+        onClick: () => onReplyAll(message),
+      });
+      items.push({
         label: "Weiterleiten",
         icon: <ArrowForward20Regular />,
         onClick: () => onForward(message),
@@ -421,6 +529,9 @@ function ThreadMessageCard({
           <Tooltip content="Antworten" relationship="label">
             <Button appearance="subtle" size="small" icon={<ArrowReply20Regular />} onClick={() => onReply(message)} />
           </Tooltip>
+          <Tooltip content="Allen antworten" relationship="label">
+            <Button appearance="subtle" size="small" icon={<ArrowReplyAll20Regular />} onClick={() => onReplyAll(message)} />
+          </Tooltip>
           <Tooltip content="Weiterleiten" relationship="label">
             <Button appearance="subtle" size="small" icon={<ArrowForward20Regular />} onClick={() => onForward(message)} />
           </Tooltip>
@@ -466,14 +577,23 @@ function ThreadMessageCard({
           </div>
         )}
 
+        {renderError && (
+          <MessageBar intent="error">
+            <MessageBarBody>Die E-Mail konnte nicht angezeigt werden: {renderError}</MessageBarBody>
+          </MessageBar>
+        )}
+
         <div className="email-frame-wrapper">
+          {/* No allow-scripts (and never add it: together with allow-same-origin the mail
+              would run with the app's privileges). No popup flags: links are routed through
+              the app in handleFrameLoad. */}
           <iframe
             ref={iframeRef}
-            title={`Nachricht ${message.id}`}
+            title={`E-Mail von ${message.fromName}: ${message.subject}`}
             className="email-iframe"
             scrolling="no"
             style={{ height: frameHeight, overflow: "hidden" }}
-            sandbox="allow-same-origin allow-popups allow-popups-to-escape-sandbox"
+            sandbox="allow-same-origin"
             srcDoc={renderedHtml}
             onLoad={handleFrameLoad}
           />
@@ -484,6 +604,8 @@ function ThreadMessageCard({
 }
 
 export function MailView({
+  active,
+  onSearchGmail,
   accounts,
   activeAccount,
   onSelectAccount,
@@ -508,8 +630,16 @@ export function MailView({
   const [allInboxesCount, setAllInboxesCount] = useState(0);
   const [threads, setThreads] = useState<MailThreadSummary[]>([]);
   const [loadingThreads, setLoadingThreads] = useState(false);
+  const [listError, setListError] = useState<string | null>(null);
+  // How many threads the list loads; "Ältere E-Mails laden" raises it in steps.
+  const [threadLimit, setThreadLimit] = useState(THREAD_PAGE_SIZE);
   const [selectedThread, setSelectedThread] = useState<MailThreadSummary | null>(null);
   const [messages, setMessages] = useState<MailMessage[]>([]);
+  const [messagesLoading, setMessagesLoading] = useState(false);
+  const [messagesError, setMessagesError] = useState<string | null>(null);
+  const [messagesReload, setMessagesReload] = useState(0);
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const notify = useNotify();
   const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
   const [showMiddleMessages, setShowMiddleMessages] = useState(false);
   const [darkCanvas, setDarkCanvas] = useState(appTheme === "dark");
@@ -646,10 +776,16 @@ export function MailView({
     if (!ALL_CATEGORIES.includes(targetCategory)) return;
     const removeLabels = ALL_CATEGORIES.filter((c) => c !== targetCategory);
     const addLabels = ["INBOX", targetCategory];
-    await api.modifyThreadLabels(accountId, threadId, addLabels, removeLabels);
-    if (selectedThread?.threadId === threadId && folder !== targetFolderId && folder !== "ALL_INBOXES" && folder !== "ALL") {
-      setSelectedThread(null);
+    try {
+      await api.modifyThreadLabels(accountId, threadId, addLabels, removeLabels);
+    } catch (e) {
+      notify({ intent: "error", title: "Verschieben fehlgeschlagen", body: errorText(e) });
+      return;
     }
+    if (selectedThread?.threadId === threadId && folder !== targetFolderId && folder !== "ALL_INBOXES" && folder !== "ALL") {
+      setSelectedThread(neighbourOf(accountId, threadId));
+    }
+    notify({ intent: "success", title: `Nach „${folderLabelOf(targetFolderId)}“ verschoben` });
     await loadData();
     onAccountsUpdated();
   };
@@ -671,20 +807,34 @@ export function MailView({
 
   // loadThreads/loadCounts read their inputs from this ref, so callers holding an old closure
   // (effects, handlers resumed after an await) still load what is selected *now*.
-  const loadInputs = useRef({ folder, accountId: activeAccount?.id ?? null, search: debouncedSearch, accounts });
-  loadInputs.current = { folder, accountId: activeAccount?.id ?? null, search: debouncedSearch, accounts };
+  const loadInputs = useRef({ folder, accountId: activeAccount?.id ?? null, search: debouncedSearch, accounts, limit: threadLimit });
+  loadInputs.current = { folder, accountId: activeAccount?.id ?? null, search: debouncedSearch, accounts, limit: threadLimit };
   // Only the newest request may update the state; older responses that arrive late
   // (fast folder clicks, typing) are dropped.
   const threadsRequestSeq = useRef(0);
+  // Folder|account|search the currently shown `threads` belong to.
+  const loadedViewKey = useRef<string | null>(null);
   const countsRequestSeq = useRef(0);
 
   const loadThreads = async () => {
     const seq = ++threadsRequestSeq.current;
-    const { folder: f, accountId, search } = loadInputs.current;
+    const { folder: f, accountId, search, limit } = loadInputs.current;
+    const viewKey = `${f}|${f === "ALL_INBOXES" ? "" : accountId}|${search}`;
     setLoadingThreads(true);
     try {
-      const list = await api.listThreads(f === "ALL_INBOXES" ? null : accountId, f, search);
-      if (seq === threadsRequestSeq.current) setThreads(list);
+      const list = await api.listThreads(f === "ALL_INBOXES" ? null : accountId, f, search, limit);
+      if (seq === threadsRequestSeq.current) {
+        setThreads(list);
+        setListError(null);
+        loadedViewKey.current = viewKey;
+      }
+    } catch (e) {
+      if (seq === threadsRequestSeq.current) {
+        setListError(errorText(e));
+        // A failed refresh keeps the visible mails; a failed switch to another folder/search
+        // must not leave the previous folder's mails under the new heading.
+        if (loadedViewKey.current !== viewKey) setThreads([]);
+      }
     } finally {
       if (seq === threadsRequestSeq.current) setLoadingThreads(false);
     }
@@ -693,10 +843,16 @@ export function MailView({
   const loadCounts = async () => {
     const seq = ++countsRequestSeq.current;
     const accs = loadInputs.current.accounts;
-    const [allCounts, perAccCounts] = await Promise.all([
-      api.getFolderCounts(null),
-      Promise.all(accs.map(async (a) => [a.id, await api.getFolderCounts(a.id)] as const)),
-    ]);
+    let allCounts: FolderCounts;
+    let perAccCounts: (readonly [string, FolderCounts])[];
+    try {
+      [allCounts, perAccCounts] = await Promise.all([
+        api.getFolderCounts(null),
+        Promise.all(accs.map(async (a) => [a.id, await api.getFolderCounts(a.id)] as const)),
+      ]);
+    } catch {
+      return; // counts are secondary; the list shows load errors
+    }
     if (seq !== countsRequestSeq.current) return;
     setAllInboxesCount(allCounts.allInboxes);
     const map: Record<string, FolderCounts> = {};
@@ -708,9 +864,14 @@ export function MailView({
     await Promise.all([loadThreads(), loadCounts()]);
   };
 
+  // A different folder, account or search starts again with the first page.
+  useEffect(() => {
+    setThreadLimit(THREAD_PAGE_SIZE);
+  }, [activeAccount?.id, folder, debouncedSearch]);
+
   useEffect(() => {
     loadThreads();
-  }, [activeAccount?.id, accounts.length, folder, debouncedSearch, refreshTick]);
+  }, [activeAccount?.id, accounts.length, folder, debouncedSearch, refreshTick, threadLimit]);
 
   // Folder counts don't depend on the folder or the search text.
   useEffect(() => {
@@ -718,16 +879,31 @@ export function MailView({
   }, [accounts.length, refreshTick]);
 
   useEffect(() => {
+    // Clear the previous conversation right away: otherwise toolbar actions would still hit
+    // thread A while thread B is already highlighted and loading.
+    setMessages([]);
+    setExpandedIds({});
+    setShowMiddleMessages(false);
+    setMessagesError(null);
     if (!selectedThread) {
-      setMessages([]);
-      setExpandedIds({});
-      setShowMiddleMessages(false);
+      setMessagesLoading(false);
       return;
     }
+    setMessagesLoading(true);
     let cancelled = false;
     (async () => {
-      const msgs = await api.getThreadMessages(selectedThread.accountId, selectedThread.threadId);
+      let msgs: MailMessage[];
+      try {
+        msgs = await api.getThreadMessages(selectedThread.accountId, selectedThread.threadId);
+      } catch (e) {
+        if (!cancelled) {
+          setMessagesError(errorText(e));
+          setMessagesLoading(false);
+        }
+        return;
+      }
       if (cancelled) return;
+      setMessagesLoading(false);
       setMessages(msgs);
       const latest = msgs[msgs.length - 1];
       setExpandedIds(latest ? { [latest.id]: true } : {});
@@ -744,7 +920,7 @@ export function MailView({
     return () => {
       cancelled = true;
     };
-  }, [selectedThread?.threadId, selectedThread?.accountId]);
+  }, [selectedThread?.threadId, selectedThread?.accountId, messagesReload]);
 
   const groupedThreads = useMemo(() => {
     const groups: { label: string; items: MailThreadSummary[] }[] = [];
@@ -784,7 +960,7 @@ export function MailView({
       }
     } catch (err) {
       patchThread(t, { isStarred: t.isStarred });
-      console.error("Stern konnte nicht geändert werden", err);
+      notify({ intent: "error", title: "Stern konnte nicht geändert werden", body: errorText(err) });
       return;
     }
     loadCounts();
@@ -802,25 +978,84 @@ export function MailView({
       }
     } catch (err) {
       patchThread(t, { isUnread: t.isUnread });
-      console.error("Lesestatus konnte nicht geändert werden", err);
+      notify({ intent: "error", title: "Lesestatus konnte nicht geändert werden", body: errorText(err) });
       return;
     }
     loadCounts();
     onAccountsUpdated();
   };
 
-  const archiveThread = async (accountId: string, threadId: string) => {
-    await api.modifyThreadLabels(accountId, threadId, [], ["INBOX"]);
-    if (selectedThread?.threadId === threadId) setSelectedThread(null);
+  /** The thread to show after `threadId` leaves the list: the next one, else the previous. */
+  const neighbourOf = (accountId: string, threadId: string): MailThreadSummary | null => {
+    const idx = threads.findIndex((x) => x.accountId === accountId && x.threadId === threadId);
+    if (idx < 0) return null;
+    return threads[idx + 1] ?? threads[idx - 1] ?? null;
+  };
+
+  /**
+   * Shared flow for archive / delete: remove the row at once, move the reading pane on to the
+   * next conversation, run the Gmail call (restoring the list on failure) and offer undo.
+   */
+  const removeThreadWithUndo = async (
+    accountId: string,
+    threadId: string,
+    options: { removesFromList: boolean; run: () => Promise<void>; undo: () => Promise<void>; doneTitle: string; errorTitle: string }
+  ) => {
+    // If the thread stays visible in this folder (e.g. archiving in "Alle E-Mails") it stays
+    // selected; otherwise the next conversation opens, like in Gmail/Outlook.
+    if (options.removesFromList) {
+      if (selectedThread?.accountId === accountId && selectedThread.threadId === threadId) {
+        setSelectedThread(neighbourOf(accountId, threadId));
+      }
+      setThreads((prev) => prev.filter((x) => !(x.accountId === accountId && x.threadId === threadId)));
+    }
+    try {
+      await options.run();
+    } catch (e) {
+      notify({ intent: "error", title: options.errorTitle, body: errorText(e) });
+      await loadData();
+      return;
+    }
+    notify({
+      intent: "success",
+      title: options.doneTitle,
+      action: {
+        label: "Rückgängig",
+        onClick: async () => {
+          try {
+            await options.undo();
+          } catch (e) {
+            notify({ intent: "error", title: "Rückgängig fehlgeschlagen", body: errorText(e) });
+          }
+          await loadData();
+          onAccountsUpdated();
+        },
+      },
+    });
     await loadData();
     onAccountsUpdated();
   };
 
-  const trashThread = async (accountId: string, threadId: string) => {
-    await api.trashThread(accountId, threadId);
-    if (selectedThread?.threadId === threadId) setSelectedThread(null);
-    await loadData();
-    onAccountsUpdated();
+  const archiveThread = (accountId: string, threadId: string) =>
+    removeThreadWithUndo(accountId, threadId, {
+      removesFromList: INBOX_FOLDERS.has(folder),
+      run: () => api.modifyThreadLabels(accountId, threadId, [], ["INBOX"]),
+      undo: () => api.modifyThreadLabels(accountId, threadId, ["INBOX"], []),
+      doneTitle: "Archiviert",
+      errorTitle: "Archivieren fehlgeschlagen",
+    });
+
+  const trashThread = (accountId: string, threadId: string) => {
+    let wasInInbox = false;
+    return removeThreadWithUndo(accountId, threadId, {
+      removesFromList: folder !== "TRASH",
+      run: async () => {
+        wasInInbox = await api.trashThread(accountId, threadId);
+      },
+      undo: () => api.untrashThread(accountId, threadId, wasInInbox),
+      doneTitle: "In den Papierkorb verschoben",
+      errorTitle: "Löschen fehlgeschlagen",
+    });
   };
 
   // Stable handlers for the memoized ThreadRow (they always see the current state).
@@ -832,12 +1067,10 @@ export function MailView({
   const trashThreadRow = useStableCallback((t: MailThreadSummary) => trashThread(t.accountId, t.threadId));
   const toggleUnreadRow = useStableCallback(toggleUnread);
   const toggleStarRow = useStableCallback(toggleStar);
-  const openThreadContextMenu = useStableCallback((e: React.MouseEvent, t: MailThreadSummary) => {
-    e.preventDefault();
-    e.stopPropagation();
+  const openThreadContextMenu = useStableCallback((at: { x: number; y: number }, t: MailThreadSummary) => {
     setContextMenu({
-      x: e.clientX,
-      y: e.clientY,
+      x: at.x,
+      y: at.y,
       items: [
         {
           label: t.isUnread ? "Als gelesen markieren" : "Als ungelesen markieren",
@@ -877,12 +1110,12 @@ export function MailView({
           onClick: () => navigator.clipboard.writeText(t.fromEmail),
         },
         {
-          label: "Archivieren",
+          label: "Archivieren (E)",
           icon: <Archive20Regular />,
           onClick: () => archiveThread(t.accountId, t.threadId),
         },
         {
-          label: "Löschen",
+          label: "Löschen (Entf)",
           icon: <Delete20Regular />,
           danger: true,
           onClick: () => trashThread(t.accountId, t.threadId),
@@ -891,12 +1124,14 @@ export function MailView({
     });
   });
 
-  const handleReply = (m: MailMessage | null) => {
-    if (!m) return;
+  const ownAddresses = useMemo(() => new Set(accounts.map((a) => a.email.toLowerCase())), [accounts]);
+
+  const openReply = (m: MailMessage, to: string[], cc: string[]) => {
     const subj = m.subject.toLowerCase().startsWith("re:") ? m.subject : `Re: ${m.subject}`;
     onOpenCompose({
       accountId: m.accountId,
-      to: m.fromEmail,
+      to: to.join(", "),
+      cc: cc.length > 0 ? cc.join(", ") : null,
       subject: subj,
       bodyText: `\n\n--- Ursprüngliche Nachricht von ${m.fromRaw} ---\n${m.bodyText}`,
       inReplyTo: m.messageIdHeader,
@@ -904,6 +1139,122 @@ export function MailView({
       threadId: m.threadId,
     });
   };
+
+  const handleReply = (m: MailMessage | null) => {
+    if (!m) return;
+    // Replying to your own sent mail goes to its recipients (like Gmail), not to yourself.
+    const fromMe = ownAddresses.has(m.fromEmail.toLowerCase());
+    const to = fromMe ? extractAddresses(m.toRaw) : [m.fromEmail];
+    openReply(m, to.length > 0 ? to : [m.fromEmail], []);
+  };
+
+  const handleReplyAll = (m: MailMessage | null) => {
+    if (!m) return;
+    const seen = new Set<string>();
+    const pick = (list: string[]) =>
+      list.filter((addr) => {
+        const key = addr.toLowerCase();
+        if (ownAddresses.has(key) || seen.has(key)) return false;
+        seen.add(key);
+        return true;
+      });
+    const fromMe = ownAddresses.has(m.fromEmail.toLowerCase());
+    const to = pick(fromMe ? extractAddresses(m.toRaw) : [m.fromEmail, ...extractAddresses(m.toRaw)]);
+    const cc = pick(extractAddresses(m.ccRaw));
+    openReply(m, to.length > 0 ? to : [m.fromEmail], cc);
+  };
+
+  const handleMailto = (address: string) => {
+    onOpenCompose({ accountId: selectedThread?.accountId ?? activeAccount?.id, to: address });
+  };
+
+  // The selected thread as currently shown in the list (star/unread may have changed since).
+  const selectedSummary = selectedThread
+    ? threads.find((x) => x.accountId === selectedThread.accountId && x.threadId === selectedThread.threadId) ??
+      selectedThread
+    : null;
+
+  /** Keyboard navigation in the thread list (J/K, arrows). Keeps the row in view and focused. */
+  const moveSelection = (delta: 1 | -1) => {
+    if (threads.length === 0) return;
+    const idx = selectedThread
+      ? threads.findIndex((x) => x.accountId === selectedThread.accountId && x.threadId === selectedThread.threadId)
+      : -1;
+    const nextIdx = idx < 0 ? (delta > 0 ? 0 : threads.length - 1) : Math.min(threads.length - 1, Math.max(0, idx + delta));
+    const next = threads[nextIdx];
+    setSelectedThread(next);
+    onSelectRightTab("reader");
+    requestAnimationFrame(() => {
+      const row = document.querySelector<HTMLElement>(
+        `[data-thread-key="${CSS.escape(`${next.accountId}:${next.threadId}`)}"]`
+      );
+      row?.scrollIntoView({ block: "nearest" });
+      if (document.activeElement?.closest(".thread-list")) row?.focus();
+    });
+  };
+
+  const handleShortcut = useStableCallback((e: KeyboardEvent) => {
+    if (!active || e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey) return;
+    if (isTypingTarget(e.target) || isTypingTarget(document.activeElement)) return;
+    const inList = Boolean(document.activeElement?.closest(".thread-list"));
+    const t = selectedSummary;
+    const m = latestMessage;
+    const key = e.key.length === 1 ? e.key.toLowerCase() : e.key;
+    switch (key) {
+      case "j":
+        moveSelection(1);
+        break;
+      case "k":
+        moveSelection(-1);
+        break;
+      case "ArrowDown":
+      case "ArrowUp":
+        // Arrows only navigate while the list has focus; elsewhere they scroll as usual.
+        if (!inList) return;
+        moveSelection(key === "ArrowDown" ? 1 : -1);
+        break;
+      case "e":
+        if (!t) return;
+        archiveThread(t.accountId, t.threadId);
+        break;
+      case "Delete":
+      case "#":
+        if (!t) return;
+        trashThread(t.accountId, t.threadId);
+        break;
+      case "r":
+        if (!m) return;
+        handleReply(m);
+        break;
+      case "a":
+        if (!m) return;
+        handleReplyAll(m);
+        break;
+      case "f":
+        if (!m) return;
+        handleForward(m);
+        break;
+      case "s":
+        if (!t) return;
+        toggleStar(null, t);
+        break;
+      case "u":
+        if (!t) return;
+        toggleUnread(null, t);
+        break;
+      case "?":
+        setShortcutsOpen(true);
+        break;
+      default:
+        return;
+    }
+    e.preventDefault();
+  });
+
+  useEffect(() => {
+    window.addEventListener("keydown", handleShortcut);
+    return () => window.removeEventListener("keydown", handleShortcut);
+  }, [handleShortcut]);
 
   const handleForward = (m: MailMessage | null) => {
     if (!m) return;
@@ -1246,8 +1597,8 @@ export function MailView({
             <Tooltip content={sidebarOpen ? "Ordnerleiste ausblenden" : "Ordnerleiste einblenden"} relationship="label">
               <Button appearance="subtle" size="small" icon={<PanelLeft20Regular />} onClick={onToggleSidebar} />
             </Tooltip>
-            <Text weight="semibold" size={400} truncate>
-              {folderLabel}
+            <Text weight="semibold" size={400} truncate title={debouncedSearch.trim() ? `Ergebnisse für „${debouncedSearch.trim()}“` : folderLabel}>
+              {debouncedSearch.trim() ? `Ergebnisse für „${debouncedSearch.trim()}“` : folderLabel}
             </Text>
           </div>
           <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
@@ -1260,8 +1611,35 @@ export function MailView({
           </div>
         </div>
 
-        <div className="thread-list">
-          {threads.length === 0 && !loadingThreads && (
+        <div className="thread-list" role="listbox" aria-label={debouncedSearch.trim() ? "Suchergebnisse" : `E-Mails in ${folderLabel}`}>
+          {listError && (
+            <MessageBar intent="error" style={{ margin: 10 }}>
+              <MessageBarBody>E-Mails konnten nicht geladen werden: {listError}</MessageBarBody>
+              <MessageBarActions>
+                <Button size="small" onClick={() => loadThreads()}>
+                  Erneut versuchen
+                </Button>
+              </MessageBarActions>
+            </MessageBar>
+          )}
+
+          {/* First load: placeholder rows instead of an empty pane with a tiny spinner. */}
+          {threads.length === 0 && loadingThreads && !listError && (
+            <Skeleton aria-label="E-Mails werden geladen" style={{ padding: "8px 14px" }}>
+              {Array.from({ length: 7 }, (_, i) => (
+                <div key={i} style={{ display: "flex", gap: 12, padding: "10px 0" }}>
+                  <SkeletonItem shape="circle" size={36} />
+                  <div style={{ flex: 1, display: "flex", flexDirection: "column", gap: 6 }}>
+                    <SkeletonItem size={12} style={{ width: "45%" }} />
+                    <SkeletonItem size={12} style={{ width: "80%" }} />
+                    <SkeletonItem size={12} style={{ width: "65%" }} />
+                  </div>
+                </div>
+              ))}
+            </Skeleton>
+          )}
+
+          {threads.length === 0 && !loadingThreads && !listError && (
             <div
               style={{
                 display: "flex",
@@ -1271,22 +1649,47 @@ export function MailView({
                 textAlign: "center",
                 padding: "48px 24px",
                 gap: 8,
-                opacity: 0.6,
               }}
             >
-              <Mail20Regular style={{ fontSize: 28 }} />
-              <Text align="center">Keine Nachrichten in diesem Ordner</Text>
+              {debouncedSearch.trim() ? (
+                <>
+                  <Search20Regular style={{ fontSize: 28, opacity: 0.6 }} />
+                  <Text align="center" style={{ opacity: 0.75 }}>
+                    Keine Treffer für „{debouncedSearch.trim()}“
+                  </Text>
+                  <Text size={200} align="center" style={{ opacity: 0.6 }}>
+                    Gesucht wurde in den bereits synchronisierten E-Mails.
+                  </Text>
+                  <Button appearance="primary" size="small" icon={<Search20Regular />} onClick={onSearchGmail} disabled={!activeAccount}>
+                    In Gmail suchen
+                  </Button>
+                </>
+              ) : (
+                <>
+                  <Mail20Regular style={{ fontSize: 28, opacity: 0.6 }} />
+                  <Text align="center" style={{ opacity: 0.6 }}>
+                    Keine Nachrichten in diesem Ordner
+                  </Text>
+                </>
+              )}
             </div>
           )}
 
           {groupedThreads.map((group) => (
-            <div key={group.label}>
-              <div className="date-group-header">{group.label}</div>
+            <div key={group.label} role="group" aria-label={group.label}>
+              <div className="date-group-header" aria-hidden="true">
+                {group.label}
+              </div>
               {group.items.map((t) => (
                 <ThreadRow
                   key={`${t.accountId}:${t.threadId}`}
                   thread={t}
                   isSelected={selectedThread?.threadId === t.threadId && selectedThread?.accountId === t.accountId}
+                  tabbable={
+                    selectedSummary
+                      ? selectedSummary.threadId === t.threadId && selectedSummary.accountId === t.accountId
+                      : threads[0] === t
+                  }
                   accounts={accounts}
                   onSelect={selectThreadRow}
                   onOpenContextMenu={openThreadContextMenu}
@@ -1298,6 +1701,21 @@ export function MailView({
               ))}
             </div>
           ))}
+
+          {/* The list is loaded in pages; a full page means there may be more. */}
+          {threads.length >= threadLimit && (
+            <div style={{ display: "flex", justifyContent: "center", padding: "12px 0 18px" }}>
+              <Button
+                appearance="secondary"
+                size="small"
+                disabled={loadingThreads}
+                icon={loadingThreads ? <Spinner size="extra-tiny" /> : undefined}
+                onClick={() => setThreadLimit((l) => l + THREAD_PAGE_SIZE)}
+              >
+                Ältere E-Mails laden
+              </Button>
+            </div>
+          )}
         </div>
       </section>
 
@@ -1359,7 +1777,9 @@ export function MailView({
         )}
 
         {activeRightTabId !== "reader" && composeTabs.some((t) => t.id === activeRightTabId) ? (
+          // key: each compose tab gets its own pane state ("Sende...", errors, Cc/Bcc open).
           <ComposePane
+            key={activeRightTabId}
             tab={composeTabs.find((t) => t.id === activeRightTabId)!}
             accounts={accounts}
             onChange={onUpdateComposeTab}
@@ -1367,6 +1787,21 @@ export function MailView({
             onSavedDraft={onComposeSent}
             onDiscard={onCloseComposeTab}
           />
+        ) : selectedThread && (messagesLoading || messagesError) ? (
+          <div style={{ flex: 1, display: "flex", alignItems: "center", justifyContent: "center", padding: 24 }}>
+            {messagesError ? (
+              <MessageBar intent="error">
+                <MessageBarBody>Die Unterhaltung konnte nicht geladen werden: {messagesError}</MessageBarBody>
+                <MessageBarActions>
+                  <Button size="small" onClick={() => setMessagesReload((n) => n + 1)}>
+                    Erneut versuchen
+                  </Button>
+                </MessageBarActions>
+              </MessageBar>
+            ) : (
+              <Spinner label="Wird geladen..." />
+            )}
+          </div>
         ) : !latestMessage ? (
           <div
             style={{
@@ -1391,6 +1826,13 @@ export function MailView({
                 appearance="subtle"
                 icon={<ArrowReply20Regular />}
                 onClick={() => handleReply(latestMessage)}
+              />
+              <ToolbarButton
+                compact={readingToolbarCompact}
+                label="Allen antworten"
+                appearance="subtle"
+                icon={<ArrowReplyAll20Regular />}
+                onClick={() => handleReplyAll(latestMessage)}
               />
               <ToolbarButton
                 compact={readingToolbarAllCompact}
@@ -1488,7 +1930,29 @@ export function MailView({
                 </MenuPopover>
               </Menu>
 
-              <div style={{ marginLeft: "auto" }}>
+              <div style={{ marginLeft: "auto", display: "flex", gap: 2 }}>
+                {selectedSummary && (
+                  <>
+                    <Tooltip content={selectedSummary.isUnread ? "Als gelesen markieren (U)" : "Als ungelesen markieren (U)"} relationship="label">
+                      <Button
+                        appearance="subtle"
+                        icon={selectedSummary.isUnread ? <MailRead20Regular /> : <MailUnread20Regular />}
+                        onClick={() => toggleUnread(null, selectedSummary)}
+                      />
+                    </Tooltip>
+                    <Tooltip content={selectedSummary.isStarred ? "Stern entfernen (S)" : "Mit Stern markieren (S)"} relationship="label">
+                      <Button
+                        appearance="subtle"
+                        aria-pressed={selectedSummary.isStarred}
+                        icon={selectedSummary.isStarred ? <Star20Filled style={{ color: "#f5b400" }} /> : <Star20Regular />}
+                        onClick={() => toggleStar(null, selectedSummary)}
+                      />
+                    </Tooltip>
+                  </>
+                )}
+                <Tooltip content="Tastenkürzel (?)" relationship="label">
+                  <Button appearance="subtle" icon={<Keyboard20Regular />} onClick={() => setShortcutsOpen(true)} />
+                </Tooltip>
                 <Tooltip
                   content={darkCanvas ? "Helle E-Mail-Ansicht (Original)" : "Dunkle E-Mail-Ansicht"}
                   relationship="label"
@@ -1514,48 +1978,26 @@ export function MailView({
               </div>
 
               {/* Stacked Gmail-style Message Cards */}
-              {shouldCollapseMiddle ? (
-                <>
-                  <ThreadMessageCard
-                    message={messages[0]}
-                    expanded={Boolean(expandedIds[messages[0].id])}
-                    darkCanvas={darkCanvas}
-                    autoLoadRemoteImages={autoLoadRemoteImages}
-                    accounts={accounts}
-                    onToggleExpand={() => toggleExpand(messages[0].id)}
-                    onToggleDarkCanvas={() => setDarkCanvas((v) => !v)}
-                    onReply={handleReply}
-                    onForward={handleForward}
-                    onOpenContextMenu={setContextMenu}
-                  />
-
-                  <div
-                    className="thread-collapse-bar"
-                    onClick={() => setShowMiddleMessages(true)}
-                    title={`${hiddenMiddleCount} weitere Nachrichten anzeigen`}
-                  >
-                    <div className="thread-collapse-pill">{hiddenMiddleCount}</div>
-                    <div className="thread-collapse-line" />
-                  </div>
-
-                  {messages.slice(messages.length - 2).map((m) => (
-                    <ThreadMessageCard
-                      key={m.id}
-                      message={m}
-                      expanded={Boolean(expandedIds[m.id])}
-                      darkCanvas={darkCanvas}
-                      autoLoadRemoteImages={autoLoadRemoteImages}
-                      accounts={accounts}
-                      onToggleExpand={() => toggleExpand(m.id)}
-                      onToggleDarkCanvas={() => setDarkCanvas((v) => !v)}
-                      onReply={handleReply}
-                      onForward={handleForward}
-                      onOpenContextMenu={setContextMenu}
-                    />
-                  ))}
-                </>
-              ) : (
-                messages.map((m) => (
+              {/* One flat, keyed list: expanding the hidden middle messages only inserts cards,
+                  the visible ones (and their rendered mail) stay mounted. */}
+              {messages.map((m, i) => {
+                const hidden = shouldCollapseMiddle && i > 0 && i < messages.length - 2;
+                if (hidden) {
+                  return i === 1 ? (
+                    <button
+                      key="collapse-bar"
+                      type="button"
+                      className="thread-collapse-bar"
+                      onClick={() => setShowMiddleMessages(true)}
+                      title={`${hiddenMiddleCount} weitere Nachrichten anzeigen`}
+                      aria-label={`${hiddenMiddleCount} weitere Nachrichten anzeigen`}
+                    >
+                      <div className="thread-collapse-pill">{hiddenMiddleCount}</div>
+                      <div className="thread-collapse-line" />
+                    </button>
+                  ) : null;
+                }
+                return (
                   <ThreadMessageCard
                     key={m.id}
                     message={m}
@@ -1566,14 +2008,16 @@ export function MailView({
                     onToggleExpand={() => toggleExpand(m.id)}
                     onToggleDarkCanvas={() => setDarkCanvas((v) => !v)}
                     onReply={handleReply}
+                    onReplyAll={handleReplyAll}
                     onForward={handleForward}
+                    onMailto={handleMailto}
                     onOpenContextMenu={setContextMenu}
                   />
-                ))
-              )}
+                );
+              })}
 
               {/* Gmail-style Bottom Reply / Forward Pill Buttons */}
-              <div style={{ display: "flex", gap: 10, paddingTop: 6, paddingBottom: 16 }}>
+              <div style={{ display: "flex", flexWrap: "wrap", gap: 10, paddingTop: 6, paddingBottom: 16 }}>
                 <Button
                   appearance="secondary"
                   shape="circular"
@@ -1582,6 +2026,15 @@ export function MailView({
                   onClick={() => handleReply(latestMessage)}
                 >
                   Antworten
+                </Button>
+                <Button
+                  appearance="secondary"
+                  shape="circular"
+                  size="large"
+                  icon={<ArrowReplyAll20Regular />}
+                  onClick={() => handleReplyAll(latestMessage)}
+                >
+                  Allen antworten
                 </Button>
                 <Button
                   appearance="secondary"
@@ -1599,6 +2052,33 @@ export function MailView({
       </main>
 
       <ContextMenu menu={contextMenu} onClose={() => setContextMenu(null)} />
+
+      <Dialog open={shortcutsOpen} onOpenChange={(_, d) => setShortcutsOpen(d.open)}>
+        <DialogSurface style={{ maxWidth: 420 }}>
+          <DialogBody>
+            <DialogTitle>Tastenkürzel</DialogTitle>
+            <DialogContent>
+              <table style={{ width: "100%", borderCollapse: "collapse" }}>
+                <tbody>
+                  {SHORTCUTS.map(([keys, what]) => (
+                    <tr key={keys}>
+                      <td style={{ padding: "4px 12px 4px 0", whiteSpace: "nowrap" }}>
+                        <kbd className="xc-kbd">{keys}</kbd>
+                      </td>
+                      <td style={{ padding: "4px 0" }}>{what}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </DialogContent>
+            <DialogActions>
+              <Button appearance="primary" onClick={() => setShortcutsOpen(false)}>
+                Schließen
+              </Button>
+            </DialogActions>
+          </DialogBody>
+        </DialogSurface>
+      </Dialog>
     </div>
   );
 }
