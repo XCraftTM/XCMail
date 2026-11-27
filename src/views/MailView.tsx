@@ -15,6 +15,7 @@ import {
 import {
   Archive20Regular,
   ArrowDown16Regular,
+  ArrowResetRegular,
   ArrowForward20Regular,
   ArrowReply20Regular,
   ArrowUp16Regular,
@@ -68,6 +69,7 @@ import {
   MailThreadSummary,
   openAttachmentSafely,
 } from "../api/tauri";
+import { ToolbarButton, useElementWidth } from "../components/ToolbarButton";
 
 interface Props {
   accounts: Account[];
@@ -123,6 +125,31 @@ const DEFAULT_FOLDER_DEFS: FolderDef[] = [
 ];
 
 const SIDEBAR_PREFS_KEY = "xcmail.sidebarPrefs.v1";
+
+// Drag & drop payload types (HTML5 DnD; needs `dragDropEnabled: false` in tauri.conf.json,
+// otherwise Tauri swallows drag events on Windows).
+const DND_FAVORITE = "application/x-xcmail-fav"; // "accountId:folderId" of a favorite row
+const DND_FOLDER = "application/x-xcmail-folder"; // JSON { accountId, folderId } of an account folder
+const DND_THREAD = "application/x-xcmail-thread"; // JSON { accountId, threadId }
+
+type DropPosition = "before" | "after";
+
+/** Upper half of the hovered row = insert before it, lower half = after it. */
+function dropPositionOf(e: React.DragEvent<HTMLElement>): DropPosition {
+  const rect = e.currentTarget.getBoundingClientRect();
+  return e.clientY < rect.top + rect.height / 2 ? "before" : "after";
+}
+
+/** Moves list[from] next to list[to] so it ends up exactly where the drop marker was shown. */
+function moveInList<T>(list: T[], from: number, to: number, position: DropPosition): T[] {
+  if (from < 0 || to < 0 || from === to) return list;
+  const copy = [...list];
+  const [moved] = copy.splice(from, 1);
+  let insertAt = to + (position === "after" ? 1 : 0);
+  if (from < insertAt) insertAt -= 1;
+  copy.splice(insertAt, 0, moved);
+  return copy;
+}
 
 function loadSidebarPrefs(): SidebarPrefs {
   try {
@@ -485,7 +512,14 @@ export function MailView({
   const [showMiddleMessages, setShowMiddleMessages] = useState(false);
   const [darkCanvas, setDarkCanvas] = useState(appTheme === "dark");
   const [dragOverFolderKey, setDragOverFolderKey] = useState<string | null>(null);
-  const [reorderOverKey, setReorderOverKey] = useState<string | null>(null);
+  // Row currently hovered while reordering, and on which side the dragged folder would land.
+  const [reorderOver, setReorderOver] = useState<{ key: string; position: DropPosition } | null>(null);
+  const [draggingKey, setDraggingKey] = useState<string | null>(null);
+  // The reading toolbar collapses labels in two steps instead of pushing buttons out of view:
+  // first the secondary actions, then everything (labels stay available as tooltips).
+  const [readingToolbarRef, readingToolbarWidth] = useElementWidth<HTMLDivElement>();
+  const readingToolbarCompact = readingToolbarWidth < 760;
+  const readingToolbarAllCompact = readingToolbarWidth < 460;
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
   const [sidebarPrefs, setSidebarPrefs] = useState<SidebarPrefs>(() => loadSidebarPrefs());
   const [folderWidth, setFolderWidth] = useState(() => loadPaneWidth("mail.folder", 232, 170, 360));
@@ -531,16 +565,26 @@ export function MailView({
     });
   };
 
-  const reorderFavorite = (fromKey: string, toKey: string) => {
+  const favKey = (f: FavoriteFolderRef) => `${f.accountId}:${f.folderId}`;
+
+  const reorderFavorite = (fromKey: string, toKey: string, position: DropPosition) => {
     if (fromKey === toKey) return;
     updateSidebarPrefs((prev) => {
-      const idxFrom = prev.favorites.findIndex((f) => `${f.accountId}:${f.folderId}` === fromKey);
-      const idxTo = prev.favorites.findIndex((f) => `${f.accountId}:${f.folderId}` === toKey);
-      if (idxFrom < 0 || idxTo < 0) return prev;
-      const copy = [...prev.favorites];
-      const [moved] = copy.splice(idxFrom, 1);
-      copy.splice(idxTo, 0, moved);
-      return { ...prev, favorites: copy };
+      const idxFrom = prev.favorites.findIndex((f) => favKey(f) === fromKey);
+      const idxTo = prev.favorites.findIndex((f) => favKey(f) === toKey);
+      return { ...prev, favorites: moveInList(prev.favorites, idxFrom, idxTo, position) };
+    });
+  };
+
+  /** Dropping an account folder onto the favorites pins it at that spot (or moves it there if already pinned). */
+  const addFavoriteAt = (fav: FavoriteFolderRef, toKey: string | null, position: DropPosition) => {
+    updateSidebarPrefs((prev) => {
+      const without = prev.favorites.filter((f) => favKey(f) !== favKey(fav));
+      const idxTo = toKey ? without.findIndex((f) => favKey(f) === toKey) : -1;
+      const insertAt = idxTo < 0 ? without.length : idxTo + (position === "after" ? 1 : 0);
+      const next = [...without];
+      next.splice(insertAt, 0, fav);
+      return { ...prev, favorites: next, favoritesCollapsed: false };
     });
   };
 
@@ -556,17 +600,22 @@ export function MailView({
     });
   };
 
-  const reorderFolderOrder = (fromId: string, toId: string) => {
+  const reorderFolderOrder = (fromId: string, toId: string, position: DropPosition) => {
     if (fromId === toId) return;
-    updateSidebarPrefs((prev) => {
-      const idxFrom = prev.folderOrder.indexOf(fromId);
-      const idxTo = prev.folderOrder.indexOf(toId);
-      if (idxFrom < 0 || idxTo < 0) return prev;
-      const copy = [...prev.folderOrder];
-      const [moved] = copy.splice(idxFrom, 1);
-      copy.splice(idxTo, 0, moved);
-      return { ...prev, folderOrder: copy };
-    });
+    updateSidebarPrefs((prev) => ({
+      ...prev,
+      folderOrder: moveInList(prev.folderOrder, prev.folderOrder.indexOf(fromId), prev.folderOrder.indexOf(toId), position),
+    }));
+  };
+
+  const resetFolderOrder = () => {
+    updateSidebarPrefs((prev) => ({ ...prev, folderOrder: DEFAULT_FOLDER_DEFS.map((f) => f.id) }));
+  };
+
+  const clearDragState = () => {
+    setReorderOver(null);
+    setDragOverFolderKey(null);
+    setDraggingKey(null);
   };
 
   const moveFolderStep = (folderId: string, delta: -1 | 1) => {
@@ -762,15 +811,33 @@ export function MailView({
     return (
       <button
         key={key}
-        className={`folder-item ${isActive ? "active" : ""} ${dragOverFolderKey === key ? "drag-over" : ""} ${reorderOverKey === key ? "reorder-over" : ""}`}
+        className={[
+          "folder-item",
+          isActive ? "active" : "",
+          dragOverFolderKey === key ? "drag-over" : "",
+          reorderOver?.key === key ? `reorder-${reorderOver.position}` : "",
+          draggingKey === key ? "dragging" : "",
+        ].join(" ")}
         draggable
+        title={inFavorites ? undefined : "Ziehen zum Sortieren · Alt+↑/↓"}
         onDragStart={(e) => {
           if (inFavorites) {
-            e.dataTransfer.setData("application/x-xcmail-fav", `${acc.id}:${f.id}`);
+            e.dataTransfer.setData(DND_FAVORITE, `${acc.id}:${f.id}`);
           } else {
-            e.dataTransfer.setData("application/x-xcmail-folder", f.id);
+            e.dataTransfer.setData(DND_FOLDER, JSON.stringify({ accountId: acc.id, folderId: f.id }));
           }
           e.dataTransfer.effectAllowed = "move";
+          // Deferred: changing the DOM synchronously in dragstart can cancel the drag in WebView2.
+          setTimeout(() => setDraggingKey(key), 0);
+        }}
+        onDragEnd={clearDragState}
+        onKeyDown={(e) => {
+          // Keyboard alternative to dragging: Alt+↑ / Alt+↓ moves the focused folder.
+          if (!e.altKey || (e.key !== "ArrowUp" && e.key !== "ArrowDown")) return;
+          e.preventDefault();
+          const delta = e.key === "ArrowUp" ? -1 : 1;
+          if (inFavorites) moveFavoriteStep(acc.id, f.id, delta);
+          else moveFolderStep(f.id, delta);
         }}
         onClick={() => selectAccountFolder(acc, f.id)}
         onContextMenu={(e) => {
@@ -787,59 +854,80 @@ export function MailView({
               },
               { type: "separator" },
               {
-                label: "Nach oben verschieben",
+                label: "Nach oben verschieben (Alt+↑)",
                 icon: <ArrowUp16Regular />,
                 onClick: () =>
                   inFavorites ? moveFavoriteStep(acc.id, f.id, -1) : moveFolderStep(f.id, -1),
               },
               {
-                label: "Nach unten verschieben",
+                label: "Nach unten verschieben (Alt+↓)",
                 icon: <ArrowDown16Regular />,
                 onClick: () =>
                   inFavorites ? moveFavoriteStep(acc.id, f.id, 1) : moveFolderStep(f.id, 1),
               },
+              ...(inFavorites
+                ? []
+                : [
+                    { type: "separator" as const },
+                    {
+                      label: "Ordner-Reihenfolge zurücksetzen",
+                      icon: <ArrowResetRegular />,
+                      onClick: resetFolderOrder,
+                    },
+                  ]),
             ],
           });
         }}
         onDragOver={(e) => {
           const types = Array.from(e.dataTransfer.types);
-          if (inFavorites && types.includes("application/x-xcmail-fav")) {
+          // Favorites accept favorites (reorder) and account folders (pin at this spot);
+          // account folders accept account folders (reorder).
+          const isReorder =
+            (inFavorites && (types.includes(DND_FAVORITE) || types.includes(DND_FOLDER))) ||
+            (!inFavorites && types.includes(DND_FOLDER));
+          if (isReorder) {
             e.preventDefault();
-            if (reorderOverKey !== key) setReorderOverKey(key);
+            e.dataTransfer.dropEffect = "move";
+            const position = dropPositionOf(e);
+            if (reorderOver?.key !== key || reorderOver.position !== position) {
+              setReorderOver({ key, position });
+            }
             return;
           }
-          if (!inFavorites && types.includes("application/x-xcmail-folder")) {
+          if (isDropTarget && types.includes(DND_THREAD)) {
             e.preventDefault();
-            if (reorderOverKey !== key) setReorderOverKey(key);
-            return;
-          }
-          if (isDropTarget && types.includes("application/x-xcmail-thread")) {
-            e.preventDefault();
+            e.dataTransfer.dropEffect = "move";
             if (dragOverFolderKey !== key) setDragOverFolderKey(key);
           }
         }}
-        onDragLeave={() => {
+        onDragLeave={(e) => {
+          // dragleave also fires when moving onto the row's own icon/label; ignore that.
+          if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
           if (dragOverFolderKey === key) setDragOverFolderKey(null);
-          if (reorderOverKey === key) setReorderOverKey(null);
+          if (reorderOver?.key === key) setReorderOver(null);
         }}
         onDrop={async (e) => {
           e.preventDefault();
-          setDragOverFolderKey(null);
-          setReorderOverKey(null);
+          const position = dropPositionOf(e);
+          clearDragState();
 
-          const favDrag = e.dataTransfer.getData("application/x-xcmail-fav");
+          const favDrag = e.dataTransfer.getData(DND_FAVORITE);
           if (inFavorites && favDrag) {
-            reorderFavorite(favDrag, `${acc.id}:${f.id}`);
+            reorderFavorite(favDrag, `${acc.id}:${f.id}`, position);
             return;
           }
 
-          const folderDrag = e.dataTransfer.getData("application/x-xcmail-folder");
-          if (!inFavorites && folderDrag) {
-            reorderFolderOrder(folderDrag, f.id);
+          const folderRaw = e.dataTransfer.getData(DND_FOLDER);
+          if (folderRaw) {
+            try {
+              const dragged = JSON.parse(folderRaw) as FavoriteFolderRef;
+              if (inFavorites) addFavoriteAt(dragged, `${acc.id}:${f.id}`, position);
+              else reorderFolderOrder(dragged.folderId, f.id, position);
+            } catch {}
             return;
           }
 
-          const threadRaw = e.dataTransfer.getData("application/x-xcmail-thread");
+          const threadRaw = e.dataTransfer.getData(DND_THREAD);
           if (isDropTarget && threadRaw) {
             try {
               const payload = JSON.parse(threadRaw) as { accountId: string; threadId: string };
@@ -926,17 +1014,39 @@ export function MailView({
               </button>
 
               {/* Favorites (collapsible + drag-reorderable) */}
-              {sidebarPrefs.favorites.length > 0 && (
+              {/* Shown while an account folder is dragged even without favorites, as a drop zone to pin it. */}
+              {(sidebarPrefs.favorites.length > 0 || draggingKey?.startsWith("acc:")) && (
                 <>
                   <div className="sidebar-divider" />
                   <button
-                    className="folder-group-header"
+                    className={`folder-group-header ${reorderOver?.key === "fav-header" ? "drag-over" : ""}`}
                     onClick={() =>
                       updateSidebarPrefs((prev) => ({ ...prev, favoritesCollapsed: !prev.favoritesCollapsed }))
                     }
+                    onDragOver={(e) => {
+                      if (!Array.from(e.dataTransfer.types).includes(DND_FOLDER)) return;
+                      e.preventDefault();
+                      e.dataTransfer.dropEffect = "move";
+                      if (reorderOver?.key !== "fav-header") setReorderOver({ key: "fav-header", position: "after" });
+                    }}
+                    onDragLeave={(e) => {
+                      if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
+                      if (reorderOver?.key === "fav-header") setReorderOver(null);
+                    }}
+                    onDrop={(e) => {
+                      e.preventDefault();
+                      clearDragState();
+                      try {
+                        const raw = e.dataTransfer.getData(DND_FOLDER);
+                        if (raw) addFavoriteAt(JSON.parse(raw) as FavoriteFolderRef, null, "after");
+                      } catch {}
+                    }}
                   >
                     {sidebarPrefs.favoritesCollapsed ? <ChevronRight16Regular /> : <ChevronDown16Regular />}
                     <span>Favoriten</span>
+                    {sidebarPrefs.favorites.length === 0 && (
+                      <span style={{ fontWeight: 400, opacity: 0.7, marginLeft: 6 }}>Hierher ziehen zum Anheften</span>
+                    )}
                   </button>
                   {!sidebarPrefs.favoritesCollapsed &&
                     sidebarPrefs.favorites.map((fav) => {
@@ -1054,7 +1164,7 @@ export function MailView({
                     draggable
                     onDragStart={(e) => {
                       e.dataTransfer.setData(
-                        "application/x-xcmail-thread",
+                        DND_THREAD,
                         JSON.stringify({ accountId: t.accountId, threadId: t.threadId })
                       );
                       e.dataTransfer.effectAllowed = "move";
@@ -1298,41 +1408,55 @@ export function MailView({
           </div>
         ) : (
           <>
-            <div className="reading-toolbar">
-              <Button appearance="subtle" icon={<ArrowReply20Regular />} onClick={() => handleReply(latestMessage)}>
-                Antworten
-              </Button>
-              <Button appearance="subtle" icon={<ArrowForward20Regular />} onClick={() => handleForward(latestMessage)}>
-                Weiterleiten
-              </Button>
+            <div className="reading-toolbar" ref={readingToolbarRef}>
+              <ToolbarButton
+                compact={readingToolbarAllCompact}
+                label="Antworten"
+                appearance="subtle"
+                icon={<ArrowReply20Regular />}
+                onClick={() => handleReply(latestMessage)}
+              />
+              <ToolbarButton
+                compact={readingToolbarAllCompact}
+                label="Weiterleiten"
+                appearance="subtle"
+                icon={<ArrowForward20Regular />}
+                onClick={() => handleForward(latestMessage)}
+              />
               <div className="toolbar-divider" />
-              <Button
+              <ToolbarButton
+                compact={readingToolbarCompact}
+                label="Archivieren"
                 appearance="subtle"
                 icon={<Archive20Regular />}
                 onClick={() => archiveThread(latestMessage.accountId, latestMessage.threadId)}
-              >
-                Archivieren
-              </Button>
-              <Button
+              />
+              <ToolbarButton
+                compact={readingToolbarCompact}
+                label="Löschen"
                 appearance="subtle"
                 icon={<Delete20Regular />}
                 onClick={() => trashThread(latestMessage.accountId, latestMessage.threadId)}
-              >
-                Löschen
-              </Button>
-              <Button
+              />
+              <ToolbarButton
+                compact={readingToolbarCompact}
+                label={readingToolbarCompact ? "Termin aus E-Mail erstellen" : "Termin"}
                 appearance="subtle"
                 icon={<CalendarAdd20Regular />}
                 onClick={() => onCreateEventFromMail(latestMessage)}
-              >
-                Termin
-              </Button>
+              />
 
               <Menu>
                 <MenuTrigger disableButtonEnhancement>
-                  <Button appearance="subtle" icon={<FolderArrowRight20Regular />}>
-                    Verschieben
-                  </Button>
+                  {readingToolbarCompact ? (
+                    <Tooltip content="Verschieben" relationship="label">
+                      <Button appearance="subtle" icon={<FolderArrowRight20Regular />} />
+                    </Tooltip>
+                  ) : (
+                    <Button appearance="subtle" icon={<FolderArrowRight20Regular />}>
+                      Verschieben
+                    </Button>
+                  )}
                 </MenuTrigger>
                 <MenuPopover>
                   <MenuList>

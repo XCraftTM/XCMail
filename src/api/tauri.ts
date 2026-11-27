@@ -284,17 +284,30 @@ export function formatRelativeDate(unixMs: number): string {
   return d.toLocaleDateString("de-DE", { day: "2-digit", month: "2-digit", year: "numeric" });
 }
 
+/**
+ * Group label for the thread list: Heute, Gestern, Diese Woche (calendar week, Monday
+ * first), Letzte Woche, then one group per month ("Oktober", or "Oktober 2025" for
+ * earlier years).
+ */
 export function getDateGroup(unixMs: number): string {
   const d = new Date(unixMs);
   const now = new Date();
-  if (d.toDateString() === now.toDateString()) return "Heute";
-  const yesterday = new Date(now);
-  yesterday.setDate(now.getDate() - 1);
-  if (d.toDateString() === yesterday.toDateString()) return "Gestern";
-  const weekAgo = new Date(now);
-  weekAgo.setDate(now.getDate() - 7);
-  if (d >= weekAgo) return "Diese Woche";
-  return "Älter";
+  const startOfDay = (x: Date) => new Date(x.getFullYear(), x.getMonth(), x.getDate());
+  const today = startOfDay(now);
+  const day = startOfDay(d);
+  const daysAgo = Math.round((today.getTime() - day.getTime()) / 86_400_000);
+  if (daysAgo <= 0) return "Heute";
+  if (daysAgo === 1) return "Gestern";
+
+  const thisWeekStart = new Date(today);
+  thisWeekStart.setDate(today.getDate() - ((today.getDay() + 6) % 7)); // Monday
+  if (day >= thisWeekStart) return "Diese Woche";
+  const lastWeekStart = new Date(thisWeekStart);
+  lastWeekStart.setDate(thisWeekStart.getDate() - 7);
+  if (day >= lastWeekStart) return "Letzte Woche";
+
+  const month = d.toLocaleDateString("de-DE", { month: "long" });
+  return d.getFullYear() === now.getFullYear() ? month : `${month} ${d.getFullYear()}`;
 }
 
 export function formatFileSize(bytes: number): string {

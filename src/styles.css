@@ -227,8 +227,46 @@ body,
   color: #f5b400;
 }
 
-.folder-item.reorder-over {
-  border-top: 2px solid var(--colorBrandForeground1);
+/* Drop marker while reordering: a line above or below the hovered row. Drawn as a
+   pseudo-element so the rows don't shift (a border would move them by 2px and make the
+   before/after half flip back and forth). */
+.folder-item {
+  position: relative;
+}
+
+.folder-item.reorder-before::before,
+.folder-item.reorder-after::after {
+  content: "";
+  position: absolute;
+  left: 10px;
+  right: 10px;
+  height: 2px;
+  border-radius: 2px;
+  background: var(--colorBrandForeground1);
+  pointer-events: none;
+}
+
+.folder-item.reorder-before::before {
+  top: -1px;
+}
+
+.folder-item.reorder-after::after {
+  bottom: -1px;
+}
+
+.folder-item.dragging {
+  opacity: 0.45;
+}
+
+.folder-item:focus-visible {
+  outline: 2px solid var(--colorStrokeFocus2);
+  outline-offset: -2px;
+}
+
+.folder-group-header.drag-over {
+  background: var(--colorBrandBackground2);
+  outline: 2px dashed var(--colorBrandForeground1);
+  outline-offset: -2px;
 }
 
 .folder-count {
@@ -321,11 +359,16 @@ body,
 }
 
 .reading-toolbar {
-  height: 46px;
+  /* Buttons collapse to icons first (ToolbarButton); wrapping onto a second row is the last
+     resort so no action can end up outside the pane. */
+  min-height: 46px;
+  box-sizing: border-box;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 4px;
-  padding: 0 14px;
+  padding: 6px 14px;
+  min-width: 0;
   background: var(--colorNeutralBackground1);
   border-bottom: 1px solid var(--colorNeutralStroke2);
   flex-shrink: 0;
@@ -346,6 +389,13 @@ body,
   background: var(--colorNeutralStroke2);
   margin: 8px 10px;
   flex-shrink: 0;
+}
+
+.text-ellipsis {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
 }
 
 .toolbar-divider {
@@ -576,8 +626,14 @@ body,
   background: var(--colorNeutralBackground1Hover);
 }
 
+/* Days outside the current month: dimmed via a darker cell and a muted day number instead
+   of opacity, which pushed the text (and events) below readable contrast. */
 .cal-day-cell.other-month {
-  opacity: 0.45;
+  background: var(--colorNeutralBackground2);
+}
+
+.cal-day-cell.other-month .cal-day-num {
+  color: var(--colorNeutralForeground3);
 }
 
 .cal-day-num {
@@ -781,6 +837,8 @@ body,
   border: 1px solid var(--colorNeutralStroke1);
   background: var(--colorNeutralBackground2);
   cursor: text;
+  /* Chips and the empty area are not text; only the input itself is selectable. */
+  user-select: none;
 }
 
 .chip-input-box.focused {
@@ -832,7 +890,24 @@ body,
   color: var(--colorNeutralForeground1);
   font-family: inherit;
   font-size: 13px;
-  min-width: 12px;
   padding: 3px 2px;
-  flex-shrink: 1;
+  flex: 0 1 auto;
+  min-width: 12px;
+  max-width: 100%;
+  text-overflow: ellipsis;
+  user-select: text;
+}
+
+/* At the end of the chips the input grows over the rest of the row (and wraps to a new row
+   when the chips leave too little room), so the placeholder fits and clicks next to it land
+   in the input. Between chips it stays as small as its content. */
+.chip-inline-input.at-end {
+  flex: 1 0 auto;
+  min-width: 48px;
+}
+
+.chip-inline-input::placeholder {
+  color: var(--colorNeutralForeground4);
+  opacity: 1;
+  user-select: none;
 }

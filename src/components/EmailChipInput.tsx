@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { Text } from "@fluentui/react-components";
 import { Dismiss12Regular } from "@fluentui/react-icons";
 import { api, Contact } from "../api/tauri";
@@ -15,7 +15,28 @@ export function EmailChipInput({ accountId, values, onChange, placeholder }: Pro
   const [insertIndex, setInsertIndex] = useState(values.length);
   const [suggestions, setSuggestions] = useState<Contact[]>([]);
   const [focused, setFocused] = useState(false);
+  // Highlighted suggestion for keyboard selection (-1 = none).
+  const [activeSuggestion, setActiveSuggestion] = useState(-1);
   const inputRef = useRef<HTMLInputElement>(null);
+  const listboxId = useId();
+  // Contact search is debounced, and every new keystroke / commit invalidates older
+  // requests, so a slow earlier result can't overwrite newer ones or reopen the list.
+  const searchSeqRef = useRef(0);
+  const searchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const cancelSearch = () => {
+    searchSeqRef.current += 1;
+    if (searchTimerRef.current) clearTimeout(searchTimerRef.current);
+    searchTimerRef.current = null;
+  };
+
+  const closeSuggestions = () => {
+    cancelSearch();
+    setSuggestions([]);
+    setActiveSuggestion(-1);
+  };
+
+  useEffect(() => () => cancelSearch(), []);
 
   useEffect(() => {
     if (insertIndex > values.length) setInsertIndex(values.length);
@@ -40,7 +61,7 @@ export function EmailChipInput({ accountId, values, onChange, placeholder }: Pro
       .filter(Boolean);
     if (tokens.length === 0) {
       setDraft("");
-      setSuggestions([]);
+      closeSuggestions();
       return;
     }
     const next = [...values];
@@ -48,32 +69,60 @@ export function EmailChipInput({ accountId, values, onChange, placeholder }: Pro
     onChange(next);
     setDraft("");
     setInsertIndex(atIndex + tokens.length);
-    setSuggestions([]);
+    closeSuggestions();
   };
 
-  const handleInputChange = async (val: string) => {
+  const handleInputChange = (val: string) => {
     // Auto-commit if user pasted or typed a delimiter
     if (/[\s,;]$/.test(val) && val.trim().length > 0) {
       commitText(val);
       return;
     }
     setDraft(val);
-    if (!accountId || val.trim().length < 2) {
+    cancelSearch();
+    const query = val.trim();
+    if (!accountId || query.length < 2) {
       setSuggestions([]);
+      setActiveSuggestion(-1);
       return;
     }
-    try {
-      const hits = await api.searchContacts(accountId, val.trim(), 6);
-      setSuggestions(hits.filter((c) => c.primaryEmail));
-    } catch {
-      setSuggestions([]);
-    }
+    const seq = searchSeqRef.current;
+    searchTimerRef.current = setTimeout(async () => {
+      try {
+        const hits = await api.searchContacts(accountId, query, 6);
+        if (seq !== searchSeqRef.current) return;
+        setSuggestions(hits.filter((c) => c.primaryEmail));
+        setActiveSuggestion(-1);
+      } catch {
+        if (seq === searchSeqRef.current) setSuggestions([]);
+      }
+    }, 180);
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
     const el = e.currentTarget;
     const selStart = el.selectionStart ?? 0;
     const selEnd = el.selectionEnd ?? 0;
+
+    // Keyboard navigation in the contact suggestions.
+    if (suggestions.length > 0) {
+      if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+        e.preventDefault();
+        const delta = e.key === "ArrowDown" ? 1 : -1;
+        setActiveSuggestion((i) => (i + delta + suggestions.length) % suggestions.length);
+        return;
+      }
+      if (e.key === "Escape") {
+        e.preventDefault();
+        closeSuggestions();
+        return;
+      }
+      if ((e.key === "Enter" || e.key === "Tab") && activeSuggestion >= 0 && !e.ctrlKey && !e.metaKey) {
+        e.preventDefault();
+        applySuggestion(suggestions[activeSuggestion]);
+        return;
+      }
+    }
 
     if (e.key === "Enter" || e.key === "," || e.key === ";" || e.key === " " || e.key === "Tab") {
       if (draft.trim().length > 0) {
@@ -142,7 +191,7 @@ export function EmailChipInput({ accountId, values, onChange, placeholder }: Pro
     onChange(baseValues);
     setInsertIndex(adjustedIdx);
     setDraft(chipVal);
-    setSuggestions([]);
+    closeSuggestions();
     focusInput(true);
   };
 
@@ -163,20 +212,28 @@ export function EmailChipInput({ accountId, values, onChange, placeholder }: Pro
     <input
       key="__chip-input__"
       ref={inputRef}
-      className="chip-inline-input"
+      className={`chip-inline-input ${insertIndex >= values.length ? "at-end" : ""}`}
       value={draft}
       placeholder={values.length === 0 ? placeholder : ""}
-      size={Math.max(draft.length + 2, values.length === 0 ? 22 : 2)}
+      title={values.length === 0 ? placeholder : undefined}
+      // Minimum width only; CSS lets the input grow over the rest of the row, so the
+      // placeholder is not cut off and clicks next to it land in the input.
+      size={Math.max(draft.length + 2, 4)}
       onFocus={() => setFocused(true)}
       onBlur={() => {
         setTimeout(() => {
           setFocused(false);
           if (draft.trim().length > 0) commitText(draft);
-          setSuggestions([]);
+          closeSuggestions();
         }, 160);
       }}
       onChange={(e) => handleInputChange(e.target.value)}
       onKeyDown={handleKeyDown}
+      role="combobox"
+      aria-expanded={suggestions.length > 0}
+      aria-autocomplete="list"
+      aria-activedescendant={activeSuggestion >= 0 ? `${listboxId}-opt-${activeSuggestion}` : undefined}
+      aria-controls={suggestions.length > 0 ? listboxId : undefined}
     />
   );
 
@@ -220,15 +277,18 @@ export function EmailChipInput({ accountId, values, onChange, placeholder }: Pro
     <div style={{ position: "relative", flex: 1, minWidth: 0 }}>
       <div
         className={`chip-input-box ${focused ? "focused" : ""}`}
-        onClick={(e) => {
-          if (e.target === e.currentTarget) {
-            if (draft.trim().length > 0) {
-              commitText(draft, insertIndex);
-            } else {
-              setInsertIndex(values.length);
-            }
-            focusInput(true);
+        onMouseDown={(e) => {
+          // Clicking the empty area of the box (not a chip, not the input): put the cursor
+          // in the input at the end. preventDefault stops the browser from starting a text
+          // selection here, which used to highlight the placeholder text.
+          if (e.target !== e.currentTarget) return;
+          e.preventDefault();
+          if (draft.trim().length > 0) {
+            commitText(draft, insertIndex);
+          } else {
+            setInsertIndex(values.length);
           }
+          focusInput(true);
         }}
       >
         {elements}
@@ -236,6 +296,8 @@ export function EmailChipInput({ accountId, values, onChange, placeholder }: Pro
 
       {suggestions.length > 0 && (
         <div
+          id={listboxId}
+          role="listbox"
           style={{
             position: "absolute",
             left: 0,
@@ -250,21 +312,27 @@ export function EmailChipInput({ accountId, values, onChange, placeholder }: Pro
             overflow: "hidden",
           }}
         >
-          {suggestions.map((c) => (
+          {suggestions.map((c, i) => (
             <button
               key={c.resourceName}
+              id={`${listboxId}-opt-${i}`}
+              role="option"
+              aria-selected={i === activeSuggestion}
+              tabIndex={-1}
               type="button"
               onMouseDown={(e) => {
                 e.preventDefault();
                 applySuggestion(c);
               }}
+              onMouseEnter={() => setActiveSuggestion(i)}
               style={{
                 display: "flex",
                 justifyContent: "space-between",
+                gap: 12,
                 width: "100%",
                 padding: "8px 12px",
                 border: "none",
-                background: "transparent",
+                background: i === activeSuggestion ? "var(--colorNeutralBackground1Hover)" : "transparent",
                 color: "var(--colorNeutralForeground1)",
                 cursor: "pointer",
                 textAlign: "left",

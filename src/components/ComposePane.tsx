@@ -1,5 +1,16 @@
 import { useEffect, useRef, useState } from "react";
-import { Button, Dropdown, Input, Option, Text, Tooltip } from "@fluentui/react-components";
+import {
+  Button,
+  Input,
+  Menu,
+  MenuButton,
+  MenuItemRadio,
+  MenuList,
+  MenuPopover,
+  MenuTrigger,
+  Text,
+  Tooltip,
+} from "@fluentui/react-components";
 import {
   Attach20Regular,
   Delete20Regular,
@@ -14,6 +25,10 @@ import {
 import { open } from "@tauri-apps/plugin-dialog";
 import { Account, api } from "../api/tauri";
 import { EmailChipInput } from "./EmailChipInput";
+import { ToolbarButton, useElementWidth } from "./ToolbarButton";
+
+// Below this toolbar width, Entwurf / Anhängen / Verwerfen show only their icons.
+const COMPOSE_TOOLBAR_COMPACT_BELOW = 600;
 
 export interface ComposeDraftTab {
   id: string;
@@ -47,6 +62,8 @@ export function ComposePane({ tab, accounts, onChange, onSent, onSavedDraft, onD
   const [fmt, setFmt] = useState({ bold: false, italic: false, underline: false, list: false });
   const editorRef = useRef<HTMLDivElement>(null);
   const lastTabIdRef = useRef<string | null>(null);
+  const [toolbarRef, toolbarWidth] = useElementWidth<HTMLDivElement>();
+  const compact = toolbarWidth < COMPOSE_TOOLBAR_COMPACT_BELOW;
 
   useEffect(() => {
     if (lastTabIdRef.current !== tab.id && editorRef.current) {
@@ -147,36 +164,38 @@ export function ComposePane({ tab, accounts, onChange, onSent, onSavedDraft, onD
 
   const activeAcc = accounts.find((a) => a.id === tab.accountId) ?? accounts[0];
 
-  return (
-    <div style={{ flex: 1, display: "flex", flexDirection: "column", minHeight: 0, background: "var(--colorNeutralBackground1)" }}>
-      {/* Top Compose Action Bar */}
-      <div className="reading-toolbar" style={{ gap: 6 }}>
-        <Button appearance="primary" icon={<Send20Regular />} disabled={sending} onClick={handleSend}>
-          {sending ? "Sende..." : "Senden"}
-        </Button>
+  // Always points at the latest handleSend, so a deferred send sees recipients that were
+  // committed by the same keystroke (Strg+Enter inside the recipient field).
+  const sendRef = useRef(handleSend);
+  sendRef.current = handleSend;
 
-        <Tooltip content="Als Entwurf in Gmail speichern" relationship="label">
-          <Button appearance="subtle" icon={<Save20Regular />} disabled={savingDraft} onClick={handleSaveDraft}>
-            {savingDraft ? "Speichere..." : "Entwurf"}
+  return (
+    <div
+      style={{ flex: 1, display: "flex", flexDirection: "column", minHeight: 0, background: "var(--colorNeutralBackground1)" }}
+      onKeyDown={(e) => {
+        // Strg+Enter sends from anywhere in the compose pane (fields or body).
+        if (e.key === "Enter" && (e.ctrlKey || e.metaKey) && !sending) {
+          e.preventDefault();
+          requestAnimationFrame(() => sendRef.current());
+        }
+      }}
+    >
+      {/* Top Compose Action Bar */}
+      <div className="reading-toolbar" ref={toolbarRef} style={{ gap: 6 }}>
+        <Tooltip content="Senden (Strg+Enter)" relationship="description">
+          <Button appearance="primary" icon={<Send20Regular />} disabled={sending} onClick={handleSend}>
+            {sending ? "Sende..." : "Senden"}
           </Button>
         </Tooltip>
 
-        {accounts.length > 1 && (
-          <Dropdown
-            size="small"
-            value={activeAcc ? `Von: ${activeAcc.email}` : ""}
-            onOptionSelect={(_, d) => {
-              if (d.optionValue) onChange({ ...tab, accountId: d.optionValue });
-            }}
-            style={{ minWidth: 200 }}
-          >
-            {accounts.map((a) => (
-              <Option key={a.id} value={a.id}>
-                {a.email}
-              </Option>
-            ))}
-          </Dropdown>
-        )}
+        <ToolbarButton
+          compact={compact}
+          label={savingDraft ? "Speichere..." : compact ? "Als Entwurf speichern" : "Entwurf"}
+          appearance="subtle"
+          icon={<Save20Regular />}
+          disabled={savingDraft}
+          onClick={handleSaveDraft}
+        />
 
         <div className="toolbar-divider" />
 
@@ -220,19 +239,69 @@ export function ComposePane({ tab, accounts, onChange, onSent, onSavedDraft, onD
             onClick={() => execFmt("insertUnorderedList")}
           />
         </Tooltip>
-        <Button appearance="subtle" size="small" icon={<Attach20Regular />} onClick={pickAttachments}>
-          Anhängen
-        </Button>
+        <ToolbarButton
+          compact={compact}
+          label={compact ? "Dateien anhängen" : "Anhängen"}
+          appearance="subtle"
+          size="small"
+          icon={<Attach20Regular />}
+          onClick={pickAttachments}
+        />
 
         <div style={{ marginLeft: "auto" }}>
-          <Button appearance="subtle" icon={<Delete20Regular />} onClick={() => onDiscard(tab.id)}>
-            Verwerfen
-          </Button>
+          <ToolbarButton
+            compact={compact}
+            label={compact ? "Entwurf verwerfen" : "Verwerfen"}
+            appearance="subtle"
+            icon={<Delete20Regular />}
+            onClick={() => onDiscard(tab.id)}
+          />
         </div>
       </div>
 
       {/* Compose Fields */}
       <div style={{ padding: "14px 20px", display: "flex", flexDirection: "column", gap: 10, flex: 1, minHeight: 0, overflowY: "auto" }}>
+        {accounts.length > 1 && activeAcc && (
+          // Sender as its own row (like Outlook) instead of a cramped toolbar dropdown.
+          // A Menu sizes to its content, so full addresses are always readable.
+          <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
+            <Text size={300} style={{ width: 42, opacity: 0.72, flexShrink: 0 }}>
+              Von
+            </Text>
+            <Menu positioning="below-start">
+              <MenuTrigger disableButtonEnhancement>
+                <MenuButton
+                  appearance="subtle"
+                  size="small"
+                  title={activeAcc.email}
+                  style={{ minWidth: 0, maxWidth: "100%", justifyContent: "flex-start", fontWeight: 400 }}
+                >
+                  <span className="text-ellipsis">
+                    {activeAcc.displayName && activeAcc.displayName !== activeAcc.email
+                      ? `${activeAcc.displayName} <${activeAcc.email}>`
+                      : activeAcc.email}
+                  </span>
+                </MenuButton>
+              </MenuTrigger>
+              <MenuPopover>
+                <MenuList
+                  checkedValues={{ sender: [tab.accountId] }}
+                  onCheckedValueChange={(_, d) => {
+                    const id = d.checkedItems[0];
+                    if (id) onChange({ ...tab, accountId: id });
+                  }}
+                >
+                  {accounts.map((a) => (
+                    <MenuItemRadio key={a.id} name="sender" value={a.id}>
+                      {a.email}
+                    </MenuItemRadio>
+                  ))}
+                </MenuList>
+              </MenuPopover>
+            </Menu>
+          </div>
+        )}
+
         <div style={{ display: "flex", alignItems: "flex-start", gap: 10 }}>
           <Text size={300} style={{ width: 42, paddingTop: 7, opacity: 0.72, flexShrink: 0 }}>
             An
@@ -288,6 +357,7 @@ export function ComposePane({ tab, accounts, onChange, onSent, onSavedDraft, onD
             {tab.attachments.map((p) => (
               <div
                 key={p}
+                title={p}
                 style={{
                   display: "flex",
                   alignItems: "center",
@@ -301,6 +371,8 @@ export function ComposePane({ tab, accounts, onChange, onSent, onSavedDraft, onD
                 <span>{p.split(/[\\/]/).pop()}</span>
                 <button
                   type="button"
+                  aria-label={`Anhang ${p.split(/[\\/]/).pop()} entfernen`}
+                  title="Anhang entfernen"
                   onClick={() => onChange({ ...tab, attachments: tab.attachments.filter((x) => x !== p) })}
                   style={{ background: "transparent", border: "none", cursor: "pointer", color: "inherit", display: "flex" }}
                 >

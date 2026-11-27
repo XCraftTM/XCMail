@@ -1,6 +1,40 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, useSyncExternalStore } from "react";
 import { Avatar } from "@fluentui/react-components";
 import { Account } from "../api/tauri";
+
+// Sender logos are looked up through Google's favicon service, which tells Google the
+// domains of the people you correspond with. This switch (Einstellungen → Datenschutz)
+// turns that off; avatars then fall back to initials.
+const SENDER_LOGOS_KEY = "xcmail.senderLogos.v1";
+let senderLogosEnabled = (() => {
+  try {
+    return localStorage.getItem(SENDER_LOGOS_KEY) !== "off";
+  } catch {
+    return true;
+  }
+})();
+const senderLogoListeners = new Set<() => void>();
+
+export function getSenderLogosEnabled(): boolean {
+  return senderLogosEnabled;
+}
+
+export function setSenderLogosEnabled(enabled: boolean): void {
+  senderLogosEnabled = enabled;
+  try {
+    localStorage.setItem(SENDER_LOGOS_KEY, enabled ? "on" : "off");
+  } catch {}
+  senderLogoListeners.forEach((notify) => notify());
+}
+
+function subscribeSenderLogos(notify: () => void) {
+  senderLogoListeners.add(notify);
+  return () => senderLogoListeners.delete(notify);
+}
+
+export function useSenderLogosEnabled(): boolean {
+  return useSyncExternalStore(subscribeSenderLogos, getSenderLogosEnabled);
+}
 
 const PERSONAL_DOMAINS = new Set([
   "gmail.com",
@@ -55,8 +89,9 @@ interface Props {
 }
 
 export function SenderAvatar({ name, email, accounts, size = 36, style }: Props) {
+  const logosEnabled = useSenderLogosEnabled();
   const ownAcc = accounts.find((a) => a.email.toLowerCase() === email.toLowerCase());
-  const rootDomain = ownAcc ? null : extractRootDomain(email);
+  const rootDomain = ownAcc || !logosEnabled ? null : extractRootDomain(email);
   const faviconUrl = rootDomain
     ? `https://www.google.com/s2/favicons?domain=${encodeURIComponent(rootDomain)}&sz=64`
     : null;
