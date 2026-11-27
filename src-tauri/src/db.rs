@@ -1,0 +1,1201 @@
+use crate::models::*;
+use rusqlite::{params, Connection, OptionalExtension};
+use std::path::PathBuf;
+use std::sync::Mutex;
+
+pub struct Database {
+    conn: Mutex<Connection>,
+}
+
+impl Database {
+    pub fn open(path: &PathBuf) -> Result<Self, String> {
+        let conn = Connection::open(path).map_err(|e| e.to_string())?;
+        conn.execute_batch(
+            "
+            PRAGMA journal_mode = WAL;
+            PRAGMA foreign_keys = ON;
+            PRAGMA synchronous = NORMAL;
+
+            CREATE TABLE IF NOT EXISTS accounts (
+                id TEXT PRIMARY KEY,
+                email TEXT NOT NULL,
+                display_name TEXT NOT NULL,
+                avatar_url TEXT,
+                granted_scopes TEXT NOT NULL,
+                is_default INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS sync_states (
+                account_id TEXT NOT NULL,
+                service TEXT NOT NULL,
+                cursor TEXT NOT NULL,
+                updated_at_unix INTEGER NOT NULL,
+                PRIMARY KEY (account_id, service),
+                FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS messages (
+                account_id TEXT NOT NULL,
+                id TEXT NOT NULL,
+                thread_id TEXT NOT NULL,
+                from_raw TEXT NOT NULL,
+                from_name TEXT NOT NULL,
+                from_email TEXT NOT NULL,
+                to_raw TEXT NOT NULL,
+                cc_raw TEXT NOT NULL,
+                subject TEXT NOT NULL,
+                snippet TEXT NOT NULL,
+                body_text TEXT NOT NULL,
+                body_html TEXT NOT NULL,
+                date_unix_ms INTEGER NOT NULL,
+                is_unread INTEGER NOT NULL DEFAULT 0,
+                is_starred INTEGER NOT NULL DEFAULT 0,
+                has_attachments INTEGER NOT NULL DEFAULT 0,
+                label_ids_json TEXT NOT NULL,
+                message_id_header TEXT,
+                PRIMARY KEY (account_id, id),
+                FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE CASCADE
+            );
+
+            CREATE INDEX IF NOT EXISTS ix_messages_thread ON messages(account_id, thread_id, date_unix_ms DESC);
+            CREATE INDEX IF NOT EXISTS ix_messages_date ON messages(date_unix_ms DESC);
+
+            CREATE TABLE IF NOT EXISTS message_labels (
+                account_id TEXT NOT NULL,
+                message_id TEXT NOT NULL,
+                label_id TEXT NOT NULL,
+                PRIMARY KEY (account_id, message_id, label_id),
+                FOREIGN KEY (account_id, message_id) REFERENCES messages(account_id, id) ON DELETE CASCADE
+            );
+
+            CREATE INDEX IF NOT EXISTS ix_msg_labels ON message_labels(account_id, label_id, message_id);
+
+            CREATE TABLE IF NOT EXISTS attachments (
+                account_id TEXT NOT NULL,
+                message_id TEXT NOT NULL,
+                id TEXT NOT NULL,
+                file_name TEXT NOT NULL,
+                mime_type TEXT NOT NULL,
+                size_bytes INTEGER NOT NULL,
+                content_id TEXT,
+                is_inline INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (account_id, message_id, id),
+                FOREIGN KEY (account_id, message_id) REFERENCES messages(account_id, id) ON DELETE CASCADE
+            );
+
+            CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+                account_id UNINDEXED,
+                message_id UNINDEXED,
+                subject,
+                from_raw,
+                to_raw,
+                body_text
+            );
+
+            CREATE TABLE IF NOT EXISTS calendars (
+                account_id TEXT NOT NULL,
+                id TEXT NOT NULL,
+                summary TEXT NOT NULL,
+                color_hex TEXT NOT NULL,
+                is_primary INTEGER NOT NULL DEFAULT 0,
+                is_visible INTEGER NOT NULL DEFAULT 1,
+                PRIMARY KEY (account_id, id),
+                FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS calendar_events (
+                account_id TEXT NOT NULL,
+                id TEXT NOT NULL,
+                calendar_id TEXT NOT NULL,
+                title TEXT NOT NULL,
+                description TEXT NOT NULL,
+                location TEXT NOT NULL,
+                start_unix_ms INTEGER NOT NULL,
+                end_unix_ms INTEGER NOT NULL,
+                is_all_day INTEGER NOT NULL DEFAULT 0,
+                attendees_json TEXT NOT NULL,
+                recurrence_rule TEXT,
+                status TEXT NOT NULL,
+                PRIMARY KEY (account_id, id),
+                FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE CASCADE
+            );
+
+            CREATE INDEX IF NOT EXISTS ix_cal_range ON calendar_events(account_id, start_unix_ms, end_unix_ms);
+
+            CREATE TABLE IF NOT EXISTS contacts (
+                account_id TEXT NOT NULL,
+                resource_name TEXT NOT NULL,
+                id TEXT NOT NULL,
+                display_name TEXT NOT NULL,
+                primary_email TEXT NOT NULL,
+                emails_json TEXT NOT NULL,
+                phones_json TEXT NOT NULL,
+                organization TEXT NOT NULL,
+                notes TEXT NOT NULL,
+                etag TEXT NOT NULL,
+                PRIMARY KEY (account_id, resource_name),
+                FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE CASCADE
+            );
+
+            CREATE VIRTUAL TABLE IF NOT EXISTS contacts_fts USING fts5(
+                account_id UNINDEXED,
+                resource_name UNINDEXED,
+                display_name,
+                primary_email,
+                organization
+            );
+            ",
+        )
+        .map_err(|e| e.to_string())?;
+
+        // Safe schema migration for existing DBs created before CID inline support
+        let _ = conn.execute("ALTER TABLE attachments ADD COLUMN content_id TEXT", []);
+        let _ = conn.execute("ALTER TABLE attachments ADD COLUMN is_inline INTEGER NOT NULL DEFAULT 0", []);
+
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    // ---- Accounts ----
+    pub fn list_accounts(&self) -> Result<Vec<Account>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT a.id, a.email, a.display_name, a.avatar_url, a.granted_scopes, a.is_default,
+                        (SELECT COUNT(DISTINCT m.thread_id)
+                         FROM messages m
+                         INNER JOIN message_labels ml ON ml.account_id = m.account_id AND ml.message_id = m.id AND ml.label_id = 'INBOX'
+                         WHERE m.account_id = a.id AND m.is_unread = 1) AS unread_count
+                 FROM accounts a
+                 ORDER BY a.is_default DESC, a.email ASC",
+            )
+            .map_err(|e| e.to_string())?;
+
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(Account {
+                    id: r.get(0)?,
+                    email: r.get(1)?,
+                    display_name: r.get(2)?,
+                    avatar_url: r.get(3)?,
+                    granted_scopes: r.get(4)?,
+                    is_default: r.get::<_, i64>(5)? != 0,
+                    unread_count: r.get(6)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+
+        let mut list = Vec::new();
+        for row in rows {
+            list.push(row.map_err(|e| e.to_string())?);
+        }
+        Ok(list)
+    }
+
+    pub fn get_account(&self, account_id: &str) -> Result<Option<Account>, String> {
+        Ok(self
+            .list_accounts()?
+            .into_iter()
+            .find(|a| a.id == account_id))
+    }
+
+    pub fn upsert_account(&self, account: &Account) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        if account.is_default {
+            conn.execute("UPDATE accounts SET is_default = 0 WHERE id <> ?1", params![account.id])
+                .map_err(|e| e.to_string())?;
+        }
+        conn.execute(
+            "INSERT INTO accounts (id, email, display_name, avatar_url, granted_scopes, is_default)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(id) DO UPDATE SET
+                email = excluded.email,
+                display_name = excluded.display_name,
+                avatar_url = excluded.avatar_url,
+                granted_scopes = excluded.granted_scopes,
+                is_default = excluded.is_default",
+            params![
+                account.id,
+                account.email,
+                account.display_name,
+                account.avatar_url,
+                account.granted_scopes,
+                if account.is_default { 1 } else { 0 }
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn delete_account(&self, account_id: &str) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute("DELETE FROM messages_fts WHERE account_id = ?1", params![account_id])
+            .map_err(|e| e.to_string())?;
+        conn.execute("DELETE FROM contacts_fts WHERE account_id = ?1", params![account_id])
+            .map_err(|e| e.to_string())?;
+        conn.execute("DELETE FROM accounts WHERE id = ?1", params![account_id])
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    // ---- Sync state ----
+    pub fn get_sync_cursor(&self, account_id: &str, service: &str) -> Result<Option<String>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.query_row(
+            "SELECT cursor FROM sync_states WHERE account_id = ?1 AND service = ?2",
+            params![account_id, service],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn set_sync_cursor(&self, account_id: &str, service: &str, cursor: &str) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "INSERT INTO sync_states (account_id, service, cursor, updated_at_unix)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(account_id, service) DO UPDATE SET
+                cursor = excluded.cursor,
+                updated_at_unix = excluded.updated_at_unix",
+            params![account_id, service, cursor, chrono::Utc::now().timestamp()],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    // ---- Mail ----
+    pub fn upsert_messages(&self, messages: &[MailMessage]) -> Result<(), String> {
+        if messages.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+
+        for msg in messages {
+            let labels_json = serde_json::to_string(&msg.label_ids).unwrap_or_else(|_| "[]".into());
+            tx.execute(
+                "INSERT INTO messages (
+                    account_id, id, thread_id, from_raw, from_name, from_email, to_raw, cc_raw,
+                    subject, snippet, body_text, body_html, date_unix_ms, is_unread, is_starred,
+                    has_attachments, label_ids_json, message_id_header
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
+                ON CONFLICT(account_id, id) DO UPDATE SET
+                    thread_id = excluded.thread_id,
+                    from_raw = excluded.from_raw,
+                    from_name = excluded.from_name,
+                    from_email = excluded.from_email,
+                    to_raw = excluded.to_raw,
+                    cc_raw = excluded.cc_raw,
+                    subject = excluded.subject,
+                    snippet = excluded.snippet,
+                    body_text = excluded.body_text,
+                    body_html = excluded.body_html,
+                    date_unix_ms = excluded.date_unix_ms,
+                    is_unread = excluded.is_unread,
+                    is_starred = excluded.is_starred,
+                    has_attachments = excluded.has_attachments,
+                    label_ids_json = excluded.label_ids_json,
+                    message_id_header = excluded.message_id_header",
+                params![
+                    msg.account_id,
+                    msg.id,
+                    msg.thread_id,
+                    msg.from_raw,
+                    msg.from_name,
+                    msg.from_email,
+                    msg.to_raw,
+                    msg.cc_raw,
+                    msg.subject,
+                    msg.snippet,
+                    msg.body_text,
+                    msg.body_html,
+                    msg.date_unix_ms,
+                    if msg.is_unread { 1 } else { 0 },
+                    if msg.is_starred { 1 } else { 0 },
+                    if msg.has_attachments { 1 } else { 0 },
+                    labels_json,
+                    msg.message_id_header
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+
+            tx.execute(
+                "DELETE FROM message_labels WHERE account_id = ?1 AND message_id = ?2",
+                params![msg.account_id, msg.id],
+            )
+            .map_err(|e| e.to_string())?;
+
+            for label in &msg.label_ids {
+                tx.execute(
+                    "INSERT OR IGNORE INTO message_labels (account_id, message_id, label_id) VALUES (?1, ?2, ?3)",
+                    params![msg.account_id, msg.id, label],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+
+            tx.execute(
+                "DELETE FROM attachments WHERE account_id = ?1 AND message_id = ?2",
+                params![msg.account_id, msg.id],
+            )
+            .map_err(|e| e.to_string())?;
+
+            for att in &msg.attachments {
+                tx.execute(
+                    "INSERT INTO attachments (account_id, message_id, id, file_name, mime_type, size_bytes, content_id, is_inline)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    params![
+                        msg.account_id,
+                        msg.id,
+                        att.id,
+                        att.file_name,
+                        att.mime_type,
+                        att.size_bytes,
+                        att.content_id,
+                        if att.is_inline { 1 } else { 0 }
+                    ],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+
+            tx.execute(
+                "DELETE FROM messages_fts WHERE account_id = ?1 AND message_id = ?2",
+                params![msg.account_id, msg.id],
+            )
+            .map_err(|e| e.to_string())?;
+
+            tx.execute(
+                "INSERT INTO messages_fts (account_id, message_id, subject, from_raw, to_raw, body_text)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    msg.account_id,
+                    msg.id,
+                    msg.subject,
+                    msg.from_raw,
+                    msg.to_raw,
+                    msg.body_text
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn delete_message(&self, account_id: &str, message_id: &str) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "DELETE FROM messages_fts WHERE account_id = ?1 AND message_id = ?2",
+            params![account_id, message_id],
+        )
+        .map_err(|e| e.to_string())?;
+        conn.execute(
+            "DELETE FROM messages WHERE account_id = ?1 AND id = ?2",
+            params![account_id, message_id],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn message_exists(&self, account_id: &str, message_id: &str) -> Result<bool, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.query_row(
+            "SELECT 1 FROM messages WHERE account_id = ?1 AND id = ?2",
+            params![account_id, message_id],
+            |_| Ok(()),
+        )
+        .optional()
+        .map(|r| r.is_some())
+        .map_err(|e| e.to_string())
+    }
+
+    /// Adds/removes labels on the local copy of the given messages (or of every message in
+    /// `thread_id` when `message_id` is None), mirroring a successful Gmail modify call so
+    /// the UI is correct right away without refetching from Gmail.
+    pub fn apply_label_delta(
+        &self,
+        account_id: &str,
+        thread_id: Option<&str>,
+        message_id: Option<&str>,
+        add: &[String],
+        remove: &[String],
+    ) -> Result<(), String> {
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let rows: Vec<(String, String)> = {
+            let (sql, key) = match (message_id, thread_id) {
+                (Some(mid), _) => ("SELECT id, label_ids_json FROM messages WHERE account_id = ?1 AND id = ?2", mid),
+                (None, Some(tid)) => (
+                    "SELECT id, label_ids_json FROM messages WHERE account_id = ?1 AND thread_id = ?2",
+                    tid,
+                ),
+                (None, None) => return Ok(()),
+            };
+            let mut stmt = tx.prepare(sql).map_err(|e| e.to_string())?;
+            let mapped = stmt
+                .query_map(params![account_id, key], |r| Ok((r.get(0)?, r.get(1)?)))
+                .map_err(|e| e.to_string())?;
+            let mut out = Vec::new();
+            for row in mapped {
+                out.push(row.map_err(|e| e.to_string())?);
+            }
+            out
+        };
+        for (id, labels_json) in rows {
+            let mut labels: Vec<String> = serde_json::from_str(&labels_json).unwrap_or_default();
+            labels.retain(|l| !remove.contains(l));
+            for l in add {
+                if !labels.contains(l) {
+                    labels.push(l.clone());
+                }
+            }
+            write_labels(&tx, account_id, &id, &labels)?;
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn update_message_labels(
+        &self,
+        account_id: &str,
+        message_id: &str,
+        label_ids: &[String],
+    ) -> Result<(), String> {
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        write_labels(&tx, account_id, message_id, label_ids)?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn get_folder_counts(&self, account_id: Option<&str>) -> Result<FolderCounts, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+
+        let count_for = |label: &str, acc: Option<&str>, unread_only: bool| -> Result<i64, String> {
+            let unread_clause = if unread_only { "AND m.is_unread = 1" } else { "" };
+            if let Some(a) = acc {
+                let sql = format!(
+                    "SELECT COUNT(DISTINCT m.thread_id)
+                     FROM messages m
+                     INNER JOIN message_labels ml ON ml.account_id = m.account_id AND ml.message_id = m.id AND ml.label_id = ?1
+                     WHERE m.account_id = ?2 {unread_clause}"
+                );
+                conn.query_row(&sql, params![label, a], |r| r.get(0))
+                    .map_err(|e| e.to_string())
+            } else {
+                let sql = format!(
+                    "SELECT COUNT(DISTINCT m.account_id || ':' || m.thread_id)
+                     FROM messages m
+                     INNER JOIN message_labels ml ON ml.account_id = m.account_id AND ml.message_id = m.id AND ml.label_id = ?1
+                     WHERE 1=1 {unread_clause}"
+                );
+                conn.query_row(&sql, params![label], |r| r.get(0))
+                    .map_err(|e| e.to_string())
+            }
+        };
+
+        Ok(FolderCounts {
+            all_inboxes: count_for("INBOX", None, true)?,
+            primary: count_for("CATEGORY_PERSONAL", account_id, true)?
+                .max(count_for("INBOX", account_id, true)?),
+            promotions: count_for("CATEGORY_PROMOTIONS", account_id, true)?,
+            social: count_for("CATEGORY_SOCIAL", account_id, true)?,
+            updates: count_for("CATEGORY_UPDATES", account_id, true)?,
+            starred: count_for("STARRED", account_id, false)?,
+            important: count_for("IMPORTANT", account_id, true)?,
+            drafts: count_for("DRAFT", account_id, false)?,
+        })
+    }
+
+    pub fn list_threads(
+        &self,
+        account_id: Option<&str>,
+        folder: &str,
+        search_query: Option<&str>,
+        limit: i64,
+    ) -> Result<Vec<MailThreadSummary>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let is_unified = folder == "ALL_INBOXES" || account_id.is_none();
+
+        let (label_filter_sql, label_param): (&str, Option<&str>) = match folder {
+            "ALL_INBOXES" => (
+                "INNER JOIN message_labels ml ON ml.account_id = m.account_id AND ml.message_id = m.id AND ml.label_id = 'INBOX'",
+                None,
+            ),
+            "PRIMARY" => (
+                "INNER JOIN message_labels ml ON ml.account_id = m.account_id AND ml.message_id = m.id AND ml.label_id = 'INBOX'
+                 AND NOT EXISTS (SELECT 1 FROM message_labels mlc WHERE mlc.account_id = m.account_id AND mlc.message_id = m.id AND mlc.label_id IN ('CATEGORY_PROMOTIONS','CATEGORY_SOCIAL','CATEGORY_UPDATES'))",
+                None,
+            ),
+            "ALL" => (
+                "AND NOT EXISTS (SELECT 1 FROM message_labels ml2 WHERE ml2.account_id = m.account_id AND ml2.message_id = m.id AND ml2.label_id IN ('TRASH','SPAM'))",
+                None,
+            ),
+            other => (
+                "INNER JOIN message_labels ml ON ml.account_id = m.account_id AND ml.message_id = m.id AND ml.label_id = :label",
+                Some(other),
+            ),
+        };
+
+        let is_join_label = !label_filter_sql.starts_with("AND ");
+        let join_label = if is_join_label { label_filter_sql } else { "" };
+        let where_extra = if !is_join_label { label_filter_sql } else { "" };
+
+        let fts_query = search_query
+            .map(build_fts_query)
+            .filter(|q| !q.is_empty());
+        let join_fts = if fts_query.is_some() {
+            "INNER JOIN messages_fts fts ON fts.account_id = m.account_id AND fts.message_id = m.id AND messages_fts MATCH :fts"
+        } else {
+            ""
+        };
+
+        let acc_clause = if !is_unified && account_id.is_some() {
+            "AND m.account_id = :acc"
+        } else {
+            ""
+        };
+
+        let sql = format!(
+            "WITH filtered AS (
+                SELECT m.*, a.email AS account_email
+                FROM messages m
+                INNER JOIN accounts a ON a.id = m.account_id
+                {join_label}
+                {join_fts}
+                WHERE 1=1
+                {acc_clause}
+                {where_extra}
+            ),
+            ranked AS (
+                SELECT
+                    thread_id,
+                    account_id,
+                    account_email,
+                    id AS latest_message_id,
+                    from_name,
+                    from_email,
+                    subject,
+                    snippet,
+                    date_unix_ms,
+                    MAX(is_unread) OVER (PARTITION BY account_id, thread_id) AS thread_unread,
+                    MAX(is_starred) OVER (PARTITION BY account_id, thread_id) AS thread_starred,
+                    MAX(has_attachments) OVER (PARTITION BY account_id, thread_id) AS thread_has_attachments,
+                    COUNT(*) OVER (PARTITION BY account_id, thread_id) AS message_count,
+                    ROW_NUMBER() OVER (PARTITION BY account_id, thread_id ORDER BY date_unix_ms DESC) AS rn
+                FROM filtered
+            )
+            SELECT thread_id, account_id, account_email, latest_message_id, from_name, from_email,
+                   subject, snippet, date_unix_ms, thread_unread, thread_starred, thread_has_attachments, message_count
+            FROM ranked
+            WHERE rn = 1
+            ORDER BY date_unix_ms DESC
+            LIMIT :limit"
+        );
+
+        let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+        let mut named: Vec<(&str, &dyn rusqlite::ToSql)> = vec![(":limit", &limit)];
+        let acc_owned: String;
+        if !is_unified {
+            if let Some(a) = account_id {
+                acc_owned = a.to_string();
+                named.push((":acc", &acc_owned));
+            }
+        }
+        let label_owned: String;
+        if let Some(l) = label_param {
+            label_owned = l.to_string();
+            named.push((":label", &label_owned));
+        }
+        let fts_owned: String;
+        if let Some(f) = fts_query {
+            fts_owned = f;
+            named.push((":fts", &fts_owned));
+        }
+
+        let rows = stmt
+            .query_map(named.as_slice(), |r| {
+                Ok(MailThreadSummary {
+                    thread_id: r.get(0)?,
+                    account_id: r.get(1)?,
+                    account_email: r.get(2)?,
+                    latest_message_id: r.get(3)?,
+                    from_name: r.get(4)?,
+                    from_email: r.get(5)?,
+                    subject: r.get(6)?,
+                    snippet: r.get(7)?,
+                    latest_date_unix_ms: r.get(8)?,
+                    is_unread: r.get::<_, i64>(9)? != 0,
+                    is_starred: r.get::<_, i64>(10)? != 0,
+                    has_attachments: r.get::<_, i64>(11)? != 0,
+                    message_count: r.get(12)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+
+        let mut list = Vec::new();
+        for row in rows {
+            list.push(row.map_err(|e| e.to_string())?);
+        }
+        Ok(list)
+    }
+
+    pub fn get_thread_messages(&self, account_id: &str, thread_id: &str) -> Result<Vec<MailMessage>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, thread_id, account_id, from_raw, from_name, from_email, to_raw, cc_raw,
+                        subject, snippet, body_text, body_html, date_unix_ms, is_unread, is_starred,
+                        has_attachments, label_ids_json, message_id_header
+                 FROM messages
+                 WHERE account_id = ?1 AND thread_id = ?2
+                 ORDER BY date_unix_ms ASC",
+            )
+            .map_err(|e| e.to_string())?;
+
+        let rows = stmt
+            .query_map(params![account_id, thread_id], |r| {
+                let labels_json: String = r.get(16)?;
+                let label_ids: Vec<String> = serde_json::from_str(&labels_json).unwrap_or_default();
+                Ok(MailMessage {
+                    id: r.get(0)?,
+                    thread_id: r.get(1)?,
+                    account_id: r.get(2)?,
+                    from_raw: r.get(3)?,
+                    from_name: r.get(4)?,
+                    from_email: r.get(5)?,
+                    to_raw: r.get(6)?,
+                    cc_raw: r.get(7)?,
+                    subject: r.get(8)?,
+                    snippet: r.get(9)?,
+                    body_text: r.get(10)?,
+                    body_html: r.get(11)?,
+                    date_unix_ms: r.get(12)?,
+                    is_unread: r.get::<_, i64>(13)? != 0,
+                    is_starred: r.get::<_, i64>(14)? != 0,
+                    has_attachments: r.get::<_, i64>(15)? != 0,
+                    label_ids,
+                    message_id_header: r.get(17)?,
+                    attachments: vec![],
+                })
+            })
+            .map_err(|e| e.to_string())?;
+
+        let mut list = Vec::new();
+        for row in rows {
+            let mut msg = row.map_err(|e| e.to_string())?;
+            let mut astmt = conn
+                .prepare("SELECT id, file_name, mime_type, size_bytes, content_id, is_inline FROM attachments WHERE account_id = ?1 AND message_id = ?2")
+                .map_err(|e| e.to_string())?;
+            let arows = astmt
+                .query_map(params![account_id, msg.id], |ar| {
+                    Ok(MailAttachment {
+                        id: ar.get(0)?,
+                        message_id: msg.id.clone(),
+                        account_id: account_id.to_string(),
+                        file_name: ar.get(1)?,
+                        mime_type: ar.get(2)?,
+                        size_bytes: ar.get(3)?,
+                        content_id: ar.get(4)?,
+                        is_inline: ar.get::<_, i64>(5).unwrap_or(0) != 0,
+                    })
+                })
+                .map_err(|e| e.to_string())?;
+            for a in arows {
+                msg.attachments.push(a.map_err(|e| e.to_string())?);
+            }
+            list.push(msg);
+        }
+        Ok(list)
+    }
+
+    pub fn get_message(&self, account_id: &str, message_id: &str) -> Result<Option<MailMessage>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, thread_id, account_id, from_raw, from_name, from_email, to_raw, cc_raw,
+                        subject, snippet, body_text, body_html, date_unix_ms, is_unread, is_starred,
+                        has_attachments, label_ids_json, message_id_header
+                 FROM messages
+                 WHERE account_id = ?1 AND id = ?2",
+            )
+            .map_err(|e| e.to_string())?;
+
+        let mut msg = match stmt
+            .query_row(params![account_id, message_id], |r| {
+                let labels_json: String = r.get(16)?;
+                let label_ids: Vec<String> = serde_json::from_str(&labels_json).unwrap_or_default();
+                Ok(MailMessage {
+                    id: r.get(0)?,
+                    thread_id: r.get(1)?,
+                    account_id: r.get(2)?,
+                    from_raw: r.get(3)?,
+                    from_name: r.get(4)?,
+                    from_email: r.get(5)?,
+                    to_raw: r.get(6)?,
+                    cc_raw: r.get(7)?,
+                    subject: r.get(8)?,
+                    snippet: r.get(9)?,
+                    body_text: r.get(10)?,
+                    body_html: r.get(11)?,
+                    date_unix_ms: r.get(12)?,
+                    is_unread: r.get::<_, i64>(13)? != 0,
+                    is_starred: r.get::<_, i64>(14)? != 0,
+                    has_attachments: r.get::<_, i64>(15)? != 0,
+                    label_ids,
+                    message_id_header: r.get(17)?,
+                    attachments: vec![],
+                })
+            })
+            .optional()
+            .map_err(|e| e.to_string())?
+        {
+            Some(m) => m,
+            None => return Ok(None),
+        };
+
+        let mut astmt = conn
+            .prepare("SELECT id, file_name, mime_type, size_bytes, content_id, is_inline FROM attachments WHERE account_id = ?1 AND message_id = ?2")
+            .map_err(|e| e.to_string())?;
+        let arows = astmt
+            .query_map(params![account_id, message_id], |ar| {
+                Ok(MailAttachment {
+                    id: ar.get(0)?,
+                    message_id: message_id.to_string(),
+                    account_id: account_id.to_string(),
+                    file_name: ar.get(1)?,
+                    mime_type: ar.get(2)?,
+                    size_bytes: ar.get(3)?,
+                    content_id: ar.get(4)?,
+                    is_inline: ar.get::<_, i64>(5).unwrap_or(0) != 0,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        for a in arows {
+            msg.attachments.push(a.map_err(|e| e.to_string())?);
+        }
+        Ok(Some(msg))
+    }
+
+    // ---- Calendar ----
+    pub fn upsert_calendars(&self, calendars: &[CalendarInfo]) -> Result<(), String> {
+        if calendars.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        for c in calendars {
+            tx.execute(
+                "INSERT INTO calendars (account_id, id, summary, color_hex, is_primary, is_visible)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(account_id, id) DO UPDATE SET
+                    summary = excluded.summary,
+                    color_hex = excluded.color_hex,
+                    is_primary = excluded.is_primary",
+                params![
+                    c.account_id,
+                    c.id,
+                    c.summary,
+                    c.color_hex,
+                    if c.is_primary { 1 } else { 0 },
+                    if c.is_visible { 1 } else { 0 }
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn list_calendars(&self, account_id: Option<&str>) -> Result<Vec<CalendarInfo>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut list = Vec::new();
+        if let Some(acc) = account_id {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, account_id, summary, color_hex, is_primary, is_visible
+                     FROM calendars
+                     WHERE account_id = ?1
+                     ORDER BY is_primary DESC, LOWER(summary) ASC",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt.query_map(params![acc], map_calendar).map_err(|e| e.to_string())?;
+            for r in rows {
+                list.push(r.map_err(|e| e.to_string())?);
+            }
+        } else {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, account_id, summary, color_hex, is_primary, is_visible
+                     FROM calendars
+                     ORDER BY account_id ASC, is_primary DESC, LOWER(summary) ASC",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt.query_map([], map_calendar).map_err(|e| e.to_string())?;
+            for r in rows {
+                list.push(r.map_err(|e| e.to_string())?);
+            }
+        }
+        Ok(list)
+    }
+
+    pub fn set_calendar_visibility(&self, account_id: &str, calendar_id: &str, is_visible: bool) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "UPDATE calendars SET is_visible = ?1 WHERE account_id = ?2 AND id = ?3",
+            params![if is_visible { 1 } else { 0 }, account_id, calendar_id],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn upsert_events(&self, events: &[CalendarEvent]) -> Result<(), String> {
+        if events.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        for ev in events {
+            let att_json = serde_json::to_string(&ev.attendees).unwrap_or_else(|_| "[]".into());
+            tx.execute(
+                "INSERT INTO calendar_events (
+                    account_id, id, calendar_id, title, description, location,
+                    start_unix_ms, end_unix_ms, is_all_day, attendees_json, recurrence_rule, status
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                ON CONFLICT(account_id, id) DO UPDATE SET
+                    title = excluded.title,
+                    description = excluded.description,
+                    location = excluded.location,
+                    start_unix_ms = excluded.start_unix_ms,
+                    end_unix_ms = excluded.end_unix_ms,
+                    is_all_day = excluded.is_all_day,
+                    attendees_json = excluded.attendees_json,
+                    recurrence_rule = excluded.recurrence_rule,
+                    status = excluded.status",
+                params![
+                    ev.account_id,
+                    ev.id,
+                    ev.calendar_id,
+                    ev.title,
+                    ev.description,
+                    ev.location,
+                    ev.start_unix_ms,
+                    ev.end_unix_ms,
+                    if ev.is_all_day { 1 } else { 0 },
+                    att_json,
+                    ev.recurrence_rule,
+                    ev.status
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// After a full fetch of one calendar's sync window, removes local events of that calendar
+    /// inside the window that Google no longer returned (deleted or moved out of the window).
+    /// Returns how many were removed.
+    pub fn prune_calendar_window(
+        &self,
+        account_id: &str,
+        calendar_id: &str,
+        window_start_ms: i64,
+        window_end_ms: i64,
+        keep_ids: &std::collections::HashSet<String>,
+    ) -> Result<usize, String> {
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let local_ids: Vec<String> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT id FROM calendar_events
+                     WHERE account_id = ?1 AND calendar_id = ?2
+                       AND end_unix_ms > ?3 AND start_unix_ms < ?4",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![account_id, calendar_id, window_start_ms, window_end_ms], |r| r.get(0))
+                .map_err(|e| e.to_string())?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_err(|e| e.to_string())?);
+            }
+            out
+        };
+        let mut removed = 0;
+        for id in local_ids.iter().filter(|id| !keep_ids.contains(*id)) {
+            removed += tx
+                .execute(
+                    "DELETE FROM calendar_events WHERE account_id = ?1 AND calendar_id = ?2 AND id = ?3",
+                    params![account_id, calendar_id, id],
+                )
+                .map_err(|e| e.to_string())?;
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(removed)
+    }
+
+    pub fn delete_events(&self, account_id: &str, ids: &[String]) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        for id in ids {
+            conn.execute(
+                "DELETE FROM calendar_events WHERE account_id = ?1 AND id = ?2",
+                params![account_id, id],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    pub fn list_events(&self, account_id: Option<&str>, start_ms: i64, end_ms: i64) -> Result<Vec<CalendarEvent>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut list = Vec::new();
+        if let Some(acc) = account_id {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT e.id, e.account_id, e.calendar_id, e.title, e.description, e.location,
+                            e.start_unix_ms, e.end_unix_ms, e.is_all_day, e.attendees_json, e.recurrence_rule, e.status
+                     FROM calendar_events e
+                     LEFT JOIN calendars c ON c.account_id = e.account_id AND c.id = e.calendar_id
+                     WHERE e.account_id = ?1
+                       AND e.status <> 'cancelled'
+                       AND e.end_unix_ms >= ?2
+                       AND e.start_unix_ms <= ?3
+                       AND COALESCE(c.is_visible, 1) = 1
+                     ORDER BY e.start_unix_ms ASC",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt.query_map(params![acc, start_ms, end_ms], map_event).map_err(|e| e.to_string())?;
+            for row in rows {
+                list.push(row.map_err(|e| e.to_string())?);
+            }
+        } else {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT e.id, e.account_id, e.calendar_id, e.title, e.description, e.location,
+                            e.start_unix_ms, e.end_unix_ms, e.is_all_day, e.attendees_json, e.recurrence_rule, e.status
+                     FROM calendar_events e
+                     LEFT JOIN calendars c ON c.account_id = e.account_id AND c.id = e.calendar_id
+                     WHERE e.status <> 'cancelled'
+                       AND e.end_unix_ms >= ?1
+                       AND e.start_unix_ms <= ?2
+                       AND COALESCE(c.is_visible, 1) = 1
+                     ORDER BY e.start_unix_ms ASC",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt.query_map(params![start_ms, end_ms], map_event).map_err(|e| e.to_string())?;
+            for row in rows {
+                list.push(row.map_err(|e| e.to_string())?);
+            }
+        }
+        Ok(list)
+    }
+
+    // ---- Contacts ----
+    pub fn upsert_contacts(&self, contacts: &[Contact]) -> Result<(), String> {
+        if contacts.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        for c in contacts {
+            let emails_json = serde_json::to_string(&c.emails).unwrap_or_else(|_| "[]".into());
+            let phones_json = serde_json::to_string(&c.phones).unwrap_or_else(|_| "[]".into());
+            tx.execute(
+                "INSERT INTO contacts (account_id, resource_name, id, display_name, primary_email, emails_json, phones_json, organization, notes, etag)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                 ON CONFLICT(account_id, resource_name) DO UPDATE SET
+                    display_name = excluded.display_name,
+                    primary_email = excluded.primary_email,
+                    emails_json = excluded.emails_json,
+                    phones_json = excluded.phones_json,
+                    organization = excluded.organization,
+                    notes = excluded.notes,
+                    etag = excluded.etag",
+                params![
+                    c.account_id,
+                    c.resource_name,
+                    c.id,
+                    c.display_name,
+                    c.primary_email,
+                    emails_json,
+                    phones_json,
+                    c.organization,
+                    c.notes,
+                    c.etag
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+
+            tx.execute(
+                "DELETE FROM contacts_fts WHERE account_id = ?1 AND resource_name = ?2",
+                params![c.account_id, c.resource_name],
+            )
+            .map_err(|e| e.to_string())?;
+
+            tx.execute(
+                "INSERT INTO contacts_fts (account_id, resource_name, display_name, primary_email, organization)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    c.account_id,
+                    c.resource_name,
+                    c.display_name,
+                    c.primary_email,
+                    c.organization
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn delete_contacts(&self, account_id: &str, resource_names: &[String]) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        for res in resource_names {
+            conn.execute(
+                "DELETE FROM contacts_fts WHERE account_id = ?1 AND resource_name = ?2",
+                params![account_id, res],
+            )
+            .map_err(|e| e.to_string())?;
+            conn.execute(
+                "DELETE FROM contacts WHERE account_id = ?1 AND resource_name = ?2",
+                params![account_id, res],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    pub fn search_contacts(&self, account_id: &str, query: Option<&str>, limit: i64) -> Result<Vec<Contact>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let fts = query.map(build_fts_query).filter(|q| !q.is_empty());
+
+        let mut list = Vec::new();
+        if let Some(q) = fts {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT c.id, c.account_id, c.resource_name, c.display_name, c.primary_email,
+                            c.emails_json, c.phones_json, c.organization, c.notes, c.etag
+                     FROM contacts c
+                     INNER JOIN contacts_fts f ON f.account_id = c.account_id AND f.resource_name = c.resource_name AND contacts_fts MATCH ?1
+                     WHERE c.account_id = ?2
+                     ORDER BY LOWER(c.display_name) ASC
+                     LIMIT ?3",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt.query_map(params![q, account_id, limit], map_contact).map_err(|e| e.to_string())?;
+            for r in rows {
+                list.push(r.map_err(|e| e.to_string())?);
+            }
+        } else {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, account_id, resource_name, display_name, primary_email,
+                            emails_json, phones_json, organization, notes, etag
+                     FROM contacts
+                     WHERE account_id = ?1
+                     ORDER BY LOWER(CASE WHEN display_name <> '' THEN display_name ELSE primary_email END) ASC
+                     LIMIT ?2",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt.query_map(params![account_id, limit], map_contact).map_err(|e| e.to_string())?;
+            for r in rows {
+                list.push(r.map_err(|e| e.to_string())?);
+            }
+        }
+        Ok(list)
+    }
+}
+
+fn map_calendar(r: &rusqlite::Row<'_>) -> rusqlite::Result<CalendarInfo> {
+    Ok(CalendarInfo {
+        id: r.get(0)?,
+        account_id: r.get(1)?,
+        summary: r.get(2)?,
+        color_hex: r.get(3)?,
+        is_primary: r.get::<_, i64>(4)? != 0,
+        is_visible: r.get::<_, i64>(5)? != 0,
+    })
+}
+
+/// Replaces a message's labels (JSON column, unread/starred flags and the label index table).
+fn write_labels(conn: &Connection, account_id: &str, message_id: &str, label_ids: &[String]) -> Result<(), String> {
+    let is_unread = label_ids.iter().any(|l| l == "UNREAD");
+    let is_starred = label_ids.iter().any(|l| l == "STARRED");
+    let labels_json = serde_json::to_string(label_ids).unwrap_or_else(|_| "[]".into());
+
+    conn.execute(
+        "UPDATE messages SET label_ids_json = ?1, is_unread = ?2, is_starred = ?3 WHERE account_id = ?4 AND id = ?5",
+        params![
+            labels_json,
+            if is_unread { 1 } else { 0 },
+            if is_starred { 1 } else { 0 },
+            account_id,
+            message_id
+        ],
+    )
+    .map_err(|e| e.to_string())?;
+
+    conn.execute(
+        "DELETE FROM message_labels WHERE account_id = ?1 AND message_id = ?2",
+        params![account_id, message_id],
+    )
+    .map_err(|e| e.to_string())?;
+
+    for l in label_ids {
+        conn.execute(
+            "INSERT OR IGNORE INTO message_labels (account_id, message_id, label_id) VALUES (?1, ?2, ?3)",
+            params![account_id, message_id, l],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+fn map_event(r: &rusqlite::Row<'_>) -> rusqlite::Result<CalendarEvent> {
+    let att_json: String = r.get(9)?;
+    Ok(CalendarEvent {
+        id: r.get(0)?,
+        account_id: r.get(1)?,
+        calendar_id: r.get(2)?,
+        title: r.get(3)?,
+        description: r.get(4)?,
+        location: r.get(5)?,
+        start_unix_ms: r.get(6)?,
+        end_unix_ms: r.get(7)?,
+        is_all_day: r.get::<_, i64>(8)? != 0,
+        attendees: serde_json::from_str(&att_json).unwrap_or_default(),
+        recurrence_rule: r.get(10)?,
+        status: r.get(11)?,
+    })
+}
+
+fn map_contact(r: &rusqlite::Row<'_>) -> rusqlite::Result<Contact> {
+    let emails_json: String = r.get(5)?;
+    let phones_json: String = r.get(6)?;
+    Ok(Contact {
+        id: r.get(0)?,
+        account_id: r.get(1)?,
+        resource_name: r.get(2)?,
+        display_name: r.get(3)?,
+        primary_email: r.get(4)?,
+        emails: serde_json::from_str(&emails_json).unwrap_or_default(),
+        phones: serde_json::from_str(&phones_json).unwrap_or_default(),
+        organization: r.get(7)?,
+        notes: r.get(8)?,
+        etag: r.get(9)?,
+    })
+}
+
+pub fn build_fts_query(raw: &str) -> String {
+    raw.split_whitespace()
+        .map(|t| t.replace('"', "").trim().to_string())
+        .filter(|t| !t.is_empty())
+        .map(|t| format!("\"{}\"*", t))
+        .collect::<Vec<_>>()
+        .join(" AND ")
+}

@@ -1,0 +1,11 @@
+node_modules/
+dist/
+src-tauri/target/
+publish/
+.vscode/
+*.log
+*.db
+*.db-shm
+*.db-wal
+*.token
+google-client.json

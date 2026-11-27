@@ -1,0 +1,138 @@
+use crate::models::OAuthToken;
+use crate::paths::AppPaths;
+use sha2::{Digest, Sha256};
+use std::fs;
+use std::path::PathBuf;
+
+pub struct TokenStore {
+    tokens_dir: PathBuf,
+}
+
+impl TokenStore {
+    pub fn new(paths: &AppPaths) -> Self {
+        Self {
+            tokens_dir: paths.tokens_dir.clone(),
+        }
+    }
+
+    fn token_path(&self, account_id: &str) -> PathBuf {
+        let mut hasher = Sha256::new();
+        hasher.update(account_id.as_bytes());
+        let hash = hasher.finalize();
+        let hex: String = hash.iter().take(12).map(|b| format!("{:02x}", b)).collect();
+        self.tokens_dir.join(format!("{}.token", hex))
+    }
+
+    pub fn save(&self, token: &OAuthToken) -> Result<(), String> {
+        fs::create_dir_all(&self.tokens_dir).map_err(|e| e.to_string())?;
+        let plain = serde_json::to_vec(token).map_err(|e| e.to_string())?;
+        let encrypted = protect(&plain)?;
+        let path = self.token_path(&token.account_id);
+        let tmp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
+        fs::write(&tmp, &encrypted).map_err(|e| e.to_string())?;
+        fs::rename(&tmp, &path).map_err(|e| {
+            let _ = fs::remove_file(&tmp);
+            e.to_string()
+        })
+    }
+
+    pub fn load(&self, account_id: &str) -> Result<Option<OAuthToken>, String> {
+        let path = self.token_path(account_id);
+        if !path.exists() {
+            return Ok(None);
+        }
+        let encrypted = fs::read(&path).map_err(|e| e.to_string())?;
+        let plain = unprotect(&encrypted)?;
+        let token = serde_json::from_slice(&plain).map_err(|e| e.to_string())?;
+        Ok(Some(token))
+    }
+
+    pub fn delete(&self, account_id: &str) {
+        let path = self.token_path(account_id);
+        let _ = fs::remove_file(path);
+    }
+}
+
+#[cfg(windows)]
+pub fn protect(data: &[u8]) -> Result<Vec<u8>, String> {
+    use std::ptr;
+    use windows_sys::Win32::Security::Cryptography::{
+        CryptProtectData, CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN,
+    };
+    use windows_sys::Win32::Foundation::LocalFree;
+
+    let input = CRYPT_INTEGER_BLOB {
+        cbData: data.len() as u32,
+        pbData: data.as_ptr() as *mut u8,
+    };
+    let mut output = CRYPT_INTEGER_BLOB {
+        cbData: 0,
+        pbData: ptr::null_mut(),
+    };
+
+    let ok = unsafe {
+        CryptProtectData(
+            &input,
+            ptr::null(),
+            ptr::null(),
+            ptr::null_mut(),
+            ptr::null(),
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut output,
+        )
+    };
+    if ok == 0 {
+        return Err("DPAPI CryptProtectData fehlgeschlagen".to_string());
+    }
+
+    let result = unsafe { std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec() };
+    unsafe { LocalFree(output.pbData as _) };
+    Ok(result)
+}
+
+#[cfg(windows)]
+pub fn unprotect(data: &[u8]) -> Result<Vec<u8>, String> {
+    use std::ptr;
+    use windows_sys::Win32::Security::Cryptography::{
+        CryptUnprotectData, CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN,
+    };
+    use windows_sys::Win32::Foundation::LocalFree;
+
+    let input = CRYPT_INTEGER_BLOB {
+        cbData: data.len() as u32,
+        pbData: data.as_ptr() as *mut u8,
+    };
+    let mut output = CRYPT_INTEGER_BLOB {
+        cbData: 0,
+        pbData: ptr::null_mut(),
+    };
+
+    let ok = unsafe {
+        CryptUnprotectData(
+            &input,
+            ptr::null_mut(),
+            ptr::null(),
+            ptr::null_mut(),
+            ptr::null(),
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut output,
+        )
+    };
+    if ok == 0 {
+        return Err("DPAPI CryptUnprotectData fehlgeschlagen".to_string());
+    }
+
+    let result = unsafe { std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec() };
+    unsafe { LocalFree(output.pbData as _) };
+    Ok(result)
+}
+
+#[cfg(not(windows))]
+pub fn protect(data: &[u8]) -> Result<Vec<u8>, String> {
+    Ok(data.to_vec())
+}
+
+#[cfg(not(windows))]
+pub fn unprotect(data: &[u8]) -> Result<Vec<u8>, String> {
+    Ok(data.to_vec())
+}

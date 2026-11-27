@@ -1,0 +1,333 @@
+use crate::db::Database;
+use crate::dpapi::TokenStore;
+use crate::models::{Account, OAuthToken};
+use crate::paths::AppPaths;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
+use rand::RngCore;
+use reqwest::Client;
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::fs;
+use std::sync::Arc;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio::sync::Mutex;
+
+pub const SCOPES: &str = "openid email profile https://www.googleapis.com/auth/gmail.modify https://www.googleapis.com/auth/calendar https://www.googleapis.com/auth/contacts";
+
+pub struct GoogleAuth {
+    http: Client,
+    paths: AppPaths,
+    token_store: TokenStore,
+    db: Arc<Database>,
+    refresh_lock: Mutex<()>,
+}
+
+impl GoogleAuth {
+    pub fn new(http: Client, paths: AppPaths, db: Arc<Database>) -> Self {
+        let token_store = TokenStore::new(&paths);
+        Self {
+            http,
+            paths,
+            token_store,
+            db,
+            refresh_lock: Mutex::new(()),
+        }
+    }
+
+    pub fn has_client_config(&self) -> bool {
+        self.paths.google_client_config.exists()
+    }
+
+    pub fn client_config_path(&self) -> String {
+        self.paths.google_client_config.to_string_lossy().to_string()
+    }
+
+    pub fn import_client_config(&self, source_path: &str) -> Result<(), String> {
+        let (client_id, _) = parse_client_config(std::path::Path::new(source_path))?;
+        if client_id.is_empty() {
+            return Err("Ungültige google-client.json".to_string());
+        }
+        fs::copy(source_path, &self.paths.google_client_config).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub async fn connect_account(&self) -> Result<Account, String> {
+        let (client_id, client_secret) = parse_client_config(&self.paths.google_client_config)?;
+
+        let mut verifier_bytes = [0u8; 48];
+        let mut state_bytes = [0u8; 32];
+        rand::thread_rng().fill_bytes(&mut verifier_bytes);
+        rand::thread_rng().fill_bytes(&mut state_bytes);
+
+        let code_verifier = URL_SAFE_NO_PAD.encode(verifier_bytes);
+        let code_challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(code_verifier.as_bytes()));
+        let state = URL_SAFE_NO_PAD.encode(state_bytes);
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|e| format!("Loopback-Port konnte nicht geöffnet werden: {e}"))?;
+        let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+        let redirect_uri = format!("http://127.0.0.1:{}/", port);
+
+        let mut auth_url = url::Url::parse("https://accounts.google.com/o/oauth2/v2/auth")
+            .map_err(|e| e.to_string())?;
+        auth_url
+            .query_pairs_mut()
+            .append_pair("client_id", &client_id)
+            .append_pair("redirect_uri", &redirect_uri)
+            .append_pair("response_type", "code")
+            .append_pair("scope", SCOPES)
+            .append_pair("state", &state)
+            .append_pair("code_challenge", &code_challenge)
+            .append_pair("code_challenge_method", "S256")
+            .append_pair("access_type", "offline")
+            .append_pair("prompt", "select_account consent")
+            .append_pair("include_granted_scopes", "true");
+
+        tauri_plugin_opener::open_url(auth_url.as_str(), None::<&str>)
+            .map_err(|e| format!("Browser konnte nicht geöffnet werden: {e}"))?;
+
+        let code = tokio::time::timeout(
+            std::time::Duration::from_secs(180),
+            accept_oauth_callback(listener, &state),
+        )
+        .await
+        .map_err(|_| "Zeitüberschreitung bei der Google-Anmeldung (3 Min).".to_string())??;
+
+        let mut form = HashMap::new();
+        form.insert("client_id", client_id.as_str());
+        form.insert("grant_type", "authorization_code");
+        form.insert("code", code.as_str());
+        form.insert("redirect_uri", redirect_uri.as_str());
+        form.insert("code_verifier", code_verifier.as_str());
+        if let Some(ref secret) = client_secret {
+            form.insert("client_secret", secret.as_str());
+        }
+
+        let resp = self
+            .http
+            .post("https://oauth2.googleapis.com/token")
+            .form(&form)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(format!("Google Token-Austausch fehlgeschlagen ({status}): {text}"));
+        }
+
+        let json: Value = resp.json().await.map_err(|e| e.to_string())?;
+        let access_token = json["access_token"].as_str().unwrap_or("").to_string();
+        let refresh_token_new = json["refresh_token"].as_str().unwrap_or("").to_string();
+        let expires_in = json["expires_in"].as_i64().unwrap_or(3600);
+        let granted_scopes = json["scope"].as_str().unwrap_or(SCOPES).to_string();
+
+        let userinfo: Value = self
+            .http
+            .get("https://openidconnect.googleapis.com/v1/userinfo")
+            .bearer_auth(&access_token)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?
+            .json()
+            .await
+            .map_err(|e| e.to_string())?;
+
+        let sub = userinfo["sub"].as_str().unwrap_or("").to_string();
+        let email = userinfo["email"].as_str().unwrap_or("").to_string();
+        let name = userinfo["name"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&email)
+            .to_string();
+        let picture = userinfo["picture"].as_str().map(|s| s.to_string());
+
+        if sub.is_empty() || email.is_empty() {
+            return Err("Google-Benutzerprofil unvollständig.".to_string());
+        }
+
+        let refresh_token = if !refresh_token_new.is_empty() {
+            refresh_token_new
+        } else {
+            self.token_store
+                .load(&sub)?
+                .map(|t| t.refresh_token)
+                .ok_or_else(|| "Google hat kein Refresh-Token zurückgegeben. Bitte erneut versuchen.".to_string())?
+        };
+
+        let token = OAuthToken {
+            account_id: sub.clone(),
+            access_token,
+            refresh_token,
+            expires_at_unix: chrono::Utc::now().timestamp() + expires_in,
+            scopes: granted_scopes.clone(),
+        };
+        self.token_store.save(&token)?;
+
+        let existing = self.db.list_accounts()?;
+        let is_default = existing.is_empty() || existing.iter().any(|a| a.id == sub && a.is_default);
+
+        let account = Account {
+            id: sub,
+            email,
+            display_name: name,
+            avatar_url: picture,
+            granted_scopes,
+            is_default,
+            unread_count: 0,
+        };
+        self.db.upsert_account(&account)?;
+        Ok(account)
+    }
+
+    pub async fn get_valid_access_token(&self, account_id: &str) -> Result<String, String> {
+        if let Some(tok) = self.token_store.load(account_id)? {
+            if tok.expires_at_unix > chrono::Utc::now().timestamp() + 120 {
+                return Ok(tok.access_token);
+            }
+        }
+
+        let _guard = self.refresh_lock.lock().await;
+        let stored = self
+            .token_store
+            .load(account_id)?
+            .ok_or_else(|| "Kein gültiges Token gefunden. Bitte Konto erneut verbinden.".to_string())?;
+
+        if stored.expires_at_unix > chrono::Utc::now().timestamp() + 120 {
+            return Ok(stored.access_token);
+        }
+
+        let (client_id, client_secret) = parse_client_config(&self.paths.google_client_config)?;
+        let mut form = HashMap::new();
+        form.insert("client_id", client_id.as_str());
+        form.insert("grant_type", "refresh_token");
+        form.insert("refresh_token", stored.refresh_token.as_str());
+        if let Some(ref secret) = client_secret {
+            form.insert("client_secret", secret.as_str());
+        }
+
+        let resp = self
+            .http
+            .post("https://oauth2.googleapis.com/token")
+            .form(&form)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+
+        if !resp.status().is_success() {
+            return Err(format!("Token-Refresh fehlgeschlagen ({})", resp.status()));
+        }
+
+        let json: Value = resp.json().await.map_err(|e| e.to_string())?;
+        let access_token = json["access_token"].as_str().unwrap_or("").to_string();
+        let expires_in = json["expires_in"].as_i64().unwrap_or(3600);
+        let updated = OAuthToken {
+            account_id: account_id.to_string(),
+            access_token: access_token.clone(),
+            refresh_token: json["refresh_token"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .unwrap_or(stored.refresh_token),
+            expires_at_unix: chrono::Utc::now().timestamp() + expires_in,
+            scopes: json["scope"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .unwrap_or(stored.scopes),
+        };
+        self.token_store.save(&updated)?;
+        Ok(access_token)
+    }
+
+    pub fn disconnect_account(&self, account_id: &str) -> Result<(), String> {
+        self.token_store.delete(account_id);
+        self.db.delete_account(account_id)
+    }
+}
+
+async fn accept_oauth_callback(listener: TcpListener, expected_state: &str) -> Result<String, String> {
+    loop {
+        let (mut stream, _) = listener.accept().await.map_err(|e| e.to_string())?;
+        let mut buf = vec![0u8; 4096];
+        let n = stream.read(&mut buf).await.unwrap_or(0);
+        if n == 0 {
+            continue;
+        }
+        let req_str = String::from_utf8_lossy(&buf[..n]);
+        let first_line = req_str.lines().next().unwrap_or("");
+        let path = first_line.split_whitespace().nth(1).unwrap_or("/");
+
+        if !path.starts_with("/?") {
+            let _ = write_http(&mut stream, 404, "Not found").await;
+            continue;
+        }
+
+        let full_url = format!("http://127.0.0.1{}", path);
+        let parsed = url::Url::parse(&full_url).map_err(|e| e.to_string())?;
+        let params: HashMap<String, String> = parsed.query_pairs().into_owned().collect();
+
+        if params.get("state").map(|s| s.as_str()) != Some(expected_state) {
+            let _ = write_http(&mut stream, 400, "Ungültiger OAuth-Status.").await;
+            continue;
+        }
+
+        if let Some(err) = params.get("error") {
+            let _ = write_http(&mut stream, 400, "Anmeldung abgebrochen.").await;
+            return Err(format!("Google-Anmeldung abgelehnt: {err}"));
+        }
+
+        if let Some(code) = params.get("code") {
+            let _ = write_http(
+                &mut stream,
+                200,
+                "XCMail ist verbunden! Du kannst dieses Browserfenster jetzt schließen.",
+            )
+            .await;
+            return Ok(code.clone());
+        }
+    }
+}
+
+async fn write_http(stream: &mut tokio::net::TcpStream, status: u16, msg: &str) -> Result<(), std::io::Error> {
+    let body = format!(
+        "<!doctype html><html><head><meta charset='utf-8'><title>XCMail</title>\
+         <style>body{{font-family:'Segoe UI',sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;background:#1f1f1f;color:#f3f3f3;}}\
+         .card{{background:#292929;padding:28px 36px;border-radius:12px;text-align:center;max-width:420px;}}</style></head>\
+         <body><div class='card'><h2>XCMail</h2><p>{msg}</p></div></body></html>"
+    );
+    let status_text = if status == 200 { "OK" } else { "Bad Request" };
+    let resp = format!(
+        "HTTP/1.1 {status} {status_text}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(resp.as_bytes()).await
+}
+
+fn parse_client_config(path: &std::path::Path) -> Result<(String, Option<String>), String> {
+    if !path.exists() {
+        return Err(format!(
+            "google-client.json nicht gefunden unter {}",
+            path.display()
+        ));
+    }
+    let bytes = fs::read(path).map_err(|e| e.to_string())?;
+    let json: Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    let installed = json
+        .get("installed")
+        .ok_or_else(|| "google-client.json muss ein Google Desktop-App OAuth-Client ('installed') sein.".to_string())?;
+    let client_id = installed["client_id"]
+        .as_str()
+        .unwrap_or("")
+        .to_string();
+    let client_secret = installed["client_secret"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
+    Ok((client_id, client_secret))
+}

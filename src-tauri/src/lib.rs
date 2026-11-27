@@ -1,0 +1,1217 @@
+pub mod calendar;
+pub mod contacts;
+pub mod db;
+pub mod dpapi;
+pub mod gmail;
+pub mod html_sanitize;
+pub mod img_bg;
+pub mod models;
+pub mod oauth;
+pub mod paths;
+
+use calendar::CalendarClient;
+use contacts::ContactsClient;
+use db::Database;
+use gmail::GmailClient;
+use models::*;
+use oauth::GoogleAuth;
+use paths::AppPaths;
+use std::fs;
+use std::sync::Arc;
+use tauri::{
+    menu::{Menu, MenuItem},
+    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+    AppHandle, Emitter, Manager, State, WindowEvent,
+};
+use tauri_plugin_notification::NotificationExt;
+
+pub struct AppState {
+    pub paths: AppPaths,
+    pub db: Arc<Database>,
+    pub auth: Arc<GoogleAuth>,
+    pub gmail: Arc<GmailClient>,
+    pub calendar: Arc<CalendarClient>,
+    pub contacts: Arc<ContactsClient>,
+    pub sync_lock: Arc<tokio::sync::Mutex<()>>,
+    /// When calendar + contacts were last synced, per account (see SECONDARY_SYNC_INTERVAL).
+    pub last_secondary_sync: std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
+}
+
+impl AppState {
+    fn load_settings(&self) -> AppSettings {
+        fs::read_to_string(&self.paths.settings_path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    fn save_settings(&self, settings: &AppSettings) -> Result<(), String> {
+        let json = serde_json::to_string_pretty(settings).map_err(|e| e.to_string())?;
+        fs::write(&self.paths.settings_path, json).map_err(|e| e.to_string())
+    }
+}
+
+#[tauri::command]
+fn get_config_status(state: State<'_, AppState>) -> serde_json::Value {
+    serde_json::json!({
+        "hasClientConfig": state.auth.has_client_config(),
+        "clientConfigPath": state.auth.client_config_path(),
+        "dataDir": state.paths.root.to_string_lossy().to_string()
+    })
+}
+
+#[tauri::command]
+fn import_client_config(state: State<'_, AppState>, path: String) -> Result<(), String> {
+    state.auth.import_client_config(&path)
+}
+
+#[tauri::command]
+fn list_accounts(state: State<'_, AppState>) -> Result<Vec<Account>, String> {
+    state.db.list_accounts()
+}
+
+#[tauri::command]
+async fn connect_google_account(state: State<'_, AppState>) -> Result<Account, String> {
+    state.auth.connect_account().await
+}
+
+#[tauri::command]
+fn disconnect_google_account(state: State<'_, AppState>, account_id: String) -> Result<(), String> {
+    state.auth.disconnect_account(&account_id)
+}
+
+#[tauri::command]
+fn get_folder_counts(state: State<'_, AppState>, account_id: Option<String>) -> Result<FolderCounts, String> {
+    state.db.get_folder_counts(account_id.as_deref())
+}
+
+#[tauri::command]
+fn list_threads(
+    state: State<'_, AppState>,
+    account_id: Option<String>,
+    folder: String,
+    search_query: Option<String>,
+    limit: Option<i64>,
+) -> Result<Vec<MailThreadSummary>, String> {
+    state
+        .db
+        .list_threads(account_id.as_deref(), &folder, search_query.as_deref(), limit.unwrap_or(100))
+}
+
+#[tauri::command]
+async fn search_gmail_remote(
+    state: State<'_, AppState>,
+    account_id: String,
+    query: String,
+) -> Result<usize, String> {
+    let msgs = state.gmail.list_messages(&account_id, None, Some(&query), 30).await?;
+    let count = msgs.len();
+    state.db.upsert_messages(&msgs)?;
+    Ok(count)
+}
+
+#[tauri::command]
+fn get_thread_messages(
+    state: State<'_, AppState>,
+    account_id: String,
+    thread_id: String,
+) -> Result<Vec<MailMessage>, String> {
+    state.db.get_thread_messages(&account_id, &thread_id)
+}
+
+#[tauri::command]
+async fn render_mail_html(
+    state: State<'_, AppState>,
+    account_id: String,
+    message_id: String,
+    allow_remote_images: bool,
+    dark_canvas: bool,
+) -> Result<SanitizedHtmlResult, String> {
+    let mut msg = state
+        .db
+        .get_message(&account_id, &message_id)?
+        .ok_or_else(|| "Nachricht nicht gefunden".to_string())?;
+
+    let mut html = msg.body_html.clone();
+
+    // If HTML references cid: inline images but our cached DB row predates Content-ID extraction,
+    // re-fetch once from Gmail to populate content_id & is_inline cleanly.
+    if html.contains("cid:") && !msg.attachments.iter().any(|a| a.content_id.is_some()) {
+        if let Ok(Some(fresh)) = state.gmail.get_message(&account_id, &message_id).await {
+            let _ = state.db.upsert_messages(&[fresh.clone()]);
+            msg = fresh;
+            html = msg.body_html.clone();
+        }
+    }
+
+    if html.contains("cid:") {
+        use base64::Engine;
+        for att in &msg.attachments {
+            let Some(ref cid) = att.content_id else { continue };
+            let needle = format!("cid:{cid}");
+            if !html.contains(&needle) {
+                continue;
+            }
+            let cache_key: String = format!("cid_{}_{}", message_id, cid)
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '_' { c } else { '_' })
+                .collect();
+            let cache_path = state.paths.attachments_dir.join(cache_key);
+            let bytes = if cache_path.exists() {
+                fs::read(&cache_path).ok()
+            } else {
+                match state.gmail.download_attachment(&account_id, &message_id, &att.id).await {
+                    Ok(b) => {
+                        let _ = fs::write(&cache_path, &b);
+                        Some(b)
+                    }
+                    Err(_) => None,
+                }
+            };
+            if let Some(data) = bytes {
+                let (final_bytes, mime) = if dark_canvas {
+                    if let Some(processed) = img_bg::remove_white_border_bg(&data) {
+                        (processed, "image/png")
+                    } else {
+                        (data, if att.mime_type.is_empty() { "image/png" } else { att.mime_type.as_str() })
+                    }
+                } else {
+                    (data, if att.mime_type.is_empty() { "image/png" } else { att.mime_type.as_str() })
+                };
+                let b64 = base64::engine::general_purpose::STANDARD.encode(final_bytes);
+                let data_uri = format!("data:{mime};base64,{b64}");
+                html = html.replace(&needle, &data_uri);
+            }
+        }
+    }
+
+    // In dark mode with remote images enabled, also process up to 8 remote logo/banner images
+    // so white backgrounds around external logos are cleanly stripped via edge-connected BFS.
+    if dark_canvas && allow_remote_images && html.contains("<img") {
+        use base64::Engine;
+        let img_re = regex::Regex::new(r#"(?i)<img\b[^>]*\bsrc\s*=\s*["'](https?://[^"']+)["']"#).unwrap();
+        let urls: Vec<String> = img_re
+            .captures_iter(&html)
+            .filter_map(|c| c.get(1).map(|m| m.as_str().to_string()))
+            .collect::<std::collections::HashSet<_>>()
+            .into_iter()
+            .take(8)
+            .collect();
+
+        let http = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(3))
+            .build()
+            .ok();
+
+        if let Some(client) = http {
+            for url in urls {
+                use sha2::{Digest, Sha256};
+                let hash = format!("{:x}", Sha256::digest(url.as_bytes()));
+                let cache_path = state.paths.attachments_dir.join(format!("dm_{}.png", &hash[..20]));
+                let processed_opt = if cache_path.exists() {
+                    fs::read(&cache_path).ok()
+                } else if let Ok(resp) = client.get(&url).send().await {
+                    if resp.status().is_success() {
+                        if let Ok(raw_bytes) = resp.bytes().await {
+                            if raw_bytes.len() <= 1_500_000 {
+                                if let Some(proc_png) = img_bg::remove_white_border_bg(&raw_bytes) {
+                                    let _ = fs::write(&cache_path, &proc_png);
+                                    Some(proc_png)
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                if let Some(png_bytes) = processed_opt {
+                    let data_uri = format!(
+                        "data:image/png;base64,{}",
+                        base64::engine::general_purpose::STANDARD.encode(png_bytes)
+                    );
+                    html = html.replace(&url, &data_uri);
+                }
+            }
+        }
+    }
+
+    Ok(html_sanitize::build_sandboxed_html(
+        &html,
+        &msg.body_text,
+        allow_remote_images,
+        dark_canvas,
+    ))
+}
+
+#[tauri::command]
+fn sanitize_mail_html(
+    raw_html: String,
+    fallback_text: String,
+    allow_remote_images: bool,
+    dark_canvas: bool,
+) -> SanitizedHtmlResult {
+    html_sanitize::build_sandboxed_html(&raw_html, &fallback_text, allow_remote_images, dark_canvas)
+}
+
+#[tauri::command]
+async fn modify_message_labels(
+    state: State<'_, AppState>,
+    account_id: String,
+    message_id: String,
+    add_labels: Vec<String>,
+    remove_labels: Vec<String>,
+) -> Result<(), String> {
+    let add_refs: Vec<&str> = add_labels.iter().map(|s| s.as_str()).collect();
+    let rem_refs: Vec<&str> = remove_labels.iter().map(|s| s.as_str()).collect();
+    state.gmail.modify_labels(&account_id, &message_id, &add_refs, &rem_refs).await?;
+    // Mirror the change locally instead of refetching the whole message from Gmail.
+    state
+        .db
+        .apply_label_delta(&account_id, None, Some(&message_id), &add_labels, &remove_labels)?;
+    Ok(())
+}
+
+#[tauri::command]
+async fn trash_message(state: State<'_, AppState>, account_id: String, message_id: String) -> Result<(), String> {
+    state.gmail.trash_message(&account_id, &message_id).await?;
+    state.db.apply_label_delta(
+        &account_id,
+        None,
+        Some(&message_id),
+        &["TRASH".to_string()],
+        &["INBOX".to_string()],
+    )?;
+    Ok(())
+}
+
+/// Applies a label change to every message of a conversation (archive, read, move to
+/// category, unstar, ...). Gmail's own UI acts on whole threads; acting on only the newest
+/// message left the older ones behind in the inbox.
+#[tauri::command]
+async fn modify_thread_labels(
+    state: State<'_, AppState>,
+    account_id: String,
+    thread_id: String,
+    add_labels: Vec<String>,
+    remove_labels: Vec<String>,
+) -> Result<(), String> {
+    let add_refs: Vec<&str> = add_labels.iter().map(|s| s.as_str()).collect();
+    let rem_refs: Vec<&str> = remove_labels.iter().map(|s| s.as_str()).collect();
+    state
+        .gmail
+        .modify_thread_labels(&account_id, &thread_id, &add_refs, &rem_refs)
+        .await?;
+    state
+        .db
+        .apply_label_delta(&account_id, Some(&thread_id), None, &add_labels, &remove_labels)?;
+    Ok(())
+}
+
+#[tauri::command]
+async fn trash_thread(state: State<'_, AppState>, account_id: String, thread_id: String) -> Result<(), String> {
+    state.gmail.trash_thread(&account_id, &thread_id).await?;
+    state.db.apply_label_delta(
+        &account_id,
+        Some(&thread_id),
+        None,
+        &["TRASH".to_string()],
+        &["INBOX".to_string()],
+    )?;
+    Ok(())
+}
+
+#[tauri::command]
+async fn send_mail(state: State<'_, AppState>, request: ComposeRequest) -> Result<String, String> {
+    let account = state
+        .db
+        .get_account(&request.account_id)?
+        .ok_or_else(|| "Account nicht gefunden".to_string())?;
+    state
+        .gmail
+        .send_message(&account.email, &account.display_name, &request)
+        .await
+}
+
+#[tauri::command]
+async fn save_gmail_draft(state: State<'_, AppState>, request: ComposeRequest) -> Result<String, String> {
+    let account = state
+        .db
+        .get_account(&request.account_id)?
+        .ok_or_else(|| "Account nicht gefunden".to_string())?;
+    let msg_id = state
+        .gmail
+        .create_draft(&account.email, &account.display_name, &request)
+        .await?;
+    if !msg_id.is_empty() {
+        if let Ok(Some(msg)) = state.gmail.get_message(&request.account_id, &msg_id).await {
+            let _ = state.db.upsert_messages(&[msg]);
+        }
+    }
+    Ok(msg_id)
+}
+
+#[tauri::command]
+async fn download_and_open_attachment(
+    state: State<'_, AppState>,
+    account_id: String,
+    message_id: String,
+    attachment_id: String,
+    file_name: String,
+    allow_dangerous: Option<bool>,
+) -> Result<String, String> {
+    let safe_name = sanitize_file_name(&file_name);
+    // Files that can run code are not opened without an explicit confirmation from the user.
+    // The frontend recognises this error prefix and asks first.
+    if is_dangerous_file(&safe_name) && !allow_dangerous.unwrap_or(false) {
+        return Err(format!("{DANGEROUS_ATTACHMENT_PREFIX}{safe_name}"));
+    }
+
+    let bytes = state
+        .gmail
+        .download_attachment(&account_id, &message_id, &attachment_id)
+        .await?;
+    let safe_id: String = message_id.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+    let target = state.paths.attachments_dir.join(format!("{safe_id}_{safe_name}"));
+    fs::write(&target, bytes).map_err(|e| e.to_string())?;
+    mark_as_downloaded_from_internet(&target);
+    let path_str = target.to_string_lossy().to_string();
+
+    tauri_plugin_opener::open_path(&path_str, None::<&str>).map_err(|e| e.to_string())?;
+
+    Ok(path_str)
+}
+
+const DANGEROUS_ATTACHMENT_PREFIX: &str = "DANGEROUS_ATTACHMENT:";
+
+/// Makes an attachment name safe to use as a Windows file name. Besides reserved characters
+/// this strips control characters and bidi overrides, which are used to disguise
+/// "rechnung\u{202E}fdp.exe" as "rechnungexe.pdf".
+fn sanitize_file_name(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .filter(|c| !matches!(c, '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'))
+        .map(|c| if "<>:\"/\\|?*".contains(c) || c.is_control() { '_' } else { c })
+        .collect();
+    // Windows silently drops trailing dots and spaces, which would change the extension.
+    let trimmed = cleaned.trim().trim_end_matches(['.', ' ']).to_string();
+    if trimmed.is_empty() {
+        "anhang".to_string()
+    } else {
+        trimmed
+    }
+}
+
+fn is_dangerous_file(name: &str) -> bool {
+    const DANGEROUS: &[&str] = &[
+        "exe", "com", "scr", "pif", "bat", "cmd", "msi", "msp", "mst", "msc", "ps1", "psm1", "psd1",
+        "vbs", "vbe", "js", "jse", "wsf", "wsh", "wsc", "hta", "lnk", "url", "reg", "cpl", "jar",
+        "dll", "scf", "inf", "sct", "chm", "iso", "img", "vhd", "vhdx", "appx", "appxbundle", "msix",
+        "msixbundle", "appref-ms", "application", "gadget", "xll", "library-ms", "settingcontent-ms",
+        "diagcab", "search-ms", "website", "ade", "adp", "mde", "accde",
+    ];
+    name.rsplit_once('.')
+        .map(|(_, ext)| DANGEROUS.contains(&ext.to_ascii_lowercase().as_str()))
+        .unwrap_or(false)
+}
+
+/// Adds the "Mark of the Web" (Zone.Identifier stream, Internet zone) like a browser does,
+/// so SmartScreen and Office Protected View treat the file as coming from the internet.
+fn mark_as_downloaded_from_internet(path: &std::path::Path) {
+    #[cfg(windows)]
+    {
+        let mut ads = path.as_os_str().to_owned();
+        ads.push(":Zone.Identifier");
+        let _ = fs::write(std::path::PathBuf::from(ads), "[ZoneTransfer]\r\nZoneId=3\r\n");
+    }
+    #[cfg(not(windows))]
+    let _ = path;
+}
+
+#[tauri::command]
+fn open_external_url(url: String) -> Result<(), String> {
+    if !url.starts_with("http://") && !url.starts_with("https://") && !url.starts_with("mailto:") {
+        return Err("Ungültige URL".to_string());
+    }
+    tauri_plugin_opener::open_url(&url, None::<&str>).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn save_image_from_src(src: String, target_path: String) -> Result<(), String> {
+    if let Some(rest) = src.strip_prefix("data:") {
+        let (_, b64) = rest
+            .split_once(";base64,")
+            .ok_or_else(|| "Nicht unterstütztes Data-URI-Format".to_string())?;
+        use base64::Engine;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .map_err(|e| e.to_string())?;
+        fs::write(&target_path, bytes).map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+    if src.starts_with("http://") || src.starts_with("https://") {
+        let bytes = reqwest::get(&src)
+            .await
+            .map_err(|e| e.to_string())?
+            .bytes()
+            .await
+            .map_err(|e| e.to_string())?;
+        fs::write(&target_path, &bytes).map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+    Err("Nicht unterstützte Bildquelle".to_string())
+}
+
+#[tauri::command]
+fn list_calendars(state: State<'_, AppState>, account_id: Option<String>) -> Result<Vec<CalendarInfo>, String> {
+    state.db.list_calendars(account_id.as_deref())
+}
+
+#[tauri::command]
+fn set_calendar_visibility(
+    state: State<'_, AppState>,
+    account_id: String,
+    calendar_id: String,
+    is_visible: bool,
+) -> Result<(), String> {
+    state.db.set_calendar_visibility(&account_id, &calendar_id, is_visible)
+}
+
+#[tauri::command]
+async fn sync_calendar_now(state: State<'_, AppState>, account_id: Option<String>) -> Result<usize, String> {
+    let target_accounts: Vec<String> = match account_id {
+        Some(id) => vec![id],
+        None => state.db.list_accounts()?.into_iter().map(|a| a.id).collect(),
+    };
+
+    let mut total = 0usize;
+    let mut last_err: Option<String> = None;
+
+    for acc_id in target_accounts {
+        match state.calendar.list_calendars(&acc_id).await {
+            Ok(cals) => {
+                state.db.upsert_calendars(&cals)?;
+                for cal in cals {
+                    if let Ok(n) = sync_calendar_into_db(&state, &acc_id, &cal.id).await {
+                        total += n;
+                    }
+                }
+            }
+            Err(err) => {
+                if let Ok(n) = sync_calendar_into_db(&state, &acc_id, "primary").await {
+                    total += n;
+                }
+                last_err = Some(err);
+            }
+        }
+    }
+
+    if let Some(err) = last_err {
+        return Err(err);
+    }
+    Ok(total)
+}
+
+#[tauri::command]
+fn list_calendar_events(
+    state: State<'_, AppState>,
+    account_id: Option<String>,
+    start_ms: i64,
+    end_ms: i64,
+) -> Result<Vec<CalendarEvent>, String> {
+    state.db.list_events(account_id.as_deref(), start_ms, end_ms)
+}
+
+#[tauri::command]
+async fn upsert_calendar_event(
+    state: State<'_, AppState>,
+    request: UpsertEventRequest,
+) -> Result<CalendarEvent, String> {
+    let ev = state.calendar.upsert_event(&request).await?;
+    state.db.upsert_events(&[ev.clone()])?;
+    Ok(ev)
+}
+
+#[tauri::command]
+async fn delete_calendar_event(
+    state: State<'_, AppState>,
+    account_id: String,
+    calendar_id: Option<String>,
+    event_id: String,
+) -> Result<(), String> {
+    let cal = calendar_id.as_deref().filter(|s| !s.is_empty()).unwrap_or("primary");
+    state.calendar.delete_event(&account_id, cal, &event_id).await?;
+    state.db.delete_events(&account_id, &[event_id])?;
+    Ok(())
+}
+
+#[tauri::command]
+fn search_contacts(
+    state: State<'_, AppState>,
+    account_id: String,
+    query: Option<String>,
+    limit: Option<i64>,
+) -> Result<Vec<Contact>, String> {
+    state.db.search_contacts(&account_id, query.as_deref(), limit.unwrap_or(200))
+}
+
+#[tauri::command]
+async fn upsert_contact(state: State<'_, AppState>, request: UpsertContactRequest) -> Result<Contact, String> {
+    let c = state.contacts.upsert_contact(&request).await?;
+    state.db.upsert_contacts(&[c.clone()])?;
+    Ok(c)
+}
+
+#[tauri::command]
+async fn delete_contact(
+    state: State<'_, AppState>,
+    account_id: String,
+    resource_name: String,
+) -> Result<(), String> {
+    state.contacts.delete_contact(&account_id, &resource_name).await?;
+    state.db.delete_contacts(&account_id, &[resource_name])?;
+    Ok(())
+}
+
+#[tauri::command]
+fn get_settings(state: State<'_, AppState>) -> AppSettings {
+    state.load_settings()
+}
+
+#[tauri::command]
+fn save_settings(state: State<'_, AppState>, settings: AppSettings) -> Result<(), String> {
+    state.save_settings(&settings)
+}
+
+#[tauri::command]
+async fn sync_all_accounts(app: AppHandle, state: State<'_, AppState>) -> Result<Vec<SyncResult>, String> {
+    let _guard = state.sync_lock.lock().await;
+    let accounts = state.db.list_accounts()?;
+    let mut results = Vec::new();
+    for acc in accounts {
+        // Started by the user (button, account connect, startup): refresh everything.
+        let res = sync_single_account(&app, &state, &acc, true).await;
+        results.push(res);
+    }
+    let _ = app.emit("sync-completed", &results);
+    Ok(results)
+}
+
+async fn sync_single_account(
+    app: &AppHandle,
+    state: &AppState,
+    account: &Account,
+    force_secondary: bool,
+) -> SyncResult {
+    let mut new_inbox_count = 0usize;
+    let mut updated_events = 0usize;
+    let mut updated_contacts = 0usize;
+    let mut latest_new: Option<MailMessage> = None;
+
+    // 1. Mail sync
+    let mail_res: Result<(), String> = async {
+        let cursor = state.db.get_sync_cursor(&account.id, "mail")?;
+        if let Some(hist_id) = cursor {
+            let (latest_hist, added, deleted, changed, expired) =
+                state.gmail.list_history(&account.id, &hist_id).await?;
+            if expired {
+                full_initial_mail_sync(state, &account.id).await?;
+            } else {
+                for del_id in deleted {
+                    let _ = state.db.delete_message(&account.id, &del_id);
+                }
+                let mut to_fetch = added.clone();
+                to_fetch.extend(changed);
+                let (fetched, failed) = state.gmail.fetch_messages(&account.id, to_fetch).await;
+                if !fetched.is_empty() {
+                    // Only notify about mail we have never stored. A sync that is retried after
+                    // a partial failure sees the same "added" IDs again.
+                    let added_set: std::collections::HashSet<&str> = added.iter().map(|s| s.as_str()).collect();
+                    let mut newly_seen = Vec::new();
+                    for m in &fetched {
+                        if added_set.contains(m.id.as_str())
+                            && m.is_unread
+                            && m.label_ids.iter().any(|l| l == "INBOX")
+                            && !state.db.message_exists(&account.id, &m.id).unwrap_or(true)
+                        {
+                            newly_seen.push(m.clone());
+                        }
+                    }
+                    state.db.upsert_messages(&fetched)?;
+                    new_inbox_count += newly_seen.len();
+                    if let Some(m) = newly_seen.pop() {
+                        latest_new = Some(m);
+                    }
+                }
+                if !failed.is_empty() {
+                    // Keep the old cursor so the next sync asks Gmail for the same changes
+                    // again; otherwise these messages would never be fetched.
+                    return Err(format!(
+                        "{} Nachricht(en) konnten nicht geladen werden, erneuter Versuch beim nächsten Sync.",
+                        failed.len()
+                    ));
+                }
+                state.db.set_sync_cursor(&account.id, "mail", &latest_hist)?;
+            }
+        } else {
+            full_initial_mail_sync(state, &account.id).await?;
+        }
+        Ok(())
+    }
+    .await;
+
+    // A mail error no longer skips calendar and contacts; it is reported in the result.
+    let mail_error = mail_res.err();
+
+    // Calendar and contacts change rarely and a calendar sync downloads the whole window, so
+    // background syncs only refresh them every few minutes. Manual syncs always do.
+    let run_secondary = {
+        let mut last = state.last_secondary_sync.lock().unwrap_or_else(|e| e.into_inner());
+        let due = force_secondary
+            || last
+                .get(&account.id)
+                .map_or(true, |t| t.elapsed() >= SECONDARY_SYNC_INTERVAL);
+        if due {
+            last.insert(account.id.clone(), std::time::Instant::now());
+        }
+        due
+    };
+
+    // 2. Calendar sync (best-effort across all calendars)
+    if run_secondary {
+        match state.calendar.list_calendars(&account.id).await {
+            Ok(cals) => {
+                let _ = state.db.upsert_calendars(&cals);
+                for cal in cals {
+                    if let Ok(n) = sync_calendar_into_db(state, &account.id, &cal.id).await {
+                        updated_events += n;
+                    }
+                }
+            }
+            Err(_) => {
+                if let Ok(n) = sync_calendar_into_db(state, &account.id, "primary").await {
+                    updated_events = n;
+                }
+            }
+        }
+    }
+
+    // 3. Contacts sync (best-effort, same interval as the calendar)
+    let con_cursor = if run_secondary {
+        state.db.get_sync_cursor(&account.id, "contacts").ok()
+    } else {
+        None
+    };
+    if let Some(con_cursor) = con_cursor {
+        if let Ok((mut cons, mut del, mut next_st, expired)) =
+            state.contacts.sync_contacts(&account.id, con_cursor.as_deref()).await
+        {
+            if expired {
+                if let Ok((c2, d2, st2, _)) = state.contacts.sync_contacts(&account.id, None).await {
+                    cons = c2;
+                    del = d2;
+                    next_st = st2;
+                }
+            }
+            updated_contacts = cons.len();
+            let _ = state.db.delete_contacts(&account.id, &del);
+            let _ = state.db.upsert_contacts(&cons);
+            if let Some(st) = next_st {
+                let _ = state.db.set_sync_cursor(&account.id, "contacts", &st);
+            }
+        }
+    }
+
+    if new_inbox_count > 0 {
+        if let Some(msg) = latest_new {
+            let title = if new_inbox_count == 1 {
+                msg.from_name
+            } else {
+                format!("{} (+{} weitere)", msg.from_name, new_inbox_count - 1)
+            };
+            let _ = app
+                .notification()
+                .builder()
+                .title(title)
+                .body(format!("{} — {}", msg.subject, msg.snippet))
+                .show();
+        }
+    }
+
+    SyncResult {
+        account_id: account.id.clone(),
+        new_inbox_count,
+        updated_events,
+        updated_contacts,
+        error: mail_error,
+    }
+}
+
+const SECONDARY_SYNC_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+
+/// Downloads one calendar's sync window and makes the local copy match it: upserts what
+/// Google returned and removes local events of that calendar that are gone.
+async fn sync_calendar_into_db(state: &AppState, account_id: &str, calendar_id: &str) -> Result<usize, String> {
+    let batch = state.calendar.sync_events_for_calendar(account_id, calendar_id).await?;
+    let keep: std::collections::HashSet<String> = batch.events.iter().map(|e| e.id.clone()).collect();
+    state.db.delete_events(account_id, &batch.deleted)?;
+    state.db.upsert_events(&batch.events)?;
+    state
+        .db
+        .prune_calendar_window(account_id, calendar_id, batch.window_start_ms, batch.window_end_ms, &keep)?;
+    Ok(batch.events.len())
+}
+
+async fn full_initial_mail_sync(state: &AppState, account_id: &str) -> Result<(), String> {
+    let (_, history_id) = state.gmail.get_profile(account_id).await?;
+    let mut ids = state.gmail.list_message_ids(account_id, Some("INBOX"), None, 50).await?;
+    for id in state.gmail.list_message_ids(account_id, Some("SENT"), None, 15).await? {
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    let (messages, failed) = state.gmail.fetch_messages(account_id, ids).await;
+    state.db.upsert_messages(&messages)?;
+    if !failed.is_empty() {
+        // Don't set the cursor: the next sync repeats the initial load instead of starting
+        // incremental sync with holes in the mailbox.
+        return Err(format!(
+            "{} Nachricht(en) konnten nicht geladen werden, erneuter Versuch beim nächsten Sync.",
+            failed.len()
+        ));
+    }
+    state.db.set_sync_cursor(account_id, "mail", &history_id)?;
+    Ok(())
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    let paths = AppPaths::new(None).expect("AppPaths konnte nicht initialisiert werden");
+    let db = Arc::new(Database::open(&paths.db_path).expect("SQLite Datenbank konnte nicht geöffnet werden"));
+    let http = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .expect("HTTP Client Fehler");
+    let auth = Arc::new(GoogleAuth::new(http.clone(), paths.clone(), db.clone()));
+    let gmail = Arc::new(GmailClient::new(http.clone(), auth.clone()));
+    let calendar = Arc::new(CalendarClient::new(http.clone(), auth.clone()));
+    let contacts = Arc::new(ContactsClient::new(http, auth.clone()));
+
+    let app_state = AppState {
+        paths,
+        db,
+        auth,
+        gmail,
+        calendar,
+        contacts,
+        sync_lock: Arc::new(tokio::sync::Mutex::new(())),
+        last_secondary_sync: std::sync::Mutex::new(std::collections::HashMap::new()),
+    };
+
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_notification::init())
+        .manage(app_state)
+        .setup(|app| {
+            // System Tray
+            let open_i = MenuItem::with_id(app, "open", "XCMail öffnen", true, None::<&str>)?;
+            let quit_i = MenuItem::with_id(app, "quit", "Beenden", true, None::<&str>)?;
+            let menu = Menu::with_items(app, &[&open_i, &quit_i])?;
+
+            let _tray = TrayIconBuilder::new()
+                .icon(app.default_window_icon().unwrap().clone())
+                .menu(&menu)
+                .tooltip("XCMail")
+                .on_menu_event(|app, event| match event.id.as_ref() {
+                    "open" => {
+                        if let Some(w) = app.get_webview_window("main") {
+                            let _ = w.show();
+                            let _ = w.set_focus();
+                        }
+                    }
+                    "quit" => app.exit(0),
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        if let Some(w) = tray.app_handle().get_webview_window("main") {
+                            let _ = w.show();
+                            let _ = w.set_focus();
+                        }
+                    }
+                })
+                .build(app)?;
+
+            // Background sync loop
+            let handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                loop {
+                    let interval = {
+                        let st = handle.state::<AppState>();
+                        st.load_settings().sync_interval_seconds.max(15)
+                    };
+                    tokio::time::sleep(std::time::Duration::from_secs(interval)).await;
+                    let st = handle.state::<AppState>();
+                    if let Ok(accounts) = st.db.list_accounts() {
+                        if !accounts.is_empty() {
+                            let _guard = st.sync_lock.lock().await;
+                            let mut results = Vec::new();
+                            for acc in accounts {
+                                results.push(sync_single_account(&handle, &st, &acc, false).await);
+                            }
+                            let _ = handle.emit("sync-completed", &results);
+                        }
+                    }
+                }
+            });
+
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                let st = window.app_handle().state::<AppState>();
+                if st.load_settings().minimize_to_tray {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+            }
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_config_status,
+            import_client_config,
+            list_accounts,
+            connect_google_account,
+            disconnect_google_account,
+            get_folder_counts,
+            list_threads,
+            search_gmail_remote,
+            get_thread_messages,
+            render_mail_html,
+            sanitize_mail_html,
+            modify_message_labels,
+            trash_message,
+            modify_thread_labels,
+            trash_thread,
+            send_mail,
+            save_gmail_draft,
+            download_and_open_attachment,
+            open_external_url,
+            save_image_from_src,
+            list_calendars,
+            set_calendar_visibility,
+            sync_calendar_now,
+            list_calendar_events,
+            upsert_calendar_event,
+            delete_calendar_event,
+            search_contacts,
+            upsert_contact,
+            delete_contact,
+            get_settings,
+            save_settings,
+            sync_all_accounts
+        ])
+        .run(tauri::generate_context!())
+        .expect("Fehler beim Starten von XCMail");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn white_border_remover_preserves_interior_white() {
+        use image::{ImageFormat, Rgba, RgbaImage};
+        let mut img = RgbaImage::from_pixel(24, 24, Rgba([255, 255, 255, 255]));
+        // Draw a dark box from (5,5) to (18,18) with a white interior from (8,8) to (15,15)
+        for y in 5..=18 {
+            for x in 5..=18 {
+                let is_inside = (8..=15).contains(&x) && (8..=15).contains(&y);
+                img.put_pixel(
+                    x,
+                    y,
+                    if is_inside {
+                        Rgba([255, 255, 255, 255])
+                    } else {
+                        Rgba([20, 40, 120, 255])
+                    },
+                );
+            }
+        }
+        let mut raw = Vec::new();
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut std::io::Cursor::new(&mut raw), ImageFormat::Png)
+            .unwrap();
+
+        let cleaned = img_bg::remove_white_border_bg(&raw).expect("should remove outer white border");
+        let out = image::load_from_memory(&cleaned).unwrap().to_rgba8();
+        assert_eq!(out.get_pixel(0, 0)[3], 0, "outer white border must be transparent");
+        assert_eq!(out.get_pixel(12, 12)[3], 255, "interior white must remain opaque");
+    }
+
+    #[test]
+    fn attachment_names_are_sanitized_and_risky_ones_flagged() {
+        assert_eq!(sanitize_file_name("rechnung\u{202E}fdp.exe"), "rechnungfdp.exe");
+        assert_eq!(sanitize_file_name("a/b:c.pdf. . "), "a_b_c.pdf");
+        assert_eq!(sanitize_file_name("..."), "anhang");
+        assert!(is_dangerous_file("Rechnung.PDF.exe"));
+        assert!(is_dangerous_file("setup.msi"));
+        assert!(is_dangerous_file("link.lnk"));
+        assert!(!is_dangerous_file("Rechnung.pdf"));
+        assert!(!is_dangerous_file("foto.jpg"));
+        assert!(!is_dangerous_file("README"));
+    }
+
+    fn test_db() -> (Database, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("xcmail_rust_test_{}", uuid::Uuid::new_v4()));
+        let paths = AppPaths::new(Some(dir.clone())).unwrap();
+        let db = Database::open(&paths.db_path).unwrap();
+        db.upsert_account(&Account {
+            id: "u1".into(),
+            email: "u1@gmail.com".into(),
+            display_name: "User 1".into(),
+            avatar_url: None,
+            granted_scopes: oauth::SCOPES.into(),
+            is_default: true,
+            unread_count: 0,
+        })
+        .unwrap();
+        (db, dir)
+    }
+
+    fn msg(id: &str, thread: &str, labels: &[&str]) -> MailMessage {
+        MailMessage {
+            id: id.into(),
+            thread_id: thread.into(),
+            account_id: "u1".into(),
+            from_raw: "A <a@x.de>".into(),
+            from_name: "A".into(),
+            from_email: "a@x.de".into(),
+            to_raw: "u1@gmail.com".into(),
+            cc_raw: "".into(),
+            subject: "Hallo".into(),
+            snippet: "".into(),
+            body_text: "".into(),
+            body_html: "".into(),
+            date_unix_ms: 1_700_000_000_000,
+            is_unread: labels.contains(&"UNREAD"),
+            is_starred: labels.contains(&"STARRED"),
+            has_attachments: false,
+            label_ids: labels.iter().map(|s| s.to_string()).collect(),
+            message_id_header: None,
+            attachments: vec![],
+        }
+    }
+
+    #[test]
+    fn thread_label_delta_updates_every_message() {
+        let (db, dir) = test_db();
+        db.upsert_messages(&[
+            msg("m1", "t1", &["INBOX", "UNREAD"]),
+            msg("m2", "t1", &["INBOX", "STARRED"]),
+            msg("m3", "t2", &["INBOX"]),
+        ])
+        .unwrap();
+        assert!(db.message_exists("u1", "m1").unwrap());
+        assert!(!db.message_exists("u1", "nope").unwrap());
+
+        // Archive + mark read the whole thread t1
+        db.apply_label_delta("u1", Some("t1"), None, &[], &["INBOX".into(), "UNREAD".into()])
+            .unwrap();
+        let t1 = db.get_thread_messages("u1", "t1").unwrap();
+        assert!(t1.iter().all(|m| !m.label_ids.contains(&"INBOX".to_string()) && !m.is_unread));
+        assert!(t1.iter().any(|m| m.is_starred), "other labels are kept");
+        // Thread t2 untouched, and t1 no longer listed in the inbox
+        assert_eq!(db.get_thread_messages("u1", "t2").unwrap()[0].label_ids, vec!["INBOX"]);
+        let inbox = db.list_threads(Some("u1"), "ALL_INBOXES", None, 50).unwrap();
+        assert_eq!(inbox.len(), 1);
+        assert_eq!(inbox[0].thread_id, "t2");
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn calendar_prune_removes_only_missing_events_of_that_calendar() {
+        let (db, dir) = test_db();
+        let ev = |id: &str, cal: &str, start: i64| CalendarEvent {
+            id: id.into(),
+            account_id: "u1".into(),
+            calendar_id: cal.into(),
+            title: id.into(),
+            description: "".into(),
+            location: "".into(),
+            start_unix_ms: start,
+            end_unix_ms: start + 3_600_000,
+            is_all_day: false,
+            attendees: vec![],
+            recurrence_rule: None,
+            status: "confirmed".into(),
+        };
+        db.upsert_events(&[
+            ev("keep", "cal1", 1_000_000),
+            ev("gone", "cal1", 2_000_000),
+            ev("outside", "cal1", 900_000_000_000),
+            ev("othercal", "cal2", 2_000_000),
+        ])
+        .unwrap();
+        let keep: std::collections::HashSet<String> = ["keep".to_string()].into_iter().collect();
+        let removed = db.prune_calendar_window("u1", "cal1", 0, 100_000_000, &keep).unwrap();
+        assert_eq!(removed, 1);
+        let left: Vec<String> = db
+            .list_events(Some("u1"), 0, i64::MAX)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.id)
+            .collect();
+        assert!(left.contains(&"keep".to_string()));
+        assert!(!left.contains(&"gone".to_string()));
+        assert!(left.contains(&"outside".to_string()), "events outside the window stay");
+        assert!(left.contains(&"othercal".to_string()), "other calendars stay");
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn dpapi_roundtrip_works() {
+        let secret = b"super-secret-oauth-refresh-token";
+        let enc = dpapi::protect(secret).expect("protect");
+        assert_ne!(enc, secret);
+        let dec = dpapi::unprotect(&enc).expect("unprotect");
+        assert_eq!(dec, secret);
+    }
+
+    #[test]
+    fn html_sanitizer_blocks_scripts_and_remote_images() {
+        let dirty = r#"<div>Hi <script>alert(1)</script><img src="https://evil.test/p.png" onclick="x()"></div>"#;
+        let blocked = html_sanitize::build_sandboxed_html(dirty, "", false, false);
+        assert!(blocked.has_blocked_remote_images);
+        assert!(!blocked.html.contains("<script>"));
+        assert!(!blocked.html.contains("onclick"));
+        assert!(blocked.html.contains("background: #ffffff"));
+
+        let allowed = html_sanitize::build_sandboxed_html(dirty, "", true, false);
+        assert!(!allowed.has_blocked_remote_images);
+    }
+
+    #[test]
+    fn mime_builder_rejects_header_injection_and_builds_valid_mime() {
+        let bad = ComposeRequest {
+            account_id: "a1".into(),
+            to: "bob@example.com".into(),
+            cc: None,
+            bcc: None,
+            subject: "Hi\r\nBcc: evil@example.com".into(),
+            body_text: "Hello".into(),
+            body_html: "".into(),
+            attachment_paths: vec![],
+            in_reply_to: None,
+            references: None,
+            thread_id: None,
+        };
+        assert!(gmail::build_mime_raw("alice@example.com", "Alice", &bad).is_err());
+
+        let good = ComposeRequest {
+            subject: "Quartalsbericht".into(),
+            ..bad
+        };
+        let raw = gmail::build_mime_raw("alice@example.com", "Alice", &good).expect("mime");
+        assert!(!raw.is_empty());
+    }
+
+    #[test]
+    fn sqlite_multi_account_unified_inbox_and_fts5() {
+        let dir = std::env::temp_dir().join(format!("xcmail_rust_test_{}", uuid::Uuid::new_v4()));
+        let paths = AppPaths::new(Some(dir.clone())).unwrap();
+        let db = Database::open(&paths.db_path).unwrap();
+
+        db.upsert_account(&Account {
+            id: "u1".into(),
+            email: "u1@gmail.com".into(),
+            display_name: "User 1".into(),
+            avatar_url: None,
+            granted_scopes: oauth::SCOPES.into(),
+            is_default: true,
+            unread_count: 0,
+        })
+        .unwrap();
+
+        db.upsert_account(&Account {
+            id: "u2".into(),
+            email: "u2@gmail.com".into(),
+            display_name: "User 2".into(),
+            avatar_url: None,
+            granted_scopes: oauth::SCOPES.into(),
+            is_default: false,
+            unread_count: 0,
+        })
+        .unwrap();
+
+        db.upsert_messages(&[
+            MailMessage {
+                id: "m1".into(),
+                thread_id: "t1".into(),
+                account_id: "u1".into(),
+                from_raw: "Google <no-reply@google.com>".into(),
+                from_name: "Google".into(),
+                from_email: "no-reply@google.com".into(),
+                to_raw: "u1@gmail.com".into(),
+                cc_raw: "".into(),
+                subject: "Sicherheitswarnung".into(),
+                snippet: "Neuer Zugriff".into(),
+                body_text: "XCMail Zugriff gewährt".into(),
+                body_html: "".into(),
+                date_unix_ms: 1_700_000_000_000,
+                is_unread: true,
+                is_starred: false,
+                has_attachments: false,
+                label_ids: vec!["INBOX".into(), "UNREAD".into()],
+                message_id_header: None,
+                attachments: vec![],
+            },
+            MailMessage {
+                id: "m2".into(),
+                thread_id: "t2".into(),
+                account_id: "u2".into(),
+                from_raw: "Shop <promo@shop.de>".into(),
+                from_name: "Shop".into(),
+                from_email: "promo@shop.de".into(),
+                to_raw: "u2@gmail.com".into(),
+                cc_raw: "".into(),
+                subject: "Rabatt".into(),
+                snippet: "20%".into(),
+                body_text: "Nur heute Rabatt".into(),
+                body_html: "".into(),
+                date_unix_ms: 1_700_000_010_000,
+                is_unread: true,
+                is_starred: false,
+                has_attachments: false,
+                label_ids: vec!["INBOX".into(), "UNREAD".into(), "CATEGORY_PROMOTIONS".into()],
+                message_id_header: None,
+                attachments: vec![],
+            },
+        ])
+        .unwrap();
+
+        let unified = db.list_threads(None, "ALL_INBOXES", None, 50).unwrap();
+        assert_eq!(unified.len(), 2);
+
+        let fts = db.list_threads(Some("u1"), "ALL", Some("Zugriff"), 50).unwrap();
+        assert_eq!(fts.len(), 1);
+        assert_eq!(fts[0].subject, "Sicherheitswarnung");
+
+        let _ = fs::remove_dir_all(dir);
+    }
+}
