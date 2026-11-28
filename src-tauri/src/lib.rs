@@ -1475,6 +1475,12 @@ async fn run_imap_test(request: &ImapAccountRequest) -> ImapTestResult {
     }
 }
 
+/// Finds the mail servers of an address's domain (for "Anderer Anbieter").
+#[tauri::command]
+async fn discover_mail_servers(email: String) -> Result<Option<DiscoveredServers>, String> {
+    imap::discover::discover(&email).await
+}
+
 /// "Verbindung testen" in the add-account dialog.
 #[tauri::command]
 async fn test_imap_account(request: ImapAccountRequest) -> Result<ImapTestResult, String> {
@@ -1739,6 +1745,7 @@ pub fn run() {
             get_idle_status,
             get_thread_labels,
             test_imap_account,
+            discover_mail_servers,
             add_imap_account,
             get_imap_account_settings,
             remove_imported_client_config,

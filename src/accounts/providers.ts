@@ -187,10 +187,3 @@ export function providerForEmail(email: string): ProviderPreset | undefined {
   if (!domain) return undefined;
   return PROVIDERS.find((p) => p.domains.includes(domain));
 }
-
-/** Guess for unknown domains: the common "imap.<domain>" / "smtp.<domain>" naming. */
-export function guessServers(email: string): { imap: ServerConfig; smtp: ServerConfig } | undefined {
-  const domain = email.trim().toLowerCase().split("@")[1];
-  if (!domain || !domain.includes(".")) return undefined;
-  return { imap: tls(`imap.${domain}`), smtp: smtpTls(`smtp.${domain}`) };
-}

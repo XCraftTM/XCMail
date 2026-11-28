@@ -205,6 +205,15 @@ export interface ImapAccountRequest {
   serverSavesSent: boolean;
 }
 
+/** Mail servers found for a domain (DNS SRV/MX records, common names). */
+export interface DiscoveredServers {
+  imap: ServerConfig | null;
+  smtp: ServerConfig | null;
+  /** A known provider recognized by its MX record (preset id). */
+  provider: string | null;
+  source: string;
+}
+
 export interface ImapTestResult {
   imapError: string | null;
   smtpError: string | null;
@@ -258,6 +267,7 @@ export const api = {
   removeImportedClientConfig: () => invoke<void>("remove_imported_client_config"),
   getThreadLabels: (accountId: string, threadId: string) =>
     invoke<string[]>("get_thread_labels", { accountId, threadId }),
+  discoverMailServers: (email: string) => invoke<DiscoveredServers | null>("discover_mail_servers", { email }),
   testImapAccount: (request: ImapAccountRequest) => invoke<ImapTestResult>("test_imap_account", { request }),
   addImapAccount: (request: ImapAccountRequest) => invoke<Account>("add_imap_account", { request }),
   getImapAccountSettings: (accountId: string) =>

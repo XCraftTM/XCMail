@@ -118,6 +118,18 @@ pub struct ImapTestResult {
     pub folders: FolderRoles,
 }
 
+/// Mail servers found for an address's domain (DNS SRV/MX, common names).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiscoveredServers {
+    pub imap: Option<ServerConfig>,
+    pub smtp: Option<ServerConfig>,
+    /// A known provider (preset id) recognized by its MX record; use its preset.
+    pub provider: Option<String>,
+    /// Where the result comes from, for the dialog ("MX-Eintrag: kweb01.de").
+    pub source: String,
+}
+
 /// Sync position of one IMAP folder.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImapFolderState {

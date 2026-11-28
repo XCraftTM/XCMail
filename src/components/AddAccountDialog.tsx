@@ -27,7 +27,7 @@ import {
   Open16Regular,
 } from "@fluentui/react-icons";
 import { Account, api, ImapAccountRequest, ImapTestResult, ServerConfig } from "../api/tauri";
-import { guessServers, OTHER_PROVIDER, PROVIDERS, providerForEmail, type ProviderPreset } from "../accounts/providers";
+import { OTHER_PROVIDER, PROVIDERS, providerForEmail, type ProviderPreset } from "../accounts/providers";
 import { errorText } from "./Notifications";
 
 interface Props {
@@ -101,6 +101,9 @@ export function AddAccountDialog({ open, onClose, onAdded, onConnectGoogle, edit
   const [serversTouched, setServersTouched] = useState(false);
   const [advanced, setAdvanced] = useState(false);
   const [busy, setBusy] = useState<"test" | "add" | null>(null);
+  // The preset came from the address (or from DNS), not from a tile the user picked.
+  const [autoPreset, setAutoPreset] = useState(false);
+  const [discovery, setDiscovery] = useState<{ searching: boolean; text: string; ok: boolean } | null>(null);
   const [result, setResult] = useState<ImapTestResult | null>(null);
   const [error, setError] = useState("");
 
@@ -109,6 +112,8 @@ export function AddAccountDialog({ open, onClose, onAdded, onConnectGoogle, edit
     if (!open) return;
     setResult(null);
     setError("");
+    setDiscovery(null);
+    setAutoPreset(false);
     setPassword("");
     setShowPassword(false);
     setBusy(null);
@@ -152,6 +157,8 @@ export function AddAccountDialog({ open, onClose, onAdded, onConnectGoogle, edit
 
   const choose = (p: ProviderPreset) => {
     applyPreset(p);
+    setAutoPreset(false);
+    setDiscovery(null);
     setStep("form");
   };
 
@@ -165,14 +172,55 @@ export function AddAccountDialog({ open, onClose, onAdded, onConnectGoogle, edit
     const detected = providerForEmail(value);
     if (detected && detected.id !== preset.id) {
       applyPreset(detected);
-    } else if (!detected && preset.id === OTHER_PROVIDER.id) {
-      const guess = guessServers(value);
-      if (guess) {
-        setImap(guess.imap);
-        setSmtp(guess.smtp);
-      }
+      setAutoPreset(true);
+      setDiscovery(null);
+    } else if (!detected && autoPreset && preset.id !== OTHER_PROVIDER.id) {
+      // The address no longer belongs to the detected provider: look its servers up again.
+      applyPreset(OTHER_PROVIDER);
     }
   };
+
+  // "Anderer Anbieter": look up the domain's mail servers (SRV / MX records, common names)
+  // shortly after the user stops typing.
+  const domain = email.trim().toLowerCase().split("@")[1] ?? "";
+  useEffect(() => {
+    if (!open || step !== "form" || editAccount || serversTouched || preset.id !== OTHER_PROVIDER.id) return;
+    if (!domain.includes(".") || providerForEmail(email)) return;
+    let cancelled = false;
+    const timer = window.setTimeout(async () => {
+      setDiscovery({ searching: true, text: `Suche die Server von ${domain}…`, ok: true });
+      try {
+        const found = await api.discoverMailServers(email);
+        if (cancelled) return;
+        if (!found) {
+          setAdvanced(true);
+          setDiscovery({ searching: false, ok: false, text: `Für ${domain} wurden keine Server gefunden. Bitte unten eintragen (steht meist in der Hilfe deines Anbieters).` });
+          return;
+        }
+        const provider = found.provider ? PROVIDERS.find((p) => p.id === found.provider) : undefined;
+        if (provider) {
+          applyPreset(provider);
+          setAutoPreset(true);
+          setDiscovery({ searching: false, ok: true, text: `${domain} läuft über ${provider.name} (${found.source}).` });
+          return;
+        }
+        if (found.imap) setImap(found.imap);
+        if (found.smtp) setSmtp(found.smtp);
+        setAdvanced(true);
+        const missing = !found.imap ? " Den Posteingangsserver bitte ergänzen." : !found.smtp ? " Den Postausgangsserver bitte ergänzen." : "";
+        setDiscovery({ searching: false, ok: !missing, text: `Server gefunden über ${found.source}.${missing}` });
+      } catch (e) {
+        if (!cancelled) {
+          setAdvanced(true);
+          setDiscovery({ searching: false, ok: false, text: `Server konnten nicht gesucht werden: ${errorText(e)}` });
+        }
+      }
+    }, 700);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [domain, open, step, editAccount?.id, serversTouched, preset.id]);
 
   const request = (): ImapAccountRequest => ({
     email: email.trim(),
@@ -295,6 +343,12 @@ export function AddAccountDialog({ open, onClose, onAdded, onConnectGoogle, edit
                         autoFocus={!editAccount}
                       />
                     </Field>
+                    {discovery && (
+                      <div className={`xc-discovery ${discovery.ok ? "" : "warn"}`} role="status">
+                        {discovery.searching && <Spinner size="extra-tiny" />}
+                        <Text size={200}>{discovery.text}</Text>
+                      </div>
+                    )}
                     <Field label="Dein Name" hint="So sehen Empfänger dich als Absender.">
                       <Input value={name} onChange={(_, d) => setName(d.value)} placeholder="Erika Mustermann" />
                     </Field>

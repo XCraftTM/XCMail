@@ -49,6 +49,8 @@ socket2 = "0.6"
 async-imap = { version = "0.12", default-features = false, features = ["runtime-tokio"] }
 mail-parser = { version = "1.0", features = ["full_encoding"] }
 futures = "0.3"
+# Finding the mail servers of a domain (SRV and MX records) for "Anderer Anbieter"
+hickory-resolver = "0.26"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [

@@ -2,6 +2,7 @@
 
 pub mod actions;
 pub mod connect;
+pub mod discover;
 pub mod folders;
 pub mod parse;
 pub mod smtp;

@@ -1485,3 +1485,13 @@ body,
   gap: 8px;
   flex-wrap: wrap;
 }
+.xc-discovery {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: -6px;
+  color: var(--colorPaletteGreenForeground1);
+}
+.xc-discovery.warn {
+  color: var(--colorPaletteMarigoldForeground1);
+}
