@@ -1,6 +1,6 @@
 [package]
 name = "xcmail"
-version = "0.3.0"
+version = "0.4.0"
 description = "XCMail - Native Windows 11 Gmail, Calendar & Contacts Client"
 authors = ["XCMail"]
 edition = "2021"
