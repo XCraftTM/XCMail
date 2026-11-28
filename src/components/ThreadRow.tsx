@@ -9,7 +9,9 @@ import {
   Star20Filled,
   Star20Regular,
 } from "@fluentui/react-icons";
-import { Account, formatRelativeDate, MailThreadSummary } from "../api/tauri";
+import { Account, MailThreadSummary } from "../api/tauri";
+import { useLang } from "../i18n";
+import { formatMailDate, formatMailDateLong, mailText } from "../i18n/messages/mail";
 import { SenderAvatar } from "./SenderAvatar";
 
 interface Props {
@@ -44,13 +46,15 @@ export const ThreadRow = memo(function ThreadRow({
   onToggleUnread,
   onToggleStar,
 }: Props) {
+  const txt = mailText.use();
+  const lang = useLang();
   return (
     <div
       className={`thread-row ${isSelected ? "selected" : ""} ${t.isUnread ? "unread" : ""}`}
       data-thread-key={`${t.accountId}:${t.threadId}`}
       role="option"
       aria-selected={isSelected}
-      aria-label={`${t.isUnread ? "Ungelesen, " : ""}${t.fromName}: ${t.subject}, ${formatRelativeDate(t.latestDateUnixMs)}`}
+      aria-label={`${t.isUnread ? txt.unreadPrefix : ""}${t.fromName}: ${t.subject}, ${formatMailDate(t.latestDateUnixMs, lang)}`}
       tabIndex={tabbable ? 0 : -1}
       onKeyDown={(e) => {
         if (e.target !== e.currentTarget) return;
@@ -101,13 +105,13 @@ export const ThreadRow = memo(function ThreadRow({
             className="thread-row-time"
             size={200}
             style={{ opacity: 0.65, flexShrink: 0 }}
-            title={new Date(t.latestDateUnixMs).toLocaleString("de-DE", { dateStyle: "full", timeStyle: "short" })}
+            title={formatMailDateLong(t.latestDateUnixMs, lang)}
           >
-            {formatRelativeDate(t.latestDateUnixMs)}
+            {formatMailDate(t.latestDateUnixMs, lang)}
           </Text>
 
           <div className="thread-row-actions">
-            <Tooltip content="Archivieren" relationship="label">
+            <Tooltip content={txt.archive} relationship="label">
               <Button
                 appearance="subtle"
                 size="small"
@@ -118,7 +122,7 @@ export const ThreadRow = memo(function ThreadRow({
                 }}
               />
             </Tooltip>
-            <Tooltip content={t.isUnread ? "Als gelesen markieren" : "Als ungelesen markieren"} relationship="label">
+            <Tooltip content={t.isUnread ? txt.markRead : txt.markUnread} relationship="label">
               <Button
                 appearance="subtle"
                 size="small"
@@ -126,7 +130,7 @@ export const ThreadRow = memo(function ThreadRow({
                 onClick={(e) => onToggleUnread(e, t)}
               />
             </Tooltip>
-            <Tooltip content="Löschen" relationship="label">
+            <Tooltip content={txt.delete} relationship="label">
               <Button
                 appearance="subtle"
                 size="small"
@@ -152,7 +156,7 @@ export const ThreadRow = memo(function ThreadRow({
           <button
             type="button"
             tabIndex={-1}
-            aria-label={t.isStarred ? "Stern entfernen" : "Mit Stern markieren"}
+            aria-label={t.isStarred ? txt.removeStar : txt.addStar}
             aria-pressed={t.isStarred}
             onClick={(e) => onToggleStar(e, t)}
             style={{
@@ -164,7 +168,7 @@ export const ThreadRow = memo(function ThreadRow({
               display: "flex",
               flexShrink: 0,
             }}
-            title={t.isStarred ? "Stern entfernen (S)" : "Mit Stern markieren (S)"}
+            title={t.isStarred ? txt.removeStarWithKey : txt.addStarWithKey}
           >
             {t.isStarred ? <Star20Filled /> : <Star20Regular />}
           </button>

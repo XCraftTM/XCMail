@@ -1,5 +1,6 @@
 //! Opening an authenticated IMAP session: TCP, TLS (implicit or STARTTLS), login.
 
+use crate::i18n::{is_en, tr};
 use crate::models::{ServerConfig, TlsMode};
 use std::fmt;
 use std::pin::Pin;
@@ -82,6 +83,17 @@ pub enum ConnectError {
 
 impl fmt::Display for ConnectError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if is_en() {
+            return match self {
+                ConnectError::Unreachable(e) => write!(f, "Server not reachable: {e}"),
+                ConnectError::Tls(e) => write!(f, "Encrypted connection failed: {e}"),
+                ConnectError::Auth(e) => write!(
+                    f,
+                    "Sign-in rejected. Check the username and password; some providers (Google, iCloud, Yahoo) require an app password. ({e})"
+                ),
+                ConnectError::Protocol(e) => write!(f, "IMAP error: {e}"),
+            };
+        }
         match self {
             ConnectError::Unreachable(e) => write!(f, "Server nicht erreichbar: {e}"),
             ConnectError::Tls(e) => write!(f, "Verschlüsselte Verbindung fehlgeschlagen: {e}"),
@@ -132,7 +144,7 @@ async fn login(stream: ImapStream, username: &str, password: &str, read_greeting
     }
     tokio::time::timeout(CONNECT_TIMEOUT, client.login(username, password))
         .await
-        .map_err(|_| ConnectError::Unreachable("Zeitüberschreitung bei der Anmeldung".into()))?
+        .map_err(|_| ConnectError::Unreachable(tr("Zeitüberschreitung bei der Anmeldung", "Sign-in timed out")))?
         .map_err(|(e, _)| match e {
             async_imap::error::Error::No(msg) | async_imap::error::Error::Bad(msg) => ConnectError::Auth(msg),
             other => ConnectError::Protocol(other.to_string()),
@@ -145,16 +157,28 @@ where
 {
     match tokio::time::timeout(CONNECT_TIMEOUT, client.read_response()).await {
         Ok(Ok(Some(_))) => Ok(()),
-        Ok(Ok(None)) => Err(ConnectError::Protocol("Server hat die Verbindung sofort geschlossen".into())),
+        Ok(Ok(None)) => Err(ConnectError::Protocol(tr(
+            "Server hat die Verbindung sofort geschlossen",
+            "The server closed the connection immediately",
+        ))),
         Ok(Err(e)) => Err(ConnectError::Protocol(e.to_string())),
-        Err(_) => Err(ConnectError::Unreachable("keine Begrüßung vom Server (falscher Port?)".into())),
+        Err(_) => Err(ConnectError::Unreachable(tr(
+            "keine Begrüßung vom Server (falscher Port?)",
+            "no greeting from the server (wrong port?)",
+        ))),
     }
 }
 
 async fn connect_tcp(host: &str, port: u16) -> Result<TcpStream, ConnectError> {
     let tcp = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect((host, port)))
         .await
-        .map_err(|_| ConnectError::Unreachable(format!("{host}:{port} antwortet nicht")))?
+        .map_err(|_| {
+            ConnectError::Unreachable(if is_en() {
+                format!("{host}:{port} isn't responding")
+            } else {
+                format!("{host}:{port} antwortet nicht")
+            })
+        })?
         .map_err(|e| ConnectError::Unreachable(format!("{host}:{port}: {e}")))?;
     // Notices a dead connection (sleep, network change) instead of hanging.
     let keepalive = socket2::TcpKeepalive::new()
@@ -169,7 +193,7 @@ async fn tls_wrap(host: &str, tcp: TcpStream) -> Result<ImapStream, ConnectError
     let name = rustls::pki_types::ServerName::try_from(host.to_string()).map_err(|e| ConnectError::Tls(e.to_string()))?;
     let stream = tokio::time::timeout(CONNECT_TIMEOUT, connector.connect(name, tcp))
         .await
-        .map_err(|_| ConnectError::Tls("Zeitüberschreitung beim TLS-Handshake".into()))?
+        .map_err(|_| ConnectError::Tls(tr("Zeitüberschreitung beim TLS-Handshake", "TLS handshake timed out")))?
         .map_err(|e| ConnectError::Tls(e.to_string()))?;
     Ok(ImapStream::Tls(Box::new(stream)))
 }

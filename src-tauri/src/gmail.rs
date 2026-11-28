@@ -1,3 +1,4 @@
+use crate::i18n::tr;
 use crate::html_sanitize::{decode_basic_entities, html_to_plain_text};
 use crate::models::{ComposeRequest, MailAttachment, MailMessage};
 use crate::oauth::GoogleAuth;
@@ -96,7 +97,7 @@ impl GmailClient {
             return Ok(None);
         }
         if !resp.status().is_success() {
-            return Err(format!("Gmail Fehler ({})", resp.status()));
+            return Err(http_error("Gmail Fehler", "Gmail error", resp.status()));
         }
         let json: Value = resp.json().await.map_err(|e| e.to_string())?;
         Ok(Some(parse_message(account_id, &json)))
@@ -125,7 +126,7 @@ impl GmailClient {
                 return Ok((start_history_id.to_string(), vec![], vec![], vec![], true));
             }
             if !resp.status().is_success() {
-                return Err(format!("Gmail History Fehler ({})", resp.status()));
+                return Err(http_error("Gmail History Fehler", "Gmail history error", resp.status()));
             }
             let json: Value = resp.json().await.map_err(|e| e.to_string())?;
             if let Some(hid) = json["historyId"].as_str() {
@@ -188,7 +189,7 @@ impl GmailClient {
             .await
             .map_err(|e| e.to_string())?;
         if !resp.status().is_success() {
-            return Err(format!("Label-Änderung fehlgeschlagen ({})", resp.status()));
+            return Err(http_error("Label-Änderung fehlgeschlagen", "Changing labels failed", resp.status()));
         }
         Ok(())
     }
@@ -204,7 +205,7 @@ impl GmailClient {
             .await
             .map_err(|e| e.to_string())?;
         if !resp.status().is_success() {
-            return Err(format!("Löschen fehlgeschlagen ({})", resp.status()));
+            return Err(http_error("Löschen fehlgeschlagen", "Deleting failed", resp.status()));
         }
         Ok(())
     }
@@ -235,7 +236,7 @@ impl GmailClient {
             .await?;
         let raw = json["raw"]
             .as_str()
-            .ok_or_else(|| "Gmail hat keinen Quelltext geliefert.".to_string())?;
+            .ok_or_else(|| tr("Gmail hat keinen Quelltext geliefert.", "Gmail didn't return the message source."))?;
         decode_base64url(raw)
     }
 
@@ -256,7 +257,7 @@ impl GmailClient {
         if !resp.status().is_success() {
             let status = resp.status();
             let text = resp.text().await.unwrap_or_default();
-            return Err(format!("Senden fehlgeschlagen ({status}): {text}"));
+            return Err(format!("{} ({status}): {text}", tr("Senden fehlgeschlagen", "Sending failed")));
         }
         let json: Value = resp.json().await.map_err(|e| e.to_string())?;
         Ok(json["id"].as_str().unwrap_or("").to_string())
@@ -280,7 +281,7 @@ impl GmailClient {
         if !resp.status().is_success() {
             let status = resp.status();
             let text = resp.text().await.unwrap_or_default();
-            return Err(format!("Entwurf speichern fehlgeschlagen ({status}): {text}"));
+            return Err(format!("{} ({status}): {text}", tr("Entwurf speichern fehlgeschlagen", "Saving the draft failed")));
         }
         let json: Value = resp.json().await.map_err(|e| e.to_string())?;
         Ok(json["message"]["id"].as_str().unwrap_or("").to_string())
@@ -296,7 +297,10 @@ impl GmailClient {
         raw: Vec<u8>,
     ) -> Result<reqwest::Response, String> {
         if raw.len() as u64 > MAX_UPLOAD_BYTES {
-            return Err("Die Nachricht ist zu groß (Gmail erlaubt höchstens 35 MiB inklusive Anhängen).".to_string());
+            return Err(tr(
+                "Die Nachricht ist zu groß (Gmail erlaubt höchstens 35 MiB inklusive Anhängen).",
+                "The message is too large (Gmail allows at most 35 MiB including attachments).",
+            ));
         }
         let size = raw.len() as u64;
         let (content_type, body) = multipart_related_body(metadata, raw);
@@ -338,7 +342,7 @@ impl GmailClient {
             return Ok(None);
         }
         if !resp.status().is_success() {
-            return Err(format!("Gmail Fehler ({})", resp.status()));
+            return Err(http_error("Gmail Fehler", "Gmail error", resp.status()));
         }
         let json: Value = resp.json().await.map_err(|e| e.to_string())?;
         Ok(Some(
@@ -440,7 +444,7 @@ impl GmailClient {
             .await
             .map_err(|e| e.to_string())?;
         if !resp.status().is_success() {
-            return Err(format!("Label-Änderung fehlgeschlagen ({})", resp.status()));
+            return Err(http_error("Label-Änderung fehlgeschlagen", "Changing labels failed", resp.status()));
         }
         Ok(())
     }
@@ -456,7 +460,7 @@ impl GmailClient {
             .await
             .map_err(|e| e.to_string())?;
         if !resp.status().is_success() {
-            return Err(format!("Löschen fehlgeschlagen ({})", resp.status()));
+            return Err(http_error("Löschen fehlgeschlagen", "Deleting failed", resp.status()));
         }
         Ok(())
     }
@@ -472,7 +476,7 @@ impl GmailClient {
             .await
             .map_err(|e| e.to_string())?;
         if !resp.status().is_success() {
-            return Err(format!("Wiederherstellen fehlgeschlagen ({})", resp.status()));
+            return Err(http_error("Wiederherstellen fehlgeschlagen", "Restoring failed", resp.status()));
         }
         Ok(())
     }
@@ -487,10 +491,23 @@ impl GmailClient {
             .await
             .map_err(|e| e.to_string())?;
         if !resp.status().is_success() {
-            return Err(format!("Gmail API Fehler ({})", resp.status()));
+            return Err(http_error("Gmail API Fehler", "Gmail API error", resp.status()));
         }
         resp.json().await.map_err(|e| e.to_string())
     }
+}
+
+/// "<text> (<HTTP status>)" for a failed Google API request.
+fn http_error(de: &str, en: &str, status: reqwest::StatusCode) -> String {
+    format!("{} ({status})", tr(de, en))
+}
+
+fn invalid_sender(e: &impl std::fmt::Display) -> String {
+    format!("{}: {e}", tr("Ungültiger Absender", "Invalid sender"))
+}
+
+fn attachment_unreadable(e: &std::io::Error) -> String {
+    format!("{}: {e}", tr("Anhang konnte nicht gelesen werden", "Couldn't read the attachment"))
 }
 
 /// Builds the message on the blocking pool: attachments are read from disk (up to 25 MiB).
@@ -498,21 +515,21 @@ async fn build_mime_blocking(from_email: &str, from_name: &str, req: ComposeRequ
     let (from_email, from_name) = (from_email.to_string(), from_name.to_string());
     tokio::task::spawn_blocking(move || build_mime_raw(&from_email, &from_name, &req))
         .await
-        .map_err(|e| format!("Nachricht konnte nicht erstellt werden: {e}"))?
+        .map_err(|e| format!("{}: {e}", tr("Nachricht konnte nicht erstellt werden", "Couldn't create the message")))?
 }
 
 /// Builds the complete RFC 822 message (raw bytes, not base64).
 pub fn build_mime_raw(from_email: &str, from_name: &str, req: &ComposeRequest) -> Result<Vec<u8>, String> {
     if req.subject.contains('\r') || req.subject.contains('\n') {
-        return Err("Betreff darf keine Zeilenumbrüche enthalten.".to_string());
+        return Err(tr("Betreff darf keine Zeilenumbrüche enthalten.", "The subject can't contain line breaks."));
     }
 
     let from_mb: Mailbox = if from_name.is_empty() {
-        from_email.parse().map_err(|e| format!("Ungültiger Absender: {e}"))?
+        from_email.parse().map_err(|e| invalid_sender(&e))?
     } else {
         format!("\"{}\" <{}>", from_name.replace('"', ""), from_email)
             .parse()
-            .map_err(|e| format!("Ungültiger Absender: {e}"))?
+            .map_err(|e| invalid_sender(&e))?
     };
 
     // keep_bcc: lettre drops the Bcc header by default (it only goes into the SMTP envelope).
@@ -521,21 +538,24 @@ pub fn build_mime_raw(from_email: &str, from_name: &str, req: &ComposeRequest) -
     let mut builder = Message::builder().keep_bcc().from(from_mb).subject(req.subject.trim());
 
     let mut has_recipient = false;
-    for mb in parse_address_list(&req.to, "Ungültige Empfängeradresse")? {
+    for mb in parse_address_list(&req.to, &tr("Ungültige Empfängeradresse", "Invalid recipient address"))? {
         builder = builder.to(mb);
         has_recipient = true;
     }
-    for mb in parse_address_list(req.cc.as_deref().unwrap_or(""), "Ungültige CC-Adresse")? {
+    for mb in parse_address_list(req.cc.as_deref().unwrap_or(""), &tr("Ungültige CC-Adresse", "Invalid Cc address"))? {
         builder = builder.cc(mb);
         has_recipient = true;
     }
-    for mb in parse_address_list(req.bcc.as_deref().unwrap_or(""), "Ungültige BCC-Adresse")? {
+    for mb in parse_address_list(req.bcc.as_deref().unwrap_or(""), &tr("Ungültige BCC-Adresse", "Invalid Bcc address"))? {
         builder = builder.bcc(mb);
         has_recipient = true;
     }
 
     if !has_recipient {
-        return Err("Bitte mindestens einen gültigen Empfänger angeben.".to_string());
+        return Err(tr(
+            "Bitte mindestens einen gültigen Empfänger angeben.",
+            "Please enter at least one valid recipient.",
+        ));
     }
 
     if let Some(ref reply_to) = req.in_reply_to {
@@ -573,7 +593,7 @@ pub fn build_mime_raw(from_email: &str, from_name: &str, req: &ComposeRequest) -
         let mut related = MultiPart::related().multipart(alt);
         for img in inline_images {
             let ct = lettre::message::header::ContentType::parse(&img.content_type)
-                .map_err(|e| format!("Ungültiger Bildtyp {}: {e}", img.content_type))?;
+                .map_err(|e| format!("{} {}: {e}", tr("Ungültiger Bildtyp", "Invalid image type"), img.content_type))?;
             related = related.singlepart(Attachment::new_inline_with_name(img.content_id, img.file_name).body(img.bytes, ct));
         }
         related
@@ -586,16 +606,19 @@ pub fn build_mime_raw(from_email: &str, from_name: &str, req: &ComposeRequest) -
         let mut total: u64 = 0;
         for p in &req.attachment_paths {
             let path = Path::new(p);
-            let meta = fs::metadata(path).map_err(|e| format!("Anhang konnte nicht gelesen werden: {e}"))?;
+            let meta = fs::metadata(path).map_err(|e| attachment_unreadable(&e))?;
             if !meta.is_file() {
-                return Err(format!("Anhang ist keine Datei: {p}"));
+                return Err(format!("{}: {p}", tr("Anhang ist keine Datei", "Attachment is not a file")));
             }
             // Check the size before reading, so a huge file is never loaded into memory.
             total += meta.len();
             if total > MAX_ATTACHMENT_BYTES {
-                return Err("Anhänge dürfen insgesamt maximal 25 MiB groß sein.".to_string());
+                return Err(tr(
+                    "Anhänge dürfen insgesamt maximal 25 MiB groß sein.",
+                    "Attachments can be at most 25 MiB in total.",
+                ));
             }
-            let bytes = fs::read(path).map_err(|e| format!("Anhang konnte nicht gelesen werden: {e}"))?;
+            let bytes = fs::read(path).map_err(|e| attachment_unreadable(&e))?;
             let file_name = path
                 .file_name()
                 .and_then(|n| n.to_str())
@@ -612,20 +635,20 @@ pub fn build_mime_raw(from_email: &str, from_name: &str, req: &ComposeRequest) -
 
 /// SMTP envelope of a message: the sender and every To, Cc and Bcc recipient.
 pub fn smtp_envelope(from_email: &str, req: &ComposeRequest) -> Result<lettre::address::Envelope, String> {
-    let from: lettre::Address = from_email.parse().map_err(|e| format!("Ungültiger Absender: {e}"))?;
+    let from: lettre::Address = from_email.parse().map_err(|e| invalid_sender(&e))?;
     let mut to = Vec::new();
     for (field, label) in [
-        (req.to.as_str(), "Ungültige Empfängeradresse"),
-        (req.cc.as_deref().unwrap_or(""), "Ungültige CC-Adresse"),
-        (req.bcc.as_deref().unwrap_or(""), "Ungültige BCC-Adresse"),
+        (req.to.as_str(), tr("Ungültige Empfängeradresse", "Invalid recipient address")),
+        (req.cc.as_deref().unwrap_or(""), tr("Ungültige CC-Adresse", "Invalid Cc address")),
+        (req.bcc.as_deref().unwrap_or(""), tr("Ungültige BCC-Adresse", "Invalid Bcc address")),
     ] {
-        for mb in parse_address_list(field, label)? {
+        for mb in parse_address_list(field, &label)? {
             if !to.contains(&mb.email) {
                 to.push(mb.email);
             }
         }
     }
-    lettre::address::Envelope::new(Some(from), to).map_err(|e| format!("Empfänger: {e}"))
+    lettre::address::Envelope::new(Some(from), to).map_err(|e| format!("{}: {e}", tr("Empfänger", "Recipients")))
 }
 
 /// The message as recipients get it over SMTP: without the Bcc header (including folded
@@ -745,11 +768,11 @@ fn parse_message(account_id: &str, json: &Value) -> MailMessage {
             .to_string()
     };
 
-    let from_raw = header("From", "Unbekannter Absender");
+    let from_raw = header("From", &tr("Unbekannter Absender", "Unknown sender"));
     let (from_name, from_email) = parse_from_header(&from_raw);
     let to_raw = header("To", "");
     let cc_raw = header("Cc", "");
-    let subject = header("Subject", "(Kein Betreff)");
+    let subject = header("Subject", &tr("(Kein Betreff)", "(No subject)"));
     let msg_id_hdr = header("Message-ID", "");
 
     let date_unix_ms = json["internalDate"]

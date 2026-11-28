@@ -14,7 +14,8 @@ import {
   Option,
   Textarea,
 } from "@fluentui/react-components";
-import { CODE_LANGUAGES } from "../compose/snippets";
+import { codeLanguages } from "../compose/snippets";
+import { composeText } from "../i18n/messages/compose";
 
 const LAST_LANG_KEY = "xcmail.codeLanguage.v1";
 
@@ -28,6 +29,8 @@ export function CodeBlockDialog({
   onInsert: (code: string, language: string) => void;
   onClose: () => void;
 }) {
+  const t = composeText.use();
+  const languages = codeLanguages();
   const [code, setCode] = useState(initialCode);
   const [language, setLanguage] = useState(() => {
     try {
@@ -36,7 +39,7 @@ export function CodeBlockDialog({
       return "";
     }
   });
-  const label = CODE_LANGUAGES.find(([id]) => id === language)?.[1] ?? language;
+  const label = languages.find(([id]) => id === language)?.[1] ?? language;
 
   const submit = () => {
     try {
@@ -49,22 +52,22 @@ export function CodeBlockDialog({
     <Dialog open onOpenChange={(_, d) => !d.open && onClose()}>
       <DialogSurface style={{ maxWidth: 720, width: "90vw" }}>
         <DialogBody>
-          <DialogTitle>Code-Block einfügen</DialogTitle>
+          <DialogTitle>{t.codeTitle}</DialogTitle>
           <DialogContent style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-            <Field label="Sprache (für die Syntax-Hervorhebung)">
+            <Field label={t.codeLanguage}>
               <Dropdown
                 value={label}
                 selectedOptions={[language]}
                 onOptionSelect={(_, d) => setLanguage(d.optionValue ?? "")}
               >
-                {CODE_LANGUAGES.map(([id, name]) => (
+                {languages.map(([id, name]) => (
                   <Option key={id || "none"} value={id}>
                     {name}
                   </Option>
                 ))}
               </Dropdown>
             </Field>
-            <Field label="Code">
+            <Field label={t.codeLabel}>
               <Textarea
                 value={code}
                 onChange={(_, d) => setCode(d.value)}
@@ -88,9 +91,9 @@ export function CodeBlockDialog({
             </Field>
           </DialogContent>
           <DialogActions>
-            <Button onClick={onClose}>Abbrechen</Button>
+            <Button onClick={onClose}>{t.cancel}</Button>
             <Button appearance="primary" disabled={!code.trim()} onClick={submit}>
-              Einfügen
+              {t.insert}
             </Button>
           </DialogActions>
         </DialogBody>
@@ -111,6 +114,7 @@ export function LinkDialog({
   onInsert: (text: string, url: string, asButton: boolean) => void;
   onClose: () => void;
 }) {
+  const t = composeText.use();
   const looksLikeUrl = /^(https?:\/\/|mailto:)/i.test(initialText.trim());
   const [text, setText] = useState(looksLikeUrl ? "" : initialText);
   const [url, setUrl] = useState(looksLikeUrl ? initialText.trim() : "https://");
@@ -121,24 +125,24 @@ export function LinkDialog({
     <Dialog open onOpenChange={(_, d) => !d.open && onClose()}>
       <DialogSurface style={{ maxWidth: 480 }}>
         <DialogBody>
-          <DialogTitle>{asButton ? "Button einfügen" : "Link einfügen"}</DialogTitle>
+          <DialogTitle>{asButton ? t.buttonTitle : t.linkTitle}</DialogTitle>
           <DialogContent style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-            <Field label="Text">
-              <Input value={text} onChange={(_, d) => setText(d.value)} placeholder="z. B. Zum Angebot" autoFocus={!looksLikeUrl} />
+            <Field label={t.linkText}>
+              <Input value={text} onChange={(_, d) => setText(d.value)} placeholder={t.linkTextPlaceholder} autoFocus={!looksLikeUrl} />
             </Field>
             <Field
-              label="Adresse"
+              label={t.linkAddress}
               validationState={url.trim() && url !== "https://" && !validUrl ? "error" : "none"}
-              validationMessage={url.trim() && url !== "https://" && !validUrl ? "Bitte eine http(s)- oder mailto-Adresse angeben." : undefined}
+              validationMessage={url.trim() && url !== "https://" && !validUrl ? t.linkInvalid : undefined}
             >
               <Input value={url} onChange={(_, d) => setUrl(d.value)} />
             </Field>
-            <Checkbox label="Als Button darstellen" checked={asButton} onChange={(_, d) => setAsButton(Boolean(d.checked))} />
+            <Checkbox label={t.linkAsButton} checked={asButton} onChange={(_, d) => setAsButton(Boolean(d.checked))} />
           </DialogContent>
           <DialogActions>
-            <Button onClick={onClose}>Abbrechen</Button>
+            <Button onClick={onClose}>{t.cancel}</Button>
             <Button appearance="primary" disabled={!validUrl} onClick={() => onInsert(text, url.trim(), asButton)}>
-              Einfügen
+              {t.insert}
             </Button>
           </DialogActions>
         </DialogBody>

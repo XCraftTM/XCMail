@@ -11,6 +11,7 @@
 //! server through async-imap (`watch_password_account`).
 
 use crate::db::Database;
+use crate::i18n::tr;
 use crate::models::AccountKind;
 use crate::oauth::GoogleAuth;
 use base64::engine::general_purpose::STANDARD;
@@ -113,7 +114,7 @@ pub fn spawn_supervisor(
         let tls = match tls_connector() {
             Ok(t) => t,
             Err(e) => {
-                eprintln!("IMAP IDLE deaktiviert: {e}");
+                eprintln!("IMAP IDLE disabled: {e}");
                 return;
             }
         };
@@ -297,11 +298,11 @@ async fn run_password_session(
         tokio::task::spawn_blocking(move || db.get_imap_config(&id))
             .await
             .map_err(|e| SessionError::new(e.to_string()))??
-            .ok_or_else(|| SessionError::new("Server-Einstellungen fehlen"))?
+            .ok_or_else(|| SessionError::new(tr("Server-Einstellungen fehlen", "Server settings missing")))?
     };
     let password = auth
         .load_password(account_id)?
-        .ok_or_else(|| SessionError { auth_failed: true, ..SessionError::new("Passwort fehlt") })?;
+        .ok_or_else(|| SessionError { auth_failed: true, ..SessionError::new(tr("Passwort fehlt", "Password missing")) })?;
 
     let mut session = crate::imap::connect::open(&config.imap, &config.username, &password)
         .await
@@ -318,10 +319,13 @@ async fn run_password_session(
         let _ = session.logout().await;
         return Err(SessionError {
             unsupported: true,
-            ..SessionError::new("Der Server unterstützt keine Sofort-Zustellung (IDLE); es wird regelmäßig abgefragt.")
+            ..SessionError::new(tr(
+                "Der Server unterstützt keine Sofort-Zustellung (IDLE); es wird regelmäßig abgefragt.",
+                "The server doesn't support instant delivery (IDLE); mail is checked regularly instead.",
+            ))
         });
     }
-    session.select("INBOX").await.map_err(|e| SessionError::new(format!("Posteingang: {e}")))?;
+    session.select("INBOX").await.map_err(|e| SessionError::new(format!("{}: {e}", tr("Posteingang", "Inbox"))))?;
 
     hub.set(account_id, IdleState::Live, None);
     if catch_up {
@@ -416,8 +420,10 @@ impl Connection {
     async fn open(tls: &TlsConnector) -> Result<Self, String> {
         let tcp = tokio::time::timeout(RESPONSE_TIMEOUT, TcpStream::connect((IMAP_HOST, IMAP_PORT)))
             .await
-            .map_err(|_| "Zeitüberschreitung beim Verbinden mit imap.gmail.com".to_string())?
-            .map_err(|e| format!("Verbindung zu imap.gmail.com fehlgeschlagen: {e}"))?;
+            .map_err(|_| tr("Zeitüberschreitung beim Verbinden mit imap.gmail.com", "Timed out connecting to imap.gmail.com"))?
+            .map_err(|e| {
+                format!("{}: {e}", tr("Verbindung zu imap.gmail.com fehlgeschlagen", "Connection to imap.gmail.com failed"))
+            })?;
         // TCP keepalive notices a dead connection (sleep, Wi-Fi switch) within ~2 minutes
         // instead of waiting for the next IDLE renewal.
         let keepalive = socket2::TcpKeepalive::new()
@@ -428,13 +434,13 @@ impl Connection {
         let server_name = rustls::pki_types::ServerName::try_from(IMAP_HOST).map_err(|e| e.to_string())?;
         let stream = tokio::time::timeout(RESPONSE_TIMEOUT, tls.connect(server_name, tcp))
             .await
-            .map_err(|_| "Zeitüberschreitung beim TLS-Handshake".to_string())?
-            .map_err(|e| format!("TLS-Handshake fehlgeschlagen: {e}"))?;
+            .map_err(|_| tr("Zeitüberschreitung beim TLS-Handshake", "TLS handshake timed out"))?
+            .map_err(|e| format!("{}: {e}", tr("TLS-Handshake fehlgeschlagen", "TLS handshake failed")))?;
         let (r, w) = tokio::io::split(stream);
         let mut conn = Self { reader: BufReader::new(r), writer: w, next_tag: 1, line_buf: Vec::new() };
         let greeting = conn.read_line(RESPONSE_TIMEOUT).await?;
         if !greeting.starts_with("* OK") {
-            return Err(format!("Unerwartete IMAP-Begrüßung: {}", greeting.trim_end()));
+            return Err(format!("{}: {}", tr("Unerwartete IMAP-Begrüßung", "Unexpected IMAP greeting"), greeting.trim_end()));
         }
         Ok(conn)
     }
@@ -442,10 +448,10 @@ impl Connection {
     async fn read_line(&mut self, timeout: Duration) -> Result<String, String> {
         let n = tokio::time::timeout(timeout, self.reader.read_until(b'\n', &mut self.line_buf))
             .await
-            .map_err(|_| "Zeitüberschreitung beim Warten auf imap.gmail.com".to_string())?
-            .map_err(|e| format!("IMAP-Verbindung unterbrochen: {e}"))?;
+            .map_err(|_| tr("Zeitüberschreitung beim Warten auf imap.gmail.com", "Timed out waiting for imap.gmail.com"))?
+            .map_err(|e| connection_lost(&e))?;
         if n == 0 {
-            return Err("IMAP-Verbindung vom Server geschlossen".to_string());
+            return Err(tr("IMAP-Verbindung vom Server geschlossen", "IMAP connection closed by the server"));
         }
         let line = String::from_utf8_lossy(&self.line_buf).into_owned();
         self.line_buf.clear();
@@ -456,8 +462,8 @@ impl Connection {
         self.writer
             .write_all(data.as_bytes())
             .await
-            .map_err(|e| format!("IMAP-Verbindung unterbrochen: {e}"))?;
-        self.writer.flush().await.map_err(|e| format!("IMAP-Verbindung unterbrochen: {e}"))
+            .map_err(|e| connection_lost(&e))?;
+        self.writer.flush().await.map_err(|e| connection_lost(&e))
     }
 
     fn tag(&mut self) -> String {
@@ -503,7 +509,7 @@ impl Connection {
                 return if rest.starts_with("OK") {
                     Ok(())
                 } else {
-                    Err(format!("Gmail hat die IMAP-Anmeldung abgelehnt: {}", rest.trim_end()))
+                    Err(format!("{}: {}", tr("Gmail hat die IMAP-Anmeldung abgelehnt", "Gmail rejected the IMAP sign-in"), rest.trim_end()))
                 };
             }
         }
@@ -520,7 +526,7 @@ impl Connection {
                 break;
             }
             if line.starts_with(&format!("{tag} ")) {
-                return Err(format!("IDLE abgelehnt: {}", line.trim_end()));
+                return Err(format!("{}: {}", tr("IDLE abgelehnt", "IDLE rejected"), line.trim_end()));
             }
         }
 
@@ -564,6 +570,10 @@ impl Connection {
         self.read_tagged(&tag, "IDLE").await?;
         Ok(if changed { IdleOutcome::Changed } else { IdleOutcome::Quiet })
     }
+}
+
+fn connection_lost(e: &std::io::Error) -> String {
+    format!("{}: {e}", tr("IMAP-Verbindung unterbrochen", "IMAP connection lost"))
 }
 
 /// "* 23 EXISTS" (new message) or "* 5 EXPUNGE" (message left the inbox).

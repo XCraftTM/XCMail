@@ -27,7 +27,16 @@ import {
   Open16Regular,
 } from "@fluentui/react-icons";
 import { Account, api, ImapAccountRequest, ImapTestResult, ServerConfig } from "../api/tauri";
-import { OTHER_PROVIDER, PROVIDERS, providerForEmail, type ProviderPreset } from "../accounts/providers";
+import {
+  getOtherProvider,
+  getProviders,
+  OTHER_PROVIDER_ID,
+  presetById,
+  providerForEmail,
+  type ProviderPreset,
+} from "../accounts/providers";
+import { useLang } from "../i18n";
+import { addAccountText } from "../i18n/messages/settings";
 import { errorText } from "./Notifications";
 
 interface Props {
@@ -54,19 +63,20 @@ function ServerFields({
   value: ServerConfig;
   onChange: (next: ServerConfig) => void;
 }) {
+  const t = addAccountText.use();
   return (
     <div className="xc-server-fields">
-      <Field label={`${label}: Server`} style={{ flex: 1, minWidth: 0 }}>
+      <Field label={t.server(label)} style={{ flex: 1, minWidth: 0 }}>
         <Input value={value.host} onChange={(_, d) => onChange({ ...value, host: d.value })} placeholder="imap.example.com" />
       </Field>
-      <Field label="Port" style={{ width: 88 }}>
+      <Field label={t.port} style={{ width: 88 }}>
         <Input
           type="number"
           value={String(value.port)}
           onChange={(_, d) => onChange({ ...value, port: Number(d.value) || 0 })}
         />
       </Field>
-      <Field label="Verschlüsselung" style={{ width: 150 }}>
+      <Field label={t.encryption} style={{ width: 150 }}>
         <Select
           value={value.security}
           onChange={(_, d) => {
@@ -88,16 +98,21 @@ function ServerFields({
 }
 
 export function AddAccountDialog({ open, onClose, onAdded, onConnectGoogle, editAccount }: Props) {
+  const t = addAccountText.use();
+  const lang = useLang();
   const [step, setStep] = useState<Step>("choose");
-  const [preset, setPreset] = useState<ProviderPreset>(OTHER_PROVIDER);
+  // Stored by id, so the preset's texts follow the app language.
+  const [presetId, setPresetId] = useState<string>(OTHER_PROVIDER_ID);
+  const preset = presetById(presetId, lang);
+  const setPreset = (p: ProviderPreset) => setPresetId(p.id);
   const [email, setEmail] = useState("");
   const [name, setName] = useState("");
   const [password, setPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
   const [username, setUsername] = useState("");
   const [usernameTouched, setUsernameTouched] = useState(false);
-  const [imap, setImap] = useState<ServerConfig>(OTHER_PROVIDER.imap);
-  const [smtp, setSmtp] = useState<ServerConfig>(OTHER_PROVIDER.smtp);
+  const [imap, setImap] = useState<ServerConfig>(() => getOtherProvider().imap);
+  const [smtp, setSmtp] = useState<ServerConfig>(() => getOtherProvider().smtp);
   const [serversTouched, setServersTouched] = useState(false);
   const [advanced, setAdvanced] = useState(false);
   const [busy, setBusy] = useState<"test" | "add" | null>(null);
@@ -130,7 +145,7 @@ export function AddAccountDialog({ open, onClose, onAdded, onConnectGoogle, edit
           setUsername(cfg.username);
           setImap(cfg.imap);
           setSmtp(cfg.smtp);
-          setPreset(PROVIDERS.find((p) => p.id === cfg.provider) ?? OTHER_PROVIDER);
+          setPreset(presetById(cfg.provider));
           setAdvanced(!cfg.provider);
         })
         .catch(() => {});
@@ -142,7 +157,7 @@ export function AddAccountDialog({ open, onClose, onAdded, onConnectGoogle, edit
       setUsernameTouched(false);
       setServersTouched(false);
       setAdvanced(false);
-      setPreset(OTHER_PROVIDER);
+      setPresetId(OTHER_PROVIDER_ID);
     }
   }, [open, editAccount?.id]);
 
@@ -151,7 +166,7 @@ export function AddAccountDialog({ open, onClose, onAdded, onConnectGoogle, edit
     setImap(p.imap);
     setSmtp(p.smtp);
     setServersTouched(false);
-    setAdvanced(p.id === OTHER_PROVIDER.id);
+    setAdvanced(p.id === OTHER_PROVIDER_ID);
     setResult(null);
   };
 
@@ -174,9 +189,9 @@ export function AddAccountDialog({ open, onClose, onAdded, onConnectGoogle, edit
       applyPreset(detected);
       setAutoPreset(true);
       setDiscovery(null);
-    } else if (!detected && autoPreset && preset.id !== OTHER_PROVIDER.id) {
+    } else if (!detected && autoPreset && preset.id !== OTHER_PROVIDER_ID) {
       // The address no longer belongs to the detected provider: look its servers up again.
-      applyPreset(OTHER_PROVIDER);
+      applyPreset(getOtherProvider());
     }
   };
 
@@ -184,35 +199,36 @@ export function AddAccountDialog({ open, onClose, onAdded, onConnectGoogle, edit
   // shortly after the user stops typing.
   const domain = email.trim().toLowerCase().split("@")[1] ?? "";
   useEffect(() => {
-    if (!open || step !== "form" || editAccount || serversTouched || preset.id !== OTHER_PROVIDER.id) return;
+    if (!open || step !== "form" || editAccount || serversTouched || preset.id !== OTHER_PROVIDER_ID) return;
     if (!domain.includes(".") || providerForEmail(email)) return;
     let cancelled = false;
     const timer = window.setTimeout(async () => {
-      setDiscovery({ searching: true, text: `Suche die Server von ${domain}…`, ok: true });
+      const tx = addAccountText.get();
+      setDiscovery({ searching: true, text: tx.searchingServers(domain), ok: true });
       try {
         const found = await api.discoverMailServers(email);
         if (cancelled) return;
         if (!found) {
           setAdvanced(true);
-          setDiscovery({ searching: false, ok: false, text: `Für ${domain} wurden keine Server gefunden. Bitte unten eintragen (steht meist in der Hilfe deines Anbieters).` });
+          setDiscovery({ searching: false, ok: false, text: tx.noServersFound(domain) });
           return;
         }
-        const provider = found.provider ? PROVIDERS.find((p) => p.id === found.provider) : undefined;
+        const provider = found.provider ? getProviders().find((p) => p.id === found.provider) : undefined;
         if (provider) {
           applyPreset(provider);
           setAutoPreset(true);
-          setDiscovery({ searching: false, ok: true, text: `${domain} läuft über ${provider.name} (${found.source}).` });
+          setDiscovery({ searching: false, ok: true, text: tx.hostedBy(domain, provider.name, found.source) });
           return;
         }
         if (found.imap) setImap(found.imap);
         if (found.smtp) setSmtp(found.smtp);
         setAdvanced(true);
-        const missing = !found.imap ? " Den Posteingangsserver bitte ergänzen." : !found.smtp ? " Den Postausgangsserver bitte ergänzen." : "";
-        setDiscovery({ searching: false, ok: !missing, text: `Server gefunden über ${found.source}.${missing}` });
+        const missing = !found.imap ? tx.addIncomingServer : !found.smtp ? tx.addOutgoingServer : "";
+        setDiscovery({ searching: false, ok: !missing, text: tx.serversFound(found.source, missing) });
       } catch (e) {
         if (!cancelled) {
           setAdvanced(true);
-          setDiscovery({ searching: false, ok: false, text: `Server konnten nicht gesucht werden: ${errorText(e)}` });
+          setDiscovery({ searching: false, ok: false, text: tx.discoveryFailed(errorText(e)) });
         }
       }
     }, 700);
@@ -229,7 +245,7 @@ export function AddAccountDialog({ open, onClose, onAdded, onConnectGoogle, edit
     password: preset.stripSpacesFromPassword ? password.replace(/\s+/g, "") : password,
     imap: { ...imap, host: imap.host.trim() },
     smtp: { ...smtp, host: smtp.host.trim() },
-    provider: preset.id === OTHER_PROVIDER.id ? null : preset.id,
+    provider: preset.id === OTHER_PROVIDER_ID ? null : preset.id,
     serverSavesSent: preset.serverSavesSent ?? false,
   });
 
@@ -263,15 +279,15 @@ export function AddAccountDialog({ open, onClose, onAdded, onConnectGoogle, edit
     }
   };
 
-  const tiles = useMemo(() => [...PROVIDERS.filter((p) => p.id !== "gmail"), OTHER_PROVIDER], []);
-  const gmailPreset = PROVIDERS.find((p) => p.id === "gmail")!;
+  const tiles = useMemo(() => [...getProviders(lang).filter((p) => p.id !== "gmail"), getOtherProvider(lang)], [lang]);
+  const gmailPreset = getProviders(lang).find((p) => p.id === "gmail")!;
   const testOk = result && !result.imapError && !result.smtpError;
 
   return (
     <Dialog open={open} onOpenChange={(_, d) => !d.open && busy === null && onClose()}>
       <DialogSurface className="xc-add-account">
         <DialogBody>
-          <DialogTitle>{editAccount ? `Konto bearbeiten: ${editAccount.email}` : "Konto hinzufügen"}</DialogTitle>
+          <DialogTitle>{editAccount ? t.editTitle(editAccount.email) : t.addTitle}</DialogTitle>
           <DialogContent>
             {step === "choose" && (
               <div className="xc-provider-choose">
@@ -284,14 +300,14 @@ export function AddAccountDialog({ open, onClose, onAdded, onConnectGoogle, edit
                   data-id={GOOGLE_TILE}
                 >
                   <strong>Google</strong>
-                  <span>Gmail, Kalender und Kontakte · Anmeldung über Google (empfohlen)</span>
+                  <span>{t.googleTileDesc}</span>
                 </button>
                 <button className="xc-provider-tile" onClick={() => choose(gmailPreset)}>
-                  <strong>Google mit App-Passwort</strong>
-                  <span>Nur E-Mail, ohne Google-Anmeldung im Browser</span>
+                  <strong>{t.appPasswordTile}</strong>
+                  <span>{t.appPasswordTileDesc}</span>
                 </button>
                 <Text weight="semibold" className="xc-provider-heading">
-                  Andere Anbieter
+                  {t.otherProviders}
                 </Text>
                 <div className="xc-provider-grid">
                   {tiles.map((p) => (
@@ -308,7 +324,7 @@ export function AddAccountDialog({ open, onClose, onAdded, onConnectGoogle, edit
                 {preset.unsupported ? (
                   <MessageBar intent="warning">
                     <MessageBarBody>
-                      <MessageBarTitle>{preset.name} geht noch nicht</MessageBarTitle>
+                      <MessageBarTitle>{t.notSupportedYet(preset.name)}</MessageBarTitle>
                       {preset.unsupported}
                     </MessageBarBody>
                   </MessageBar>
@@ -332,13 +348,13 @@ export function AddAccountDialog({ open, onClose, onAdded, onConnectGoogle, edit
                       </div>
                     )}
 
-                    <Field label="E-Mail-Adresse" required>
+                    <Field label={t.email} required>
                       <Input
                         type="email"
                         value={email}
                         disabled={!!editAccount}
                         onChange={(_, d) => onEmailChange(d.value)}
-                        placeholder="name@example.de"
+                        placeholder={t.emailPlaceholder}
                         contentBefore={<Mail20Regular />}
                         autoFocus={!editAccount}
                       />
@@ -349,13 +365,13 @@ export function AddAccountDialog({ open, onClose, onAdded, onConnectGoogle, edit
                         <Text size={200}>{discovery.text}</Text>
                       </div>
                     )}
-                    <Field label="Dein Name" hint="So sehen Empfänger dich als Absender.">
-                      <Input value={name} onChange={(_, d) => setName(d.value)} placeholder="Erika Mustermann" />
+                    <Field label={t.yourName} hint={t.yourNameHint}>
+                      <Input value={name} onChange={(_, d) => setName(d.value)} placeholder={t.namePlaceholder} />
                     </Field>
                     <Field
-                      label={preset.guide?.required && /App|app/.test(preset.guide.title) ? "App-Passwort" : "Passwort"}
+                      label={preset.guide?.required && /App|app/.test(preset.guide.title) ? t.appPassword : t.password}
                       required
-                      hint={editAccount ? "Zum Speichern das Passwort erneut eingeben." : undefined}
+                      hint={editAccount ? t.reenterPassword : undefined}
                     >
                       <Input
                         type={showPassword ? "text" : "password"}
@@ -367,7 +383,7 @@ export function AddAccountDialog({ open, onClose, onAdded, onConnectGoogle, edit
                             appearance="transparent"
                             size="small"
                             icon={showPassword ? <EyeOff20Regular /> : <Eye20Regular />}
-                            aria-label={showPassword ? "Passwort verbergen" : "Passwort anzeigen"}
+                            aria-label={showPassword ? t.hidePassword : t.showPassword}
                             onClick={() => setShowPassword((v) => !v)}
                           />
                         }
@@ -380,11 +396,11 @@ export function AddAccountDialog({ open, onClose, onAdded, onConnectGoogle, edit
                       onClick={() => setAdvanced((v) => !v)}
                       style={{ alignSelf: "flex-start", paddingLeft: 0 }}
                     >
-                      Servereinstellungen {preset.id !== OTHER_PROVIDER.id ? `(${preset.name})` : ""}
+                      {t.serverSettings} {preset.id !== OTHER_PROVIDER_ID ? `(${preset.name})` : ""}
                     </Button>
                     {advanced && (
                       <div className="xc-advanced">
-                        <Field label="Benutzername" hint="Meist die E-Mail-Adresse.">
+                        <Field label={t.username} hint={t.usernameHint}>
                           <Input
                             value={username}
                             onChange={(_, d) => {
@@ -394,7 +410,7 @@ export function AddAccountDialog({ open, onClose, onAdded, onConnectGoogle, edit
                           />
                         </Field>
                         <ServerFields
-                          label="Posteingang (IMAP)"
+                          label={t.incoming}
                           value={imap}
                           onChange={(v) => {
                             setImap(v);
@@ -402,7 +418,7 @@ export function AddAccountDialog({ open, onClose, onAdded, onConnectGoogle, edit
                           }}
                         />
                         <ServerFields
-                          label="Postausgang (SMTP)"
+                          label={t.outgoing}
                           value={smtp}
                           onChange={(v) => {
                             setSmtp(v);
@@ -415,16 +431,16 @@ export function AddAccountDialog({ open, onClose, onAdded, onConnectGoogle, edit
                     {result && (
                       <MessageBar intent={testOk ? "success" : "error"}>
                         <MessageBarBody>
-                          <MessageBarTitle>{testOk ? "Verbindung klappt" : "Verbindung fehlgeschlagen"}</MessageBarTitle>
+                          <MessageBarTitle>{testOk ? t.connectionOk : t.connectionFailed}</MessageBarTitle>
                           {testOk ? (
                             <>
-                              Posteingang und Postausgang akzeptieren die Anmeldung.
-                              {result.folders.sent ? "" : " Einen Gesendet-Ordner legt XCMail bei Bedarf an."}
+                              {t.bothAccept}
+                              {result.folders.sent ? "" : t.sentFolderNote}
                             </>
                           ) : (
                             <>
-                              {result.imapError && <div>Posteingang: {result.imapError}</div>}
-                              {result.smtpError && <div>Postausgang: {result.smtpError}</div>}
+                              {result.imapError && <div>{t.incomingError(result.imapError)}</div>}
+                              {result.smtpError && <div>{t.outgoingError(result.smtpError)}</div>}
                             </>
                           )}
                         </MessageBarBody>
@@ -436,8 +452,7 @@ export function AddAccountDialog({ open, onClose, onAdded, onConnectGoogle, edit
                       </MessageBar>
                     )}
                     <Text size={200} className="xc-setting-desc">
-                      Das Passwort wird verschlüsselt nur auf diesem PC gespeichert und nur an die Server deines
-                      Anbieters gesendet.
+                      {t.passwordNote}
                     </Text>
                   </>
                 )}
@@ -447,19 +462,19 @@ export function AddAccountDialog({ open, onClose, onAdded, onConnectGoogle, edit
           <DialogActions>
             {step === "form" && !editAccount && (
               <Button icon={<ArrowLeft20Regular />} onClick={() => setStep("choose")} disabled={busy !== null} style={{ marginRight: "auto" }}>
-                Zurück
+                {t.back}
               </Button>
             )}
             <Button onClick={onClose} disabled={busy !== null}>
-              Abbrechen
+              {t.cancel}
             </Button>
             {step === "form" && !preset.unsupported && (
               <>
                 <Button onClick={test} disabled={!formReady || busy !== null}>
-                  {busy === "test" ? <Spinner size="tiny" label="Teste…" /> : "Verbindung testen"}
+                  {busy === "test" ? <Spinner size="tiny" label={t.testing} /> : t.testConnection}
                 </Button>
                 <Button appearance="primary" onClick={add} disabled={!formReady || busy !== null}>
-                  {busy === "add" ? <Spinner size="tiny" label="Verbinde…" /> : editAccount ? "Speichern" : "Konto hinzufügen"}
+                  {busy === "add" ? <Spinner size="tiny" label={t.connecting} /> : editAccount ? t.save : t.addAccount}
                 </Button>
               </>
             )}

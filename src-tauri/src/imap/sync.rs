@@ -5,6 +5,7 @@
 use super::connect::{self, ImapSession};
 use super::folders::{self, ServerFolder};
 use super::parse::parse_message;
+use super::step_err;
 use crate::db::Database;
 use crate::models::{Account, FolderRoles, ImapAccountConfig, ImapFolderState, MailMessage};
 use async_imap::types::{Fetch, Flag, NameAttribute};
@@ -38,7 +39,7 @@ where
     let db = db.clone();
     tokio::task::spawn_blocking(move || f(&db))
         .await
-        .map_err(|e| format!("Datenbank-Task fehlgeschlagen: {e}"))?
+        .map_err(step_err("Datenbank-Task fehlgeschlagen", "Database task failed"))?
 }
 
 /// Connects, syncs all role folders of the account and logs out.
@@ -46,7 +47,12 @@ pub async fn sync_account(database: &Arc<Database>, account: &Account, password:
     let account_id = account.id.clone();
     let mut config = db(database, move |d| d.get_imap_config(&account_id))
         .await?
-        .ok_or_else(|| "Für dieses Konto fehlen die Server-Einstellungen.".to_string())?;
+        .ok_or_else(|| {
+            crate::i18n::tr(
+                "Für dieses Konto fehlen die Server-Einstellungen.",
+                "The server settings for this account are missing.",
+            )
+        })?;
     let mut session = connect::open(&config.imap, &config.username, password).await?;
     let result = sync_with_session(&mut session, database, &account.id, &mut config).await;
     let _ = session.logout().await;
@@ -124,10 +130,10 @@ pub async fn list_folders(session: &mut ImapSession) -> Result<(Vec<ServerFolder
     let names: Vec<_> = session
         .list(Some(""), Some("*"))
         .await
-        .map_err(|e| format!("Ordnerliste: {e}"))?
+        .map_err(step_err("Ordnerliste", "Folder list"))?
         .try_collect()
         .await
-        .map_err(|e| format!("Ordnerliste: {e}"))?;
+        .map_err(step_err("Ordnerliste", "Folder list"))?;
     let delimiter = names.iter().find_map(|n| n.delimiter().map(str::to_string));
     let list = names
         .iter()
@@ -187,7 +193,7 @@ async fn sync_folder(
     } else {
         session.select(folder).await
     }
-    .map_err(|e| format!("Ordner öffnen: {e}"))?;
+    .map_err(step_err("Ordner öffnen", "Opening folder"))?;
     let validity = mailbox.uid_validity.unwrap_or(0);
     let server_modseq = mailbox.highest_modseq.unwrap_or(0);
 
@@ -214,7 +220,7 @@ async fn sync_folder(
             session
                 .uid_search("ALL")
                 .await
-                .map_err(|e| format!("Suche: {e}"))?
+                .map_err(step_err("Suche", "Search"))?
                 .into_iter()
                 .collect()
         };
@@ -232,7 +238,7 @@ async fn sync_folder(
             let mut found: Vec<u32> = session
                 .uid_search(format!("UID {}:*", last_uid + 1))
                 .await
-                .map_err(|e| format!("Suche: {e}"))?
+                .map_err(step_err("Suche", "Search"))?
                 .into_iter()
                 // "n:*" also matches the highest UID when nothing is above n.
                 .filter(|uid| *uid > last_uid)
@@ -266,10 +272,10 @@ async fn sync_folder(
                 let fetches: Vec<Fetch> = session
                     .uid_fetch(format!("{min}:{max}"), query)
                     .await
-                    .map_err(|e| format!("Flags: {e}"))?
+                    .map_err(step_err("Flags", "Flags"))?
                     .try_collect()
                     .await
-                    .map_err(|e| format!("Flags: {e}"))?;
+                    .map_err(step_err("Flags", "Flags"))?;
                 let known: HashSet<u32> = local.iter().map(|(_, _, uid)| *uid).collect();
                 let updates: Vec<(String, Vec<String>)> = fetches
                     .iter()
@@ -292,7 +298,7 @@ async fn sync_folder(
             let on_server: HashSet<u32> = session
                 .uid_search(format!("UID {min}:{max}"))
                 .await
-                .map_err(|e| format!("Abgleich: {e}"))?
+                .map_err(step_err("Abgleich", "Reconciling"))?
                 .into_iter()
                 .collect();
             let gone: Vec<String> = local
@@ -334,10 +340,10 @@ async fn fetch_and_store(
         let fetches: Vec<Fetch> = session
             .uid_fetch(&set, FULL_FETCH)
             .await
-            .map_err(|e| format!("Nachrichten laden: {e}"))?
+            .map_err(step_err("Nachrichten laden", "Loading messages"))?
             .try_collect()
             .await
-            .map_err(|e| format!("Nachrichten laden: {e}"))?;
+            .map_err(step_err("Nachrichten laden", "Loading messages"))?;
         let mut batch = Vec::new();
         for f in &fetches {
             let (Some(uid), Some(body)) = (f.uid, f.body()) else { continue };

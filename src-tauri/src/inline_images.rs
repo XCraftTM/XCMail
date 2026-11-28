@@ -70,7 +70,10 @@ pub fn extract_inline_images(html: &str) -> Result<(String, Vec<InlineImagePart>
             None => {
                 total += bytes.len();
                 if total > MAX_INLINE_IMAGES_BYTES {
-                    error = Some("Eingebettete Bilder dürfen zusammen höchstens 25 MiB groß sein.".to_string());
+                    error = Some(crate::i18n::tr(
+                        "Eingebettete Bilder dürfen zusammen höchstens 25 MiB groß sein.",
+                        "Embedded images can be at most 25 MiB in total.",
+                    ));
                     return whole;
                 }
                 let n = parts.len() + 1;

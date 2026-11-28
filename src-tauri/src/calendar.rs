@@ -1,3 +1,4 @@
+use crate::i18n::tr;
 use crate::models::{CalendarEvent, CalendarInfo, EventAttendee, UpsertEventRequest};
 use crate::oauth::GoogleAuth;
 use chrono::{DateTime, NaiveDate, TimeZone, Utc};
@@ -36,15 +37,28 @@ impl CalendarClient {
                 if status.as_u16() == 403 {
                     match classify_forbidden(&body) {
                         ForbiddenKind::MissingScope => {
-                            return Err("SCOPE_UPGRADE_REQUIRED: Bitte verbinde dein Google-Konto einmal neu, um Zugriff auf alle deine Kalender freizugeben.".to_string());
+                            return Err(format!(
+                                "SCOPE_UPGRADE_REQUIRED: {}",
+                                tr(
+                                    "Bitte verbinde dein Google-Konto einmal neu, um Zugriff auf alle deine Kalender freizugeben.",
+                                    "Please reconnect your Google account once to allow access to all your calendars.",
+                                )
+                            ));
                         }
                         ForbiddenKind::RateLimited => {
-                            return Err("Kalender: Google-Limit erreicht, bitte später erneut versuchen (403)".to_string());
+                            return Err(tr(
+                                "Kalender: Google-Limit erreicht, bitte später erneut versuchen (403)",
+                                "Calendar: Google limit reached, please try again later (403)",
+                            ));
                         }
                         ForbiddenKind::Other => {}
                     }
                 }
-                return Err(format!("CalendarList Fehler ({status}): {}", body.chars().take(180).collect::<String>()));
+                return Err(format!(
+                    "{} ({status}): {}",
+                    tr("CalendarList Fehler", "CalendarList error"),
+                    body.chars().take(180).collect::<String>()
+                ));
             }
 
             let json: Value = resp.json().await.map_err(|e| e.to_string())?;
@@ -118,7 +132,11 @@ impl CalendarClient {
             if !resp.status().is_success() {
                 let status = resp.status();
                 let body = resp.text().await.unwrap_or_default();
-                return Err(format!("Calendar API Fehler ({status}): {}", body.chars().take(180).collect::<String>()));
+                return Err(format!(
+                    "{} ({status}): {}",
+                    tr("Calendar API Fehler", "Calendar API error"),
+                    body.chars().take(180).collect::<String>()
+                ));
             }
             let json: Value = resp.json().await.map_err(|e| e.to_string())?;
 
@@ -160,7 +178,7 @@ impl CalendarClient {
             .await
             .map_err(|e| e.to_string())?;
         if !resp.status().is_success() {
-            return Err(format!("Termin konnte nicht geladen werden ({})", resp.status()));
+            return Err(format!("{} ({})", tr("Termin konnte nicht geladen werden", "Couldn't load the event"), resp.status()));
         }
         resp.json().await.map_err(|e| e.to_string())
     }
@@ -259,12 +277,13 @@ impl CalendarClient {
             let status = resp.status();
             let text = resp.text().await.unwrap_or_default();
             return Err(format!(
-                "Termin speichern fehlgeschlagen ({status}): {}",
+                "{} ({status}): {}",
+                tr("Termin speichern fehlgeschlagen", "Saving the event failed"),
                 text.chars().take(180).collect::<String>()
             ));
         }
         let json: Value = resp.json().await.map_err(|e| e.to_string())?;
-        parse_event(&req.account_id, cal_id, &json).ok_or_else(|| "Ungültige Termin-Antwort".to_string())
+        parse_event(&req.account_id, cal_id, &json).ok_or_else(|| tr("Ungültige Termin-Antwort", "Invalid event response"))
     }
 
     pub async fn delete_event(&self, account_id: &str, calendar_id: &str, event_id: &str) -> Result<(), String> {
@@ -278,7 +297,7 @@ impl CalendarClient {
             .await
             .map_err(|e| e.to_string())?;
         if !resp.status().is_success() {
-            return Err(format!("Termin löschen fehlgeschlagen ({})", resp.status()));
+            return Err(format!("{} ({})", tr("Termin löschen fehlgeschlagen", "Deleting the event failed"), resp.status()));
         }
         Ok(())
     }
@@ -515,7 +534,7 @@ fn parse_event(account_id: &str, calendar_id: &str, item: &Value) -> Option<Cale
         id,
         account_id: account_id.to_string(),
         calendar_id: calendar_id.to_string(),
-        title: item["summary"].as_str().unwrap_or("(Ohne Titel)").to_string(),
+        title: item["summary"].as_str().map(str::to_string).unwrap_or_else(|| tr("(Ohne Titel)", "(No title)")),
         description: item["description"].as_str().unwrap_or("").to_string(),
         location: item["location"].as_str().unwrap_or("").to_string(),
         start_unix_ms: start_ms,

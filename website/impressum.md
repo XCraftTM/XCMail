@@ -1,22 +1,22 @@
 ---
-title: Impressum
+title: Legal Notice
 ---
 
-# Impressum
+# Legal Notice
 
-## Angaben gemäß § 5 DDG
+## Information according to § 5 DDG
 
 Erik Selesnev<br>
 Max-Peschel-Str. 27<br>
 86633 Neuburg an der Donau<br>
-Bayern, Deutschland
+Bavaria, Germany
 
-## Kontakt
+## Contact
 
-E-Mail: [erikselesnev31@gmail.com](mailto:erikselesnev31@gmail.com)
+Email: [erikselesnev31@gmail.com](mailto:erikselesnev31@gmail.com)
 
-## Hinweis
+## Note
 
-XCMail ist ein privates, nicht kommerzielles Projekt. Die App ist kostenlos und enthält keine Werbung.
+XCMail is a private, non-commercial project. The app is free of charge and contains no advertising.
 
-Für Inhalte externer Links übernehme ich keine Haftung. Für den Inhalt verlinkter Seiten sind ausschließlich deren Betreiber verantwortlich.
+I accept no liability for the content of external links. The operators of linked pages are solely responsible for their content.

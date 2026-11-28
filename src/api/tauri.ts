@@ -1,5 +1,25 @@
 import { invoke } from "@tauri-apps/api/core";
 import { ask, message } from "@tauri-apps/plugin-dialog";
+import { defineMessages } from "../i18n";
+
+const attachmentText = defineMessages({
+  de: {
+    dangerous: (name: string) =>
+      `„${name}" kann Programme auf deinem Computer ausführen. Öffne solche Anhänge nur, wenn du sie erwartet hast und dem Absender vertraust.`,
+    dangerousTitle: "Potenziell gefährlicher Anhang",
+    openAnyway: "Trotzdem öffnen",
+    cancel: "Abbrechen",
+    openFailed: "Anhang konnte nicht geöffnet werden",
+  },
+  en: {
+    dangerous: (name: string) =>
+      `“${name}” can run programs on your computer. Only open attachments like this if you expected them and trust the sender.`,
+    dangerousTitle: "Potentially dangerous attachment",
+    openAnyway: "Open anyway",
+    cancel: "Cancel",
+    openFailed: "Couldn't open the attachment",
+  },
+});
 
 export interface Account {
   id: string;
@@ -365,63 +385,21 @@ export async function openAttachmentSafely(att: MailAttachment): Promise<void> {
       const msg = String(e);
       if (!msg.startsWith(DANGEROUS_ATTACHMENT_PREFIX)) throw e;
       const name = msg.slice(DANGEROUS_ATTACHMENT_PREFIX.length);
-      const confirmed = await ask(
-        `„${name}" kann Programme auf deinem Computer ausführen. Öffne solche Anhänge nur, wenn du sie erwartet hast und dem Absender vertraust.`,
-        { title: "Potenziell gefährlicher Anhang", kind: "warning", okLabel: "Trotzdem öffnen", cancelLabel: "Abbrechen" }
-      );
+      const t = attachmentText.get();
+      const confirmed = await ask(t.dangerous(name), {
+        title: t.dangerousTitle,
+        kind: "warning",
+        okLabel: t.openAnyway,
+        cancelLabel: t.cancel,
+      });
       if (confirmed) {
         await api.downloadAndOpenAttachment(att.accountId, att.messageId, att.id, att.fileName, true);
       }
     }
   } catch (e) {
-    await message(String(e), { title: "Anhang konnte nicht geöffnet werden", kind: "error" });
+    await message(String(e), { title: attachmentText.get().openFailed, kind: "error" });
   }
 }
-
-export function formatRelativeDate(unixMs: number): string {
-  const d = new Date(unixMs);
-  const now = new Date();
-  const isToday = d.toDateString() === now.toDateString();
-  if (isToday) {
-    return d.toLocaleTimeString("de-DE", { hour: "2-digit", minute: "2-digit" });
-  }
-  const yesterday = new Date(now);
-  yesterday.setDate(now.getDate() - 1);
-  if (d.toDateString() === yesterday.toDateString()) {
-    return "Gestern";
-  }
-  if (d.getFullYear() === now.getFullYear()) {
-    return d.toLocaleDateString("de-DE", { day: "2-digit", month: "short" });
-  }
-  return d.toLocaleDateString("de-DE", { day: "2-digit", month: "2-digit", year: "numeric" });
-}
-
-/**
- * Group label for the thread list: Heute, Gestern, Diese Woche (calendar week, Monday
- * first), Letzte Woche, then one group per month ("Oktober", or "Oktober 2025" for
- * earlier years).
- */
-export function getDateGroup(unixMs: number): string {
-  const d = new Date(unixMs);
-  const now = new Date();
-  const startOfDay = (x: Date) => new Date(x.getFullYear(), x.getMonth(), x.getDate());
-  const today = startOfDay(now);
-  const day = startOfDay(d);
-  const daysAgo = Math.round((today.getTime() - day.getTime()) / 86_400_000);
-  if (daysAgo <= 0) return "Heute";
-  if (daysAgo === 1) return "Gestern";
-
-  const thisWeekStart = new Date(today);
-  thisWeekStart.setDate(today.getDate() - ((today.getDay() + 6) % 7)); // Monday
-  if (day >= thisWeekStart) return "Diese Woche";
-  const lastWeekStart = new Date(thisWeekStart);
-  lastWeekStart.setDate(thisWeekStart.getDate() - 7);
-  if (day >= lastWeekStart) return "Letzte Woche";
-
-  const month = d.toLocaleDateString("de-DE", { month: "long" });
-  return d.getFullYear() === now.getFullYear() ? month : `${month} ${d.getFullYear()}`;
-}
-
 export function formatFileSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;

@@ -1,65 +1,65 @@
-# Plan: Normale Mail-Konten (IMAP/SMTP) neben Google
+# Plan: Regular mail accounts (IMAP/SMTP) alongside Google
 
-**Ziel:** XCMail kann zusätzlich zu Google-Konten (OAuth, unverändert) beliebige Mail-Konten per IMAP/SMTP verbinden: GMX, WEB.DE, T-Online, iCloud, Yahoo, Posteo, mailbox.org, IONOS, eigene Server und auch Google per App-Passwort.
+**Goal:** In addition to Google accounts (OAuth, unchanged), XCMail can connect any mail account via IMAP/SMTP: GMX, WEB.DE, T-Online, iCloud, Yahoo, Posteo, mailbox.org, IONOS, custom servers, and also Google via app password.
 
-**Grundsatz:** Der Google-Kern bleibt, wie er ist. Gmail-Code wird nicht umgebaut, sondern nur an den Stellen, an denen ein Befehl auf ein Konto wirkt, um eine Weiche ergänzt: Google-Konto → bisheriger Code, IMAP-Konto → neuer Code.
+**Principle:** The Google core stays as it is. Gmail code is not restructured; instead, a switch is added only at the places where a command acts on an account: Google account → existing code, IMAP account → new code.
 
-## 1. Datenmodell (gemeinsame Datenbank, kein zweites Schema)
+## 1. Data model (shared database, no second schema)
 
-- `accounts` bekommt eine Spalte `kind` (`google` | `imap`). Bestehende Konten werden per Migration zu `google`.
-- Neue Tabelle `imap_accounts`: IMAP-Host/Port/Verschlüsselung, SMTP-Host/Port/Verschlüsselung, Benutzername, Anbieter-Preset, Ordner-Zuordnung (welcher Ordner ist Gesendet/Entwürfe/Papierkorb/Spam/Archiv).
-- Neue Tabelle `imap_folders`: je Ordner `UIDVALIDITY`, letzter UID, `HIGHESTMODSEQ` (für schnellen Abgleich).
-- Das **Passwort** liegt wie die Google-Tokens DPAPI-verschlüsselt im bestehenden Token-Speicher, nie in der Datenbank.
-- **Nachrichten** landen in den vorhandenen Tabellen `messages`/`message_labels`. Ordner werden auf die bekannten Label-IDs abgebildet: Posteingang → `INBOX`, Gesendet → `SENT`, Entwürfe → `DRAFT`, Papierkorb → `TRASH`, Spam → `SPAM`, eigene Ordner → `FOLDER:<Name>`. Die Flags `\Seen` und `\Flagged` werden zu `UNREAD` und `STARRED`.
-  - Nachrichten-ID: `<Ordner>/<UIDVALIDITY>/<UID>`.
-  - Thread-ID aus `References`/`In-Reply-To`/`Message-ID`, damit Antworten wie bei Gmail zu Unterhaltungen gruppiert werden, auch über Posteingang und Gesendet hinweg.
-- Dadurch funktionieren Liste, Suche (FTS5), Zähler, Lesen, Darstellung und Rückgängig ohne Änderung.
+- `accounts` gets a column `kind` (`google` | `imap`). Existing accounts are migrated to `google`.
+- New table `imap_accounts`: IMAP host/port/encryption, SMTP host/port/encryption, username, provider preset, folder mapping (which folder is Sent/Drafts/Trash/Spam/Archive).
+- New table `imap_folders`: per folder `UIDVALIDITY`, last UID, `HIGHESTMODSEQ` (for fast sync).
+- The **password** is stored DPAPI-encrypted in the existing token store, like the Google tokens, never in the database.
+- **Messages** go into the existing tables `messages`/`message_labels`. Folders are mapped to the known label IDs: Inbox → `INBOX`, Sent → `SENT`, Drafts → `DRAFT`, Trash → `TRASH`, Spam → `SPAM`, custom folders → `FOLDER:<name>`. The flags `\Seen` and `\Flagged` become `UNREAD` and `STARRED`.
+  - Message ID: `<folder>/<UIDVALIDITY>/<UID>`.
+  - Thread ID from `References`/`In-Reply-To`/`Message-ID`, so replies are grouped into conversations as in Gmail, also across Inbox and Sent.
+- As a result, list, search (FTS5), counters, reading, rendering and undo work without changes.
 
 ## 2. Backend (Rust)
 
-- **IMAP-Client:** `async-imap` (tokio) für den Abgleich. Die IDLE-Verbindung aus `imap_idle.rs` wird um Passwort-Anmeldung und beliebige Hosts erweitert, die Sofort-Zustellung gilt dann für alle Konten.
-- **MIME-Parser:** `mail-parser` für Betreff, Absender, Text, HTML, Anhänge und eingebettete Bilder.
-- **Abgleich pro Ordner:**
-  - Ersteinrichtung: die neuesten ~200 Nachrichten aus Posteingang und Gesendet; andere Ordner beim ersten Öffnen.
-  - Danach: neue UIDs holen, geänderte Flags (per CONDSTORE `CHANGEDSINCE`, sonst Flag-Abgleich der neuesten Nachrichten), gelöschte Nachrichten per UID-Abgleich entfernen.
-  - Bei geänderter `UIDVALIDITY` wird der Ordner neu geladen.
-- **Aktionen per Weiche:**
-  - gelesen/ungelesen, Stern → `UID STORE` (Flags)
-  - Archivieren, Verschieben, Papierkorb → `UID MOVE`, ersatzweise `COPY` + `EXPUNGE`
-  - Rückgängig → Zurückverschieben (die neue UID kommt per `COPYUID`/`MOVE`-Antwort)
-  - Anhänge, Original-Quelltext, `.eml` speichern → aus der lokal zwischengespeicherten Rohnachricht
-- **Senden:** gleicher MIME-Aufbau wie bisher (`lettre`), Versand per **SMTP** (TLS/STARTTLS), danach `APPEND` in den Gesendet-Ordner. Bei Gmail entfällt das, weil Gmail selbst ablegt.
-- **Entwürfe:** `APPEND` in den Entwürfe-Ordner.
-- **Verbindungstest** beim Hinzufügen: IMAP-Login, Ordnerliste, SMTP-Login, mit verständlichen Fehlermeldungen (falsches Passwort, App-Passwort nötig, Server nicht erreichbar).
+- **IMAP client:** `async-imap` (tokio) for syncing. The IDLE connection from `imap_idle.rs` is extended with password login and arbitrary hosts, so instant delivery then works for all accounts.
+- **MIME parser:** `mail-parser` for subject, sender, text, HTML, attachments and inline images.
+- **Sync per folder:**
+  - Initial setup: the newest ~200 messages from Inbox and Sent; other folders when first opened.
+  - Afterwards: fetch new UIDs, changed flags (via CONDSTORE `CHANGEDSINCE`, otherwise flag sync of the newest messages), remove deleted messages via UID comparison.
+  - If `UIDVALIDITY` changes, the folder is reloaded.
+- **Actions via the switch:**
+  - read/unread, star → `UID STORE` (flags)
+  - Archive, move, trash → `UID MOVE`, falling back to `COPY` + `EXPUNGE`
+  - Undo → move back (the new UID comes from the `COPYUID`/`MOVE` response)
+  - Attachments, raw source, save as `.eml` → from the locally cached raw message
+- **Sending:** same MIME construction as before (`lettre`), delivery via **SMTP** (TLS/STARTTLS), then `APPEND` to the Sent folder. Not needed for Gmail, because Gmail files sent mail itself.
+- **Drafts:** `APPEND` to the Drafts folder.
+- **Connection test** when adding an account: IMAP login, folder list, SMTP login, with understandable error messages (wrong password, app password required, server unreachable).
 
-## 3. Oberfläche
+## 3. User interface
 
-- **„Konto hinzufügen“-Dialog**: Auswahl Google (OAuth) oder Anbieter-Kachel bzw. „Anderer Anbieter“.
-  - Presets füllen die Server automatisch.
-  - Für Google, iCloud und Yahoo erklärt eine kurze Anleitung das App-Passwort, mit direktem Link (z. B. `myaccount.google.com/apppasswords`).
-  - „Erweitert“ zeigt die Server-Felder; „Verbindung testen“ prüft alles vor dem Speichern.
-- **Ordnerleiste**: IMAP-Konten zeigen Posteingang, Markiert, Gesendet, Entwürfe, Archiv, Spam, Papierkorb und eigene Ordner. Die Gmail-Kategorien (Allgemein, Werbung …) gibt es nur bei Google-Konten. Ziehen auf einen Ordner verschiebt, mit Rückgängig-Toast.
-- **Kalender und Kontakte**: zeigen nur Google-Konten (vorerst).
-- **Einstellungen → Konten**: Kontotyp-Badge, Server-Daten bearbeiten, Passwort ändern.
+- **“Add account” dialog**: choose Google (OAuth) or a provider tile or “Other provider”.
+  - Presets fill in the servers automatically.
+  - For Google, iCloud and Yahoo, a short guide explains the app password, with a direct link (e.g. `myaccount.google.com/apppasswords`).
+  - “Advanced” shows the server fields; “Test connection” checks everything before saving.
+- **Folder pane**: IMAP accounts show Inbox, Starred, Sent, Drafts, Archive, Spam, Trash and custom folders. The Gmail categories (Primary, Promotions …) exist only for Google accounts. Dragging onto a folder moves the message, with an undo toast.
+- **Calendar and contacts**: show only Google accounts (for now).
+- **Settings → Accounts**: account type badge, edit server data, change password.
 
-## 4. Website & Datenschutz
+## 4. Website & privacy policy
 
-- Datenschutzerklärung: IMAP/SMTP-Konten kommunizieren direkt mit dem Server des jeweiligen Anbieters. Das Passwort wird DPAPI-verschlüsselt nur lokal gespeichert.
-- Startseite: „Funktioniert mit Gmail und allen IMAP-Anbietern“.
+- Privacy policy: IMAP/SMTP accounts communicate directly with the respective provider's server. The password is stored DPAPI-encrypted, locally only.
+- Homepage: “Works with Gmail and all IMAP providers”.
 
-## 5. Bewusst später
+## 5. Deliberately later
 
-- Kalender/Kontakte für IMAP-Konten (CalDAV/CardDAV)
-- Outlook.com/Hotmail (nur mit Microsoft-OAuth möglich, kein Passwort-IMAP mehr)
+- Calendar/contacts for IMAP accounts (CalDAV/CardDAV)
+- Outlook.com/Hotmail (only possible with Microsoft OAuth, no more password IMAP)
 - POP3
 
-## Reihenfolge
+## Order
 
-1. Datenmodell + Migration, Kontotyp-Weiche (Gmail-Verhalten unverändert, Tests grün)
-2. IMAP-Abgleich + Lesen + Sofort-Zustellung für IMAP
-3. Aktionen (Flags, Verschieben, Papierkorb, Rückgängig) + Senden/Entwürfe per SMTP
-4. „Konto hinzufügen“-Dialog mit Presets, Anleitungen, Verbindungstest
-5. Ordnerleiste für IMAP, Einstellungen, Website/Datenschutz
-6. Test mit echten Konten (z. B. GMX und Google per App-Passwort), Release
+1. Data model + migration, account type switch (Gmail behavior unchanged, tests green)
+2. IMAP sync + reading + instant delivery for IMAP
+3. Actions (flags, move, trash, undo) + sending/drafts via SMTP
+4. “Add account” dialog with presets, guides, connection test
+5. Folder pane for IMAP, settings, website/privacy policy
+6. Test with real accounts (e.g. GMX and Google via app password), release
 
-Jede Stufe endet mit grünen Tests und einem Commit. Gmail-Konten werden in jeder Stufe gegengeprüft.
+Each stage ends with green tests and a commit. Gmail accounts are re-checked in every stage.

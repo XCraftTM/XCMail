@@ -10,6 +10,14 @@ use sha2::{Digest, Sha256};
 /// Characters of body text kept as the list snippet.
 const SNIPPET_CHARS: usize = 200;
 
+fn unknown_sender() -> String {
+    crate::i18n::tr("Unbekannter Absender", "Unknown sender")
+}
+
+fn no_subject() -> String {
+    crate::i18n::tr("(Kein Betreff)", "(No subject)")
+}
+
 /// Parses `raw`. `id` is the local message id (`<folder>/<uidvalidity>/<uid>`),
 /// `labels` the labels derived from folder role and flags, `internal_date_ms` the server's
 /// arrival time (used when the Date header is missing or broken).
@@ -28,12 +36,12 @@ pub fn parse_message(
             id: id.to_string(),
             thread_id: thread_id_for(None, None, None, id),
             account_id: account_id.to_string(),
-            from_raw: "Unbekannter Absender".into(),
-            from_name: "Unbekannter Absender".into(),
+            from_raw: unknown_sender(),
+            from_name: unknown_sender(),
             from_email: String::new(),
             to_raw: String::new(),
             cc_raw: String::new(),
-            subject: "(Kein Betreff)".into(),
+            subject: no_subject(),
             snippet: snippet_of(&text),
             body_text: text,
             body_html: String::new(),
@@ -58,7 +66,7 @@ pub fn parse_message(
             };
             (name, email, raw)
         }
-        None => ("Unbekannter Absender".into(), String::new(), "Unbekannter Absender".into()),
+        None => (unknown_sender(), String::new(), unknown_sender()),
     };
 
     let to_raw = msg.to().map(|l| format_address_list(&l)).unwrap_or_default();
@@ -67,8 +75,8 @@ pub fn parse_message(
         .subject()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or("(Kein Betreff)")
-        .to_string();
+        .map(str::to_string)
+        .unwrap_or_else(no_subject);
 
     let body_html = msg.body_html(0).map(|s| s.into_owned()).unwrap_or_default();
     let body_text = match msg.body_text(0) {

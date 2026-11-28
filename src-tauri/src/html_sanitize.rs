@@ -173,8 +173,9 @@ fn collapse_quoted_history(html: &str) -> String {
         // Only collapse if there is meaningful message content before the quoted block
         if idx > 24 {
             let (head, tail) = html.split_at(idx);
+            let title = crate::i18n::tr("Zitierten Text anzeigen", "Show quoted text");
             return format!(
-                r#"{head}<details class="xc-quoted"><summary class="xc-quote-btn" title="Zitierten Text anzeigen">•••</summary><div class="xc-quote-body">{tail}</div></details>"#
+                r#"{head}<details class="xc-quoted"><summary class="xc-quote-btn" title="{title}">•••</summary><div class="xc-quote-body">{tail}</div></details>"#
             );
         }
     }

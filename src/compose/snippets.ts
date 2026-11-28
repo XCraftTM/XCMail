@@ -2,6 +2,8 @@
 // for the current format; HTML output is inline-styled like rendered Markdown, so both
 // formats look the same in the recipient's mail client.
 import { ELEMENT_STYLES, markdownToEmailHtml, type ComposeFormat } from "./composeFormat";
+import { dateLocale } from "../i18n";
+import { composeText } from "../i18n/messages/compose";
 
 export type SourceFormat = Exclude<ComposeFormat, "rich">;
 export type ColumnAlign = "left" | "center" | "right";
@@ -54,8 +56,12 @@ export function tableToHtml({ rows, header, align }: TableData): string {
 
 // ---- Code ----------------------------------------------------------------------------------
 
-export const CODE_LANGUAGES: [string, string][] = [
-  ["", "Kein (nur Text)"],
+/** Code block languages as [highlight.js id, label]; the first entry ("none") follows the UI language. */
+export function codeLanguages(): [string, string][] {
+  return [["", composeText.get().codeLangNone], ...CODE_LANGUAGE_LIST];
+}
+
+const CODE_LANGUAGE_LIST: [string, string][] = [
   ["bash", "Bash / Shell"],
   ["powershell", "PowerShell"],
   ["javascript", "JavaScript"],
@@ -105,7 +111,7 @@ export function link(format: SourceFormat, text: string, url: string, asButton: 
 
 /** Templates that use the selected text as content where it makes sense. */
 export function heading(format: SourceFormat, text: string): string {
-  const t = text.trim() || "Überschrift";
+  const t = text.trim() || composeText.get().phHeading;
   return format === "markdown" ? `## ${t}` : `<h2${style("h2")}>${escapeHtml(t)}</h2>`;
 }
 
@@ -115,21 +121,21 @@ const linesOf = (text: string, fallback: string[]) => {
 };
 
 export function taskList(format: SourceFormat, text: string): string {
-  const items = linesOf(text, ["Aufgabe 1", "Aufgabe 2"]);
+  const items = linesOf(text, [composeText.get().phTask1, composeText.get().phTask2]);
   return format === "markdown"
     ? items.map((i) => `- [ ] ${i}`).join("\n")
     : `<ul${style("ul")}>\n${items.map((i) => `  <li style="list-style:none;margin-left:-18px;">☐ ${escapeHtml(i)}</li>`).join("\n")}\n</ul>`;
 }
 
 export function numberedList(format: SourceFormat, text: string): string {
-  const items = linesOf(text, ["Erster Punkt", "Zweiter Punkt"]);
+  const items = linesOf(text, [composeText.get().phItem1, composeText.get().phItem2]);
   return format === "markdown"
     ? items.map((i, n) => `${n + 1}. ${i}`).join("\n")
     : `<ol${style("ol")}>\n${items.map((i) => `  <li${style("li")}>${escapeHtml(i)}</li>`).join("\n")}\n</ol>`;
 }
 
 export function quote(format: SourceFormat, text: string): string {
-  const lines = linesOf(text, ["Zitat"]);
+  const lines = linesOf(text, [composeText.get().phQuote]);
   return format === "markdown"
     ? lines.map((l) => `> ${l}`).join("\n")
     : `<blockquote${style("blockquote")}>${lines.map(escapeHtml).join("<br>")}</blockquote>`;
@@ -140,7 +146,7 @@ export function divider(format: SourceFormat): string {
 }
 
 export function today(): string {
-  return new Date().toLocaleDateString("de-DE", { day: "numeric", month: "long", year: "numeric" });
+  return new Date().toLocaleDateString(dateLocale(), { day: "numeric", month: "long", year: "numeric" });
 }
 
 /** Inline formatting around the selection: [before, after, placeholder]. */
@@ -148,17 +154,18 @@ export function inlineWrap(
   format: SourceFormat,
   kind: "bold" | "italic" | "strike" | "code"
 ): [string, string, string] {
+  const t = composeText.get();
   const md: Record<typeof kind, [string, string, string]> = {
-    bold: ["**", "**", "fett"],
-    italic: ["*", "*", "kursiv"],
-    strike: ["~~", "~~", "durchgestrichen"],
-    code: ["`", "`", "code"],
+    bold: ["**", "**", t.phBold],
+    italic: ["*", "*", t.phItalic],
+    strike: ["~~", "~~", t.phStrike],
+    code: ["`", "`", t.phCode],
   };
   const html: Record<typeof kind, [string, string, string]> = {
-    bold: ["<strong>", "</strong>", "fett"],
-    italic: ["<em>", "</em>", "kursiv"],
-    strike: ["<del>", "</del>", "durchgestrichen"],
-    code: [`<code${style("code")}>`, "</code>", "code"],
+    bold: ["<strong>", "</strong>", t.phBold],
+    italic: ["<em>", "</em>", t.phItalic],
+    strike: ["<del>", "</del>", t.phStrike],
+    code: [`<code${style("code")}>`, "</code>", t.phCode],
   };
   return format === "markdown" ? md[kind] : html[kind];
 }

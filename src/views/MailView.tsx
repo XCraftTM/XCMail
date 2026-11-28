@@ -84,8 +84,6 @@ import {
   ComposeRequest,
   FolderCounts,
   formatFileSize,
-  formatRelativeDate,
-  getDateGroup,
   MailMessage,
   MailThreadSummary,
   openAttachmentSafely,
@@ -94,6 +92,17 @@ import {
 import { ToolbarButton, useFitLevel } from "../components/ToolbarButton";
 import { errorText, useNotify } from "../components/Notifications";
 import { getPref, MARK_READ_DELAY_MS, usePref } from "../prefs";
+import { useLang } from "../i18n";
+import {
+  folderText,
+  formatMailDate,
+  formatMailDateLong,
+  mailDateGroup,
+  mailShortcuts,
+  mailText,
+  standardFolderName,
+  type StandardFolderId,
+} from "../i18n/messages/mail";
 
 /** Email addresses in a raw header value like `"Doe, J." <j@x.de>, k@y.de`. */
 function extractAddresses(raw: string): string[] {
@@ -101,17 +110,14 @@ function extractAddresses(raw: string): string[] {
 }
 
 /** Display names of IMAP folder labels ("FOLDER:<name>"), filled when their folders load. */
-const imapFolderNames = new Map<string, string>([
-  ["INBOX", "Posteingang"],
-  ["SPAM", "Spam"],
-]);
+const imapFolderNames = new Map<string, string>();
 
 function folderLabelOf(folderId: string): string {
-  if (folderId === "ALL_INBOXES") return "Alle Posteingänge";
   const imapName = imapFolderNames.get(folderId);
   if (imapName) return imapName;
   if (folderId.startsWith("FOLDER:")) return folderId.slice("FOLDER:".length);
-  return DEFAULT_FOLDER_DEFS.find((f) => f.id === folderId)?.label ?? folderId;
+  // Standard folders (incl. ALL_INBOXES, INBOX, SPAM) in the current language.
+  return standardFolderName(folderId) ?? folderId;
 }
 
 /** True when keyboard shortcuts must not fire because the user is typing or in a menu/dialog. */
@@ -129,23 +135,6 @@ const THREAD_PAGE_SIZE = 100;
 const INBOX_FOLDERS = new Set(["ALL_INBOXES", "PRIMARY", "CATEGORY_PROMOTIONS", "CATEGORY_SOCIAL", "CATEGORY_UPDATES"]);
 /** Inbox tabs a conversation can be moved between (drag onto a folder, "Verschieben nach"). */
 const CATEGORY_FOLDERS = new Set(["PRIMARY", "CATEGORY_PROMOTIONS", "CATEGORY_SOCIAL", "CATEGORY_UPDATES"]);
-
-const SHORTCUTS: [string, string][] = [
-  ["J / ↓", "Nächste E-Mail"],
-  ["K / ↑", "Vorherige E-Mail"],
-  ["E", "Archivieren"],
-  ["Entf / #", "Löschen"],
-  ["R", "Antworten"],
-  ["A", "Allen antworten"],
-  ["F", "Weiterleiten"],
-  ["S", "Stern setzen / entfernen"],
-  ["U", "Gelesen / ungelesen"],
-  ["Strg+N", "Neue E-Mail"],
-  ["Strg+Enter", "Senden (beim Verfassen)"],
-  ["Strg+F", "Suchen"],
-  ["F5", "Synchronisieren"],
-  ["?", "Diese Übersicht"],
-];
 
 interface Props {
   /** False while another section (calendar, contacts, …) is shown; the view stays mounted. */
@@ -193,23 +182,31 @@ interface SidebarPrefs {
   folderOrder: string[];
 }
 
-const DEFAULT_FOLDER_DEFS: FolderDef[] = [
-  { id: "PRIMARY", label: "Allgemein", icon: <MailInbox20Regular />, countKey: "primary" },
-  { id: "CATEGORY_PROMOTIONS", label: "Werbung", icon: <Tag20Regular />, countKey: "promotions" },
-  { id: "CATEGORY_SOCIAL", label: "Soziale Netzwerke", icon: <People20Regular />, countKey: "social" },
-  { id: "CATEGORY_UPDATES", label: "Benachrichtigungen", icon: <Info20Regular />, countKey: "updates" },
-  { id: "STARRED", label: "Markiert", icon: <Star20Regular />, countKey: "starred" },
-  { id: "IMPORTANT", label: "Wichtig", icon: <Important20Regular />, countKey: "important" },
-  { id: "SENT", label: "Gesendet", icon: <Send20Regular />, countKey: null },
-  { id: "DRAFT", label: "Entwürfe", icon: <Document20Regular />, countKey: "drafts" },
-  { id: "ALL", label: "Alle E-Mails", icon: <Mail20Regular />, countKey: null },
-  { id: "TRASH", label: "Papierkorb", icon: <Delete20Regular />, countKey: null },
+/** A folder the app names itself; its label comes from folderText (by id) in the current language. */
+type StandardFolderDef = Omit<FolderDef, "id" | "label"> & { id: StandardFolderId };
+
+const DEFAULT_FOLDER_DEFS: StandardFolderDef[] = [
+  { id: "PRIMARY", icon: <MailInbox20Regular />, countKey: "primary" },
+  { id: "CATEGORY_PROMOTIONS", icon: <Tag20Regular />, countKey: "promotions" },
+  { id: "CATEGORY_SOCIAL", icon: <People20Regular />, countKey: "social" },
+  { id: "CATEGORY_UPDATES", icon: <Info20Regular />, countKey: "updates" },
+  { id: "STARRED", icon: <Star20Regular />, countKey: "starred" },
+  { id: "IMPORTANT", icon: <Important20Regular />, countKey: "important" },
+  { id: "SENT", icon: <Send20Regular />, countKey: null },
+  { id: "DRAFT", icon: <Document20Regular />, countKey: "drafts" },
+  { id: "ALL", icon: <Mail20Regular />, countKey: null },
+  { id: "TRASH", icon: <Delete20Regular />, countKey: null },
 ];
 
 /** Standard folders of an IMAP account; the archive, spam and the user's own folders are
  * added from the server's folder list (`folderDefsFor`). */
-const IMAP_INBOX_DEF: FolderDef = { id: "INBOX", label: "Posteingang", icon: <MailInbox20Regular />, countKey: "inbox" };
-const IMAP_SPAM_DEF: FolderDef = { id: "SPAM", label: "Spam", icon: <ShieldError20Regular />, countKey: null };
+const IMAP_INBOX_DEF: StandardFolderDef = { id: "INBOX", icon: <MailInbox20Regular />, countKey: "inbox" };
+const IMAP_SPAM_DEF: StandardFolderDef = { id: "SPAM", icon: <ShieldError20Regular />, countKey: null };
+
+/** A standard folder with its label in the current language. */
+function labeled(def: StandardFolderDef, names = folderText.get()): FolderDef {
+  return { ...def, label: names[def.id] };
+}
 
 /** Labels that are folders on an IMAP server (a message is in exactly one of them). */
 function isImapFolderLabel(label: string): boolean {
@@ -248,7 +245,7 @@ function loadSidebarPrefs(): SidebarPrefs {
     const raw = localStorage.getItem(SIDEBAR_PREFS_KEY);
     if (raw) {
       const parsed = JSON.parse(raw) as Partial<SidebarPrefs>;
-      const validIds = DEFAULT_FOLDER_DEFS.map((f) => f.id);
+      const validIds: string[] = DEFAULT_FOLDER_DEFS.map((f) => f.id);
       const order = Array.isArray(parsed.folderOrder)
         ? [
             ...parsed.folderOrder.filter((id) => validIds.includes(id)),
@@ -310,6 +307,8 @@ function ThreadMessageCard({
   const [frameHeight, setFrameHeight] = useState(0);
   const [rawSourceOpen, setRawSourceOpen] = useState(false);
   const iframeRef = useRef<HTMLIFrameElement>(null);
+  const txt = mailText.use();
+  const lang = useLang();
 
   useEffect(() => {
     setAllowRemoteImages(autoLoadRemoteImages);
@@ -457,29 +456,31 @@ function ThreadMessageCard({
       const selection = doc.getSelection()?.toString().trim() ?? "";
 
       const items: ContextMenuEntry[] = [];
+      // Read at click time: this listener lives as long as the document, across language changes.
+      const tx = mailText.get();
 
       if (img?.src) {
         const imgSrc = img.src;
         if (imgSrc.startsWith("http://") || imgSrc.startsWith("https://")) {
           items.push({
-            label: "Bild im Browser öffnen",
+            label: tx.openImageInBrowser,
             icon: <Open20Regular />,
             onClick: () => api.openExternalUrl(imgSrc),
           });
           items.push({
-            label: "Bildadresse kopieren",
+            label: tx.copyImageAddress,
             icon: <Link20Regular />,
             onClick: () => navigator.clipboard.writeText(imgSrc),
           });
         }
         items.push({
-          label: "Bild speichern unter…",
+          label: tx.saveImageAs,
           icon: <Save20Regular />,
           onClick: async () => {
             const path = await save({
-              title: "Bild speichern",
-              defaultPath: "bild.png",
-              filters: [{ name: "Bilder", extensions: ["png", "jpg", "jpeg", "gif", "webp"] }],
+              title: tx.saveImageTitle,
+              defaultPath: tx.saveImageDefaultName,
+              filters: [{ name: tx.imageFilterName, extensions: ["png", "jpg", "jpeg", "gif", "webp"] }],
             });
             if (path) await api.saveImageFromSrc(imgSrc, path);
           },
@@ -490,12 +491,12 @@ function ThreadMessageCard({
       if (link?.href && (link.href.startsWith("http://") || link.href.startsWith("https://") || link.href.startsWith("mailto:"))) {
         const href = link.href;
         items.push({
-          label: "Link im Browser öffnen",
+          label: tx.openLinkInBrowser,
           icon: <Open20Regular />,
           onClick: () => api.openExternalUrl(href),
         });
         items.push({
-          label: "Link-Adresse kopieren",
+          label: tx.copyLinkAddress,
           icon: <Link20Regular />,
           onClick: () => navigator.clipboard.writeText(href),
         });
@@ -504,14 +505,14 @@ function ThreadMessageCard({
 
       if (selection) {
         items.push({
-          label: "Kopieren",
+          label: tx.copy,
           icon: <Copy20Regular />,
           onClick: () => navigator.clipboard.writeText(selection),
         });
       }
 
       items.push({
-        label: "Alles auswählen",
+        label: tx.selectAll,
         icon: <SelectAllOn20Regular />,
         onClick: () => {
           const sel = doc.getSelection();
@@ -524,29 +525,29 @@ function ThreadMessageCard({
         },
       });
       items.push({
-        label: darkCanvas ? "Helle E-Mail-Ansicht" : "Dunkle E-Mail-Ansicht",
+        label: darkCanvas ? tx.lightMailView : tx.darkMailView,
         icon: darkCanvas ? <WeatherSunny20Regular /> : <WeatherMoon20Regular />,
         onClick: onToggleDarkCanvas,
       });
       items.push({ type: "separator" });
       items.push({
-        label: "Antworten",
+        label: tx.reply,
         icon: <ArrowReply20Regular />,
         onClick: () => onReply(message),
       });
       items.push({
-        label: "Allen antworten",
+        label: tx.replyAll,
         icon: <ArrowReplyAll20Regular />,
         onClick: () => onReplyAll(message),
       });
       items.push({
-        label: "Weiterleiten",
+        label: tx.forward,
         icon: <ArrowForward20Regular />,
         onClick: () => onForward(message),
       });
       items.push({ type: "separator" });
       items.push({
-        label: "Original anzeigen",
+        label: tx.showOriginal,
         icon: <Code20Regular />,
         onClick: () => setRawSourceOpen(true),
       });
@@ -604,7 +605,7 @@ function ThreadMessageCard({
                 </Text>
                 {visibleAttachments.length > 0 && <Attach16Regular style={{ opacity: 0.65 }} />}
                 <Text size={200} style={{ opacity: 0.65 }}>
-                  {formatRelativeDate(message.dateUnixMs)}
+                  {formatMailDate(message.dateUnixMs, lang)}
                 </Text>
               </div>
               <div className="thread-snippet" style={{ marginTop: 3 }}>
@@ -648,27 +649,27 @@ function ThreadMessageCard({
               <Text
                 size={200}
                 style={{ opacity: 0.65 }}
-                title={new Date(message.dateUnixMs).toLocaleString("de-DE", { dateStyle: "full", timeStyle: "short" })}
+                title={formatMailDateLong(message.dateUnixMs, lang)}
               >
-                {formatRelativeDate(message.dateUnixMs)}
+                {formatMailDate(message.dateUnixMs, lang)}
               </Text>
             </div>
             <Text size={200} style={{ opacity: 0.65 }} block truncate>
-              An: {message.toRaw}
+              {txt.toPrefix} {message.toRaw}
             </Text>
           </div>
 
           <div style={{ display: "flex", gap: 2 }} onClick={(e) => e.stopPropagation()}>
-            <Tooltip content="Antworten" relationship="label">
+            <Tooltip content={txt.reply} relationship="label">
               <Button appearance="subtle" size="small" icon={<ArrowReply20Regular />} onClick={() => onReply(message)} />
             </Tooltip>
-            <Tooltip content="Allen antworten" relationship="label">
+            <Tooltip content={txt.replyAll} relationship="label">
               <Button appearance="subtle" size="small" icon={<ArrowReplyAll20Regular />} onClick={() => onReplyAll(message)} />
             </Tooltip>
-            <Tooltip content="Weiterleiten" relationship="label">
+            <Tooltip content={txt.forward} relationship="label">
               <Button appearance="subtle" size="small" icon={<ArrowForward20Regular />} onClick={() => onForward(message)} />
             </Tooltip>
-            <Tooltip content="Original anzeigen" relationship="label">
+            <Tooltip content={txt.showOriginal} relationship="label">
               <Button appearance="subtle" size="small" icon={<Code20Regular />} onClick={() => setRawSourceOpen(true)} />
             </Tooltip>
           </div>
@@ -689,10 +690,10 @@ function ThreadMessageCard({
             >
               <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
                 <Image20Regular />
-                <Text size={200}>Externe Bilder wurden aus Datenschutzgründen blockiert.</Text>
+                <Text size={200}>{txt.remoteImagesBlocked}</Text>
               </div>
               <Button size="small" appearance="secondary" onClick={() => setAllowRemoteImages(true)}>
-                Bilder laden
+                {txt.loadImages}
               </Button>
             </div>
           )}
@@ -715,13 +716,13 @@ function ThreadMessageCard({
 
           {renderError && (
             <MessageBar intent="error">
-              <MessageBarBody>Die E-Mail konnte nicht angezeigt werden: {renderError}</MessageBarBody>
+              <MessageBarBody>{txt.renderFailed(renderError)}</MessageBarBody>
             </MessageBar>
           )}
 
           <div className="email-frame-wrapper">
             {frameHeight === 0 && !renderError && (
-              <Skeleton aria-label="E-Mail wird geladen" style={{ padding: "6px 2px" }}>
+              <Skeleton aria-label={txt.messageLoading} style={{ padding: "6px 2px" }}>
                 <SkeletonItem size={16} style={{ width: "70%", marginBottom: 10 }} />
                 <SkeletonItem size={12} style={{ width: "95%", marginBottom: 8 }} />
                 <SkeletonItem size={12} style={{ width: "88%", marginBottom: 8 }} />
@@ -733,7 +734,7 @@ function ThreadMessageCard({
                 the app in prepareFrame. */}
             <iframe
               ref={iframeRef}
-              title={`E-Mail von ${message.fromName}: ${message.subject}`}
+              title={txt.messageFrameTitle(message.fromName, message.subject)}
               className="email-iframe"
               scrolling="no"
               style={{ height: frameHeight, overflow: "hidden", display: "block" }}
@@ -787,6 +788,9 @@ export function MailView({
   const [messagesReload, setMessagesReload] = useState(0);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const notify = useNotify();
+  const txt = mailText.use();
+  const fnames = folderText.use();
+  const lang = useLang();
   const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
   const [showMiddleMessages, setShowMiddleMessages] = useState(false);
   const mailCanvas = usePref("mailCanvas");
@@ -833,9 +837,9 @@ export function MailView({
   }, [accounts.length]);
 
   const orderedFolders = useMemo(() => {
-    const map = new Map(DEFAULT_FOLDER_DEFS.map((f) => [f.id, f]));
+    const map = new Map<string, FolderDef>(DEFAULT_FOLDER_DEFS.map((f) => [f.id, labeled(f, fnames)]));
     return sidebarPrefs.folderOrder.map((id) => map.get(id)).filter((f): f is FolderDef => Boolean(f));
-  }, [sidebarPrefs.folderOrder]);
+  }, [sidebarPrefs.folderOrder, fnames]);
 
   const isFavorite = (accountId: string, folderId: string) =>
     sidebarPrefs.favorites.some((f) => f.accountId === accountId && f.folderId === folderId);
@@ -946,7 +950,7 @@ export function MailView({
       !otherTabs.some((c) => before.includes(c)) &&
       (targetCategory === "CATEGORY_PERSONAL" || before.includes(targetCategory));
     if (alreadyThere) {
-      notify({ intent: "info", title: `Schon in „${target}“`, body: subjectOf(accountId, threadId) });
+      notify({ intent: "info", title: txt.alreadyIn(target), body: subjectOf(accountId, threadId) });
       return;
     }
 
@@ -966,8 +970,8 @@ export function MailView({
       removesFromList: (CATEGORY_FOLDERS.has(folder) || folder === "TRASH" || folder === "SPAM") && folder !== targetFolderId,
       run: () => api.modifyThreadLabels(accountId, threadId, addLabels, removeLabels),
       undo: () => api.modifyThreadLabels(accountId, threadId, undoAdd, undoRemove),
-      doneTitle: from ? `Von „${from}“ nach „${target}“ verschoben` : `Nach „${target}“ verschoben`,
-      errorTitle: "Verschieben fehlgeschlagen",
+      doneTitle: from ? txt.movedFromTo(from, target) : txt.movedTo(target),
+      errorTitle: txt.moveFailed,
     });
   };
 
@@ -983,7 +987,7 @@ export function MailView({
     const current = before.find((l) => isImapFolderLabel(l));
     const to = folderLabelOf(target);
     if (current === target) {
-      notify({ intent: "info", title: `Schon in „${to}“`, body: subjectOf(accountId, threadId) });
+      notify({ intent: "info", title: txt.alreadyIn(to), body: subjectOf(accountId, threadId) });
       return;
     }
     const from = current ? folderLabelOf(current) : "";
@@ -991,8 +995,8 @@ export function MailView({
       removesFromList: folder !== target && folder !== "ALL" && folder !== "STARRED",
       run: () => api.modifyThreadLabels(accountId, threadId, [target], current ? [current] : []),
       undo: () => (current ? api.modifyThreadLabels(accountId, threadId, [current], [target]) : Promise.resolve()),
-      doneTitle: from ? `Von „${from}“ nach „${to}“ verschoben` : `Nach „${to}“ verschoben`,
-      errorTitle: "Verschieben fehlgeschlagen",
+      doneTitle: from ? txt.movedFromTo(from, to) : txt.movedTo(to),
+      errorTitle: txt.moveFailed,
     });
   };
 
@@ -1000,7 +1004,7 @@ export function MailView({
   const subjectOf = (accountId: string, threadId: string): string | undefined => {
     const t = threads.find((x) => x.accountId === accountId && x.threadId === threadId);
     if (!t) return undefined;
-    const subject = t.subject.trim() || "(Kein Betreff)";
+    const subject = t.subject.trim() || txt.noSubject;
     return subject.length > 80 ? `${subject.slice(0, 79)}…` : subject;
   };
 
@@ -1172,13 +1176,13 @@ export function MailView({
   const groupedThreads = useMemo(() => {
     const groups: { label: string; items: MailThreadSummary[] }[] = [];
     for (const t of threads) {
-      const g = getDateGroup(t.latestDateUnixMs);
+      const g = mailDateGroup(t.latestDateUnixMs, lang);
       const last = groups[groups.length - 1];
       if (last && last.label === g) last.items.push(t);
       else groups.push({ label: g, items: [t] });
     }
     return groups;
-  }, [threads]);
+  }, [threads, lang]);
 
   const latestMessage = messages[messages.length - 1] ?? null;
 
@@ -1207,7 +1211,7 @@ export function MailView({
       }
     } catch (err) {
       patchThread(t, { isStarred: t.isStarred });
-      notify({ intent: "error", title: "Stern konnte nicht geändert werden", body: errorText(err) });
+      notify({ intent: "error", title: txt.starFailed, body: errorText(err) });
       return;
     }
     loadCounts();
@@ -1225,7 +1229,7 @@ export function MailView({
       }
     } catch (err) {
       patchThread(t, { isUnread: t.isUnread });
-      notify({ intent: "error", title: "Lesestatus konnte nicht geändert werden", body: errorText(err) });
+      notify({ intent: "error", title: txt.readStateFailed, body: errorText(err) });
       return;
     }
     loadCounts();
@@ -1270,13 +1274,13 @@ export function MailView({
       title: options.doneTitle,
       body: subject,
       action: {
-        label: "Rückgängig",
+        label: txt.undo,
         onClick: async () => {
           try {
             await options.undo();
-            notify({ intent: "info", title: "Rückgängig gemacht", body: subject });
+            notify({ intent: "info", title: mailText.get().undone, body: subject });
           } catch (e) {
-            notify({ intent: "error", title: "Rückgängig fehlgeschlagen", body: errorText(e) });
+            notify({ intent: "error", title: mailText.get().undoFailed, body: errorText(e) });
           }
           await loadData();
           onAccountsUpdated();
@@ -1292,8 +1296,8 @@ export function MailView({
       removesFromList: INBOX_FOLDERS.has(folder),
       run: () => api.modifyThreadLabels(accountId, threadId, [], ["INBOX"]),
       undo: () => api.modifyThreadLabels(accountId, threadId, ["INBOX"], []),
-      doneTitle: "Archiviert",
-      errorTitle: "Archivieren fehlgeschlagen",
+      doneTitle: txt.archived,
+      errorTitle: txt.archiveFailed,
     });
 
   const trashThread = (accountId: string, threadId: string) => {
@@ -1304,8 +1308,8 @@ export function MailView({
         wasInInbox = await api.trashThread(accountId, threadId);
       },
       undo: () => api.untrashThread(accountId, threadId, wasInInbox),
-      doneTitle: "In den Papierkorb verschoben",
-      errorTitle: "Löschen fehlgeschlagen",
+      doneTitle: txt.movedToTrash,
+      errorTitle: txt.deleteFailed,
     });
   };
 
@@ -1324,34 +1328,34 @@ export function MailView({
       y: at.y,
       items: [
         {
-          label: t.isUnread ? "Als gelesen markieren" : "Als ungelesen markieren",
+          label: t.isUnread ? txt.markRead : txt.markUnread,
           icon: t.isUnread ? <MailRead20Regular /> : <MailUnread20Regular />,
           onClick: () => toggleUnread(null, t),
         },
         {
-          label: t.isStarred ? "Stern entfernen" : "Mit Stern markieren",
+          label: t.isStarred ? txt.removeStar : txt.addStar,
           icon: t.isStarred ? <Star20Filled /> : <Star20Regular />,
           onClick: () => toggleStar(null, t),
         },
         { type: "separator" },
         ...moveTargetsFor(t.accountId).map((target) => ({
-          label: `Nach ${target.label.replace(" (Posteingang)", "")} verschieben`,
+          label: txt.moveToFolder(target.label.replace(` (${fnames.INBOX})`, "")),
           icon: target.icon,
           onClick: () => moveTo(t.accountId, t.threadId, target.id),
         })),
         { type: "separator" },
         {
-          label: "Absender-E-Mail kopieren",
+          label: txt.copySenderEmail,
           icon: <Copy20Regular />,
           onClick: () => navigator.clipboard.writeText(t.fromEmail),
         },
         {
-          label: "Archivieren (E)",
+          label: txt.archiveWithKey,
           icon: <Archive20Regular />,
           onClick: () => archiveThread(t.accountId, t.threadId),
         },
         {
-          label: "Löschen (Entf)",
+          label: txt.deleteWithKey,
           icon: <Delete20Regular />,
           danger: true,
           onClick: () => trashThread(t.accountId, t.threadId),
@@ -1369,7 +1373,7 @@ export function MailView({
       to: to.join(", "),
       cc: cc.length > 0 ? cc.join(", ") : null,
       subject: subj,
-      bodyText: `\n\n--- Ursprüngliche Nachricht von ${m.fromRaw} ---\n${m.bodyText}`,
+      bodyText: `\n\n${txt.originalMessageFrom(m.fromRaw)}\n${m.bodyText}`,
       inReplyTo: m.messageIdHeader,
       references: m.messageIdHeader,
       threadId: m.threadId,
@@ -1499,7 +1503,7 @@ export function MailView({
       accountId: m.accountId,
       to: "",
       subject: subj,
-      bodyText: `\n\n--- Weitergeleitete Nachricht ---\nVon: ${m.fromRaw}\nBetreff: ${m.subject}\n\n${m.bodyText}`,
+      bodyText: `\n\n${txt.forwardedHeader(m.fromRaw, m.subject)}\n\n${m.bodyText}`,
     });
   };
 
@@ -1514,16 +1518,16 @@ export function MailView({
   const folderDefsFor = (acc: Account): FolderDef[] => {
     if (acc.kind !== "imap") return orderedFolders;
     const list = imapFolders[acc.id] ?? [];
-    const byId = (id: string) => DEFAULT_FOLDER_DEFS.find((d) => d.id === id)!;
+    const byId = (id: string) => labeled(DEFAULT_FOLDER_DEFS.find((d) => d.id === id)!, fnames);
     const archive = list.find((f) => f.role === "archive");
     const own = list.filter((f) => f.label.startsWith("FOLDER:") && f.role !== "archive");
     return [
-      IMAP_INBOX_DEF,
+      labeled(IMAP_INBOX_DEF, fnames),
       byId("STARRED"),
       byId("SENT"),
       byId("DRAFT"),
       ...(archive ? [{ id: archive.label, label: archive.name, icon: <Archive20Regular />, countKey: null, countLabel: archive.label }] : []),
-      ...(list.some((f) => f.label === "SPAM") ? [IMAP_SPAM_DEF] : []),
+      ...(list.some((f) => f.label === "SPAM") ? [labeled(IMAP_SPAM_DEF, fnames)] : []),
       byId("TRASH"),
       byId("ALL"),
       ...own.map((f) => ({ id: f.label, label: f.name, icon: <Folder20Regular />, countKey: null, countLabel: f.label })),
@@ -1533,7 +1537,7 @@ export function MailView({
   /** A folder of the account by id; "Allgemein" favorites of IMAP accounts show their inbox. */
   const findFolderDef = (acc: Account, id: string): FolderDef | undefined => {
     const defs = folderDefsFor(acc);
-    return defs.find((d) => d.id === id) ?? (acc.kind === "imap" && id === "PRIMARY" ? IMAP_INBOX_DEF : undefined);
+    return defs.find((d) => d.id === id) ?? (acc.kind === "imap" && id === "PRIMARY" ? labeled(IMAP_INBOX_DEF, fnames) : undefined);
   };
 
   /** Where "Verschieben nach" can move a conversation of this account. */
@@ -1545,10 +1549,10 @@ export function MailView({
         .map((d) => ({ id: d.id, label: d.label, icon: d.icon }));
     }
     return [
-      { id: "PRIMARY", label: "Allgemein (Posteingang)", icon: <MailInbox20Regular /> },
-      { id: "CATEGORY_PROMOTIONS", label: "Werbung", icon: <Tag20Regular /> },
-      { id: "CATEGORY_SOCIAL", label: "Soziale Netzwerke", icon: <People20Regular /> },
-      { id: "CATEGORY_UPDATES", label: "Benachrichtigungen", icon: <Info20Regular /> },
+      { id: "PRIMARY", label: `${fnames.PRIMARY} (${fnames.INBOX})`, icon: <MailInbox20Regular /> },
+      { id: "CATEGORY_PROMOTIONS", label: fnames.CATEGORY_PROMOTIONS, icon: <Tag20Regular /> },
+      { id: "CATEGORY_SOCIAL", label: fnames.CATEGORY_SOCIAL, icon: <People20Regular /> },
+      { id: "CATEGORY_UPDATES", label: fnames.CATEGORY_UPDATES, icon: <Info20Regular /> },
     ];
   };
 
@@ -1588,7 +1592,7 @@ export function MailView({
           draggingKey === key ? "dragging" : "",
         ].join(" ")}
         draggable
-        title={inFavorites ? undefined : "Ziehen zum Sortieren · Alt+↑/↓"}
+        title={inFavorites ? undefined : txt.dragToReorder}
         onDragStart={(e) => {
           if (inFavorites) {
             e.dataTransfer.setData(DND_FAVORITE, `${acc.id}:${f.id}`);
@@ -1617,19 +1621,19 @@ export function MailView({
             y: e.clientY,
             items: [
               {
-                label: pinned ? "Aus Favoriten entfernen" : "Zu Favoriten hinzufügen",
+                label: pinned ? txt.removeFromFavorites : txt.addToFavorites,
                 icon: pinned ? <Pin16Filled /> : <Pin16Regular />,
                 onClick: () => toggleFavorite(acc.id, f.id),
               },
               { type: "separator" },
               {
-                label: "Nach oben verschieben (Alt+↑)",
+                label: txt.moveUp,
                 icon: <ArrowUp16Regular />,
                 onClick: () =>
                   inFavorites ? moveFavoriteStep(acc.id, f.id, -1) : moveFolderStep(f.id, -1),
               },
               {
-                label: "Nach unten verschieben (Alt+↓)",
+                label: txt.moveDown,
                 icon: <ArrowDown16Regular />,
                 onClick: () =>
                   inFavorites ? moveFavoriteStep(acc.id, f.id, 1) : moveFolderStep(f.id, 1),
@@ -1639,7 +1643,7 @@ export function MailView({
                 : [
                     { type: "separator" as const },
                     {
-                      label: "Ordner-Reihenfolge zurücksetzen",
+                      label: txt.resetFolderOrder,
                       icon: <ArrowResetRegular />,
                       onClick: resetFolderOrder,
                     },
@@ -1701,7 +1705,7 @@ export function MailView({
             try {
               const payload = JSON.parse(threadRaw) as { accountId: string; threadId: string };
               if (acc.kind === "imap" && payload.accountId !== acc.id) {
-                notify({ intent: "info", title: "Nur innerhalb eines Kontos verschiebbar" });
+                notify({ intent: "info", title: txt.onlyWithinAccount });
               } else if (f.id === "TRASH") {
                 await trashThread(payload.accountId, payload.threadId);
               } else {
@@ -1734,7 +1738,7 @@ export function MailView({
         </span>
         <span
           className={`folder-fav-btn ${pinned ? "pinned" : ""}`}
-          title={pinned ? "Aus Favoriten entfernen" : "Zu Favoriten hinzufügen"}
+          title={pinned ? txt.removeFromFavorites : txt.addToFavorites}
           onClick={(e) => {
             e.stopPropagation();
             toggleFavorite(acc.id, f.id);
@@ -1749,9 +1753,9 @@ export function MailView({
 
   const folderLabel =
     folder === "ALL_INBOXES"
-      ? "Alle Posteingänge"
+      ? fnames.ALL_INBOXES
       : (activeAccount ? findFolderDef(activeAccount, folder)?.label : undefined) ??
-        DEFAULT_FOLDER_DEFS.find((f) => f.id === folder)?.label ??
+        standardFolderName(folder, fnames) ??
         folderLabelOf(folder);
 
   const shouldCollapseMiddle = !showMiddleMessages && messages.length >= 4;
@@ -1770,7 +1774,7 @@ export function MailView({
               style={{ borderRadius: 12, marginBottom: 12, justifyContent: "center", flexShrink: 0 }}
               onClick={() => onOpenCompose()}
             >
-              Schreiben
+              {txt.compose}
             </Button>
 
             <div className="folder-scroll">
@@ -1781,7 +1785,7 @@ export function MailView({
               >
                 <MailInboxAll20Regular />
                 <span style={{ flex: 1, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                  Alle Posteingänge
+                  {fnames.ALL_INBOXES}
                 </span>
                 {allInboxesCount > 0 && <span className="folder-count">{allInboxesCount}</span>}
               </button>
@@ -1816,9 +1820,9 @@ export function MailView({
                     }}
                   >
                     {sidebarPrefs.favoritesCollapsed ? <ChevronRight16Regular /> : <ChevronDown16Regular />}
-                    <span>Favoriten</span>
+                    <span>{txt.favorites}</span>
                     {sidebarPrefs.favorites.length === 0 && (
-                      <span style={{ fontWeight: 400, opacity: 0.7, marginLeft: 6 }}>Hierher ziehen zum Anheften</span>
+                      <span style={{ fontWeight: 400, opacity: 0.7, marginLeft: 6 }}>{txt.dragHereToPin}</span>
                     )}
                   </button>
                   {!sidebarPrefs.favoritesCollapsed &&
@@ -1888,16 +1892,16 @@ export function MailView({
           }}
         >
           <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
-            <Tooltip content={sidebarOpen ? "Ordnerleiste ausblenden" : "Ordnerleiste einblenden"} relationship="label">
+            <Tooltip content={sidebarOpen ? txt.hideFolderPane : txt.showFolderPane} relationship="label">
               <Button appearance="subtle" size="small" icon={<PanelLeft20Regular />} onClick={onToggleSidebar} />
             </Tooltip>
-            <Text weight="semibold" size={400} truncate title={debouncedSearch.trim() ? `Ergebnisse für „${debouncedSearch.trim()}“` : folderLabel}>
-              {debouncedSearch.trim() ? `Ergebnisse für „${debouncedSearch.trim()}“` : folderLabel}
+            <Text weight="semibold" size={400} truncate title={debouncedSearch.trim() ? txt.resultsFor(debouncedSearch.trim()) : folderLabel}>
+              {debouncedSearch.trim() ? txt.resultsFor(debouncedSearch.trim()) : folderLabel}
             </Text>
           </div>
           <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
             {!sidebarOpen && (
-              <Tooltip content="Neue E-Mail schreiben" relationship="label">
+              <Tooltip content={txt.composeNew} relationship="label">
                 <Button appearance="primary" size="small" icon={<Edit20Regular />} onClick={() => onOpenCompose()} />
               </Tooltip>
             )}
@@ -1905,13 +1909,13 @@ export function MailView({
           </div>
         </div>
 
-        <div className="thread-list" role="listbox" aria-label={debouncedSearch.trim() ? "Suchergebnisse" : `E-Mails in ${folderLabel}`}>
+        <div className="thread-list" role="listbox" aria-label={debouncedSearch.trim() ? txt.searchResults : txt.messagesIn(folderLabel)}>
           {listError && (
             <MessageBar intent="error" style={{ margin: 10 }}>
-              <MessageBarBody>E-Mails konnten nicht geladen werden: {listError}</MessageBarBody>
+              <MessageBarBody>{txt.listLoadFailed(listError)}</MessageBarBody>
               <MessageBarActions>
                 <Button size="small" onClick={() => loadThreads()}>
-                  Erneut versuchen
+                  {txt.retry}
                 </Button>
               </MessageBarActions>
             </MessageBar>
@@ -1919,7 +1923,7 @@ export function MailView({
 
           {/* First load: placeholder rows instead of an empty pane with a tiny spinner. */}
           {threads.length === 0 && loadingThreads && !listError && (
-            <Skeleton aria-label="E-Mails werden geladen" style={{ padding: "8px 14px" }}>
+            <Skeleton aria-label={txt.messagesLoading} style={{ padding: "8px 14px" }}>
               {Array.from({ length: 7 }, (_, i) => (
                 <div key={i} style={{ display: "flex", gap: 12, padding: "10px 0" }}>
                   <SkeletonItem shape="circle" size={36} />
@@ -1949,20 +1953,20 @@ export function MailView({
                 <>
                   <Search20Regular style={{ fontSize: 28, opacity: 0.6 }} />
                   <Text align="center" style={{ opacity: 0.75 }}>
-                    Keine Treffer für „{debouncedSearch.trim()}“
+                    {txt.noResultsFor(debouncedSearch.trim())}
                   </Text>
                   <Text size={200} align="center" style={{ opacity: 0.6 }}>
-                    Gesucht wurde in den bereits synchronisierten E-Mails.
+                    {txt.searchedSyncedOnly}
                   </Text>
                   <Button appearance="primary" size="small" icon={<Search20Regular />} onClick={onSearchGmail} disabled={!activeAccount}>
-                    In Gmail suchen
+                    {txt.searchInGmail}
                   </Button>
                 </>
               ) : (
                 <>
                   <Mail20Regular style={{ fontSize: 28, opacity: 0.6 }} />
                   <Text align="center" style={{ opacity: 0.6 }}>
-                    Keine Nachrichten in diesem Ordner
+                    {txt.emptyFolder}
                   </Text>
                 </>
               )}
@@ -2006,7 +2010,7 @@ export function MailView({
                 icon={loadingThreads ? <Spinner size="extra-tiny" /> : undefined}
                 onClick={() => setThreadLimit((l) => l + THREAD_PAGE_SIZE)}
               >
-                Ältere E-Mails laden
+                {txt.loadOlder}
               </Button>
             </div>
           )}
@@ -2030,11 +2034,11 @@ export function MailView({
             <button
               className={`reading-tab ${activeRightTabId === "reader" ? "active" : ""}`}
               onClick={() => onSelectRightTab("reader")}
-              title={latestMessage?.subject ?? "E-Mail lesen"}
+              title={latestMessage?.subject ?? txt.readMessage}
             >
               <Mail20Regular style={{ flexShrink: 0 }} />
               <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                {latestMessage?.subject ?? "E-Mail lesen"}
+                {latestMessage?.subject ?? txt.readMessage}
               </span>
             </button>
 
@@ -2049,15 +2053,15 @@ export function MailView({
                     onCloseComposeTab(ct.id);
                   }
                 }}
-                title={`${ct.subject || "Neue Nachricht"} (Mittelklick oder Strg+W zum Schließen)`}
+                title={txt.composeTabTitle(ct.subject || txt.newMessage)}
               >
                 <Edit20Regular style={{ flexShrink: 0 }} />
                 <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                  {ct.subject || "Neue Nachricht"}
+                  {ct.subject || txt.newMessage}
                 </span>
                 <span
                   className="reading-tab-close"
-                  title="Tab schließen"
+                  title={txt.closeTab}
                   onClick={(e) => {
                     e.stopPropagation();
                     onCloseComposeTab(ct.id);
@@ -2086,15 +2090,15 @@ export function MailView({
           <div style={{ flex: 1, display: "flex", alignItems: "center", justifyContent: "center", padding: 24 }}>
             {messagesError ? (
               <MessageBar intent="error">
-                <MessageBarBody>Die Unterhaltung konnte nicht geladen werden: {messagesError}</MessageBarBody>
+                <MessageBarBody>{txt.conversationLoadFailed(messagesError)}</MessageBarBody>
                 <MessageBarActions>
                   <Button size="small" onClick={() => setMessagesReload((n) => n + 1)}>
-                    Erneut versuchen
+                    {txt.retry}
                   </Button>
                 </MessageBarActions>
               </MessageBar>
             ) : (
-              <Spinner label="Wird geladen..." />
+              <Spinner label={txt.loading} />
             )}
           </div>
         ) : !latestMessage ? (
@@ -2110,28 +2114,28 @@ export function MailView({
             }}
           >
             <MailRead20Regular style={{ fontSize: 40 }} />
-            <Text size={400}>Wähle eine E-Mail zum Lesen aus</Text>
+            <Text size={400}>{txt.selectMessage}</Text>
           </div>
         ) : (
           <>
             <div className="reading-toolbar" ref={readingToolbarRef}>
               <ToolbarButton
                 compact={readingToolbarAllCompact}
-                label="Antworten"
+                label={txt.reply}
                 appearance="subtle"
                 icon={<ArrowReply20Regular />}
                 onClick={() => handleReply(latestMessage)}
               />
               <ToolbarButton
                 compact={readingToolbarCompact}
-                label="Allen antworten"
+                label={txt.replyAll}
                 appearance="subtle"
                 icon={<ArrowReplyAll20Regular />}
                 onClick={() => handleReplyAll(latestMessage)}
               />
               <ToolbarButton
                 compact={readingToolbarAllCompact}
-                label="Weiterleiten"
+                label={txt.forward}
                 appearance="subtle"
                 icon={<ArrowForward20Regular />}
                 onClick={() => handleForward(latestMessage)}
@@ -2139,14 +2143,14 @@ export function MailView({
               <div className="toolbar-divider" />
               <ToolbarButton
                 compact={readingToolbarCompact}
-                label="Archivieren"
+                label={txt.archive}
                 appearance="subtle"
                 icon={<Archive20Regular />}
                 onClick={() => archiveThread(latestMessage.accountId, latestMessage.threadId)}
               />
               <ToolbarButton
                 compact={readingToolbarCompact}
-                label="Löschen"
+                label={txt.delete}
                 appearance="subtle"
                 icon={<Delete20Regular />}
                 onClick={() => trashThread(latestMessage.accountId, latestMessage.threadId)}
@@ -2154,7 +2158,7 @@ export function MailView({
               {!readingToolbarOverflow && (
                 <ToolbarButton
                   compact={readingToolbarMinorCompact}
-                  label={readingToolbarMinorCompact ? "Termin aus E-Mail erstellen" : "Termin"}
+                  label={readingToolbarMinorCompact ? txt.createEventFromMail : txt.event}
                   appearance="subtle"
                   icon={<CalendarAdd20Regular />}
                   onClick={() => onCreateEventFromMail(latestMessage)}
@@ -2164,12 +2168,12 @@ export function MailView({
               <Menu>
                 <MenuTrigger disableButtonEnhancement>
                   {readingToolbarMinorCompact ? (
-                    <Tooltip content="Verschieben" relationship="label">
+                    <Tooltip content={txt.move} relationship="label">
                       <Button appearance="subtle" icon={<FolderArrowRight20Regular />} />
                     </Tooltip>
                   ) : (
                     <Button appearance="subtle" icon={<FolderArrowRight20Regular />}>
-                      Verschieben
+                      {txt.move}
                     </Button>
                   )}
                 </MenuTrigger>
@@ -2194,14 +2198,14 @@ export function MailView({
                 <div style={{ marginLeft: "auto", display: "flex" }}>
                   <Menu>
                     <MenuTrigger disableButtonEnhancement>
-                      <Tooltip content="Weitere Aktionen" relationship="label">
+                      <Tooltip content={txt.moreActions} relationship="label">
                         <Button appearance="subtle" icon={<MoreHorizontal20Regular />} />
                       </Tooltip>
                     </MenuTrigger>
                     <MenuPopover>
                       <MenuList>
                         <MenuItem icon={<CalendarAdd20Regular />} onClick={() => onCreateEventFromMail(latestMessage)}>
-                          Termin aus E-Mail erstellen
+                          {txt.createEventFromMail}
                         </MenuItem>
                         {selectedSummary && (
                           <>
@@ -2209,24 +2213,24 @@ export function MailView({
                               icon={selectedSummary.isUnread ? <MailRead20Regular /> : <MailUnread20Regular />}
                               onClick={() => toggleUnread(null, selectedSummary)}
                             >
-                              {selectedSummary.isUnread ? "Als gelesen markieren (U)" : "Als ungelesen markieren (U)"}
+                              {selectedSummary.isUnread ? txt.markReadWithKey : txt.markUnreadWithKey}
                             </MenuItem>
                             <MenuItem
                               icon={selectedSummary.isStarred ? <Star20Filled style={{ color: "#f5b400" }} /> : <Star20Regular />}
                               onClick={() => toggleStar(null, selectedSummary)}
                             >
-                              {selectedSummary.isStarred ? "Stern entfernen (S)" : "Mit Stern markieren (S)"}
+                              {selectedSummary.isStarred ? txt.removeStarWithKey : txt.addStarWithKey}
                             </MenuItem>
                           </>
                         )}
                         <MenuItem icon={<Keyboard20Regular />} onClick={() => setShortcutsOpen(true)}>
-                          Tastenkürzel (?)
+                          {txt.shortcutsWithKey}
                         </MenuItem>
                         <MenuItem
                           icon={darkCanvas ? <WeatherSunny20Regular /> : <WeatherMoon20Regular />}
                           onClick={() => setDarkCanvas((v) => !v)}
                         >
-                          {darkCanvas ? "Helle E-Mail-Ansicht (Original)" : "Dunkle E-Mail-Ansicht"}
+                          {darkCanvas ? txt.lightMailViewOriginal : txt.darkMailView}
                         </MenuItem>
                       </MenuList>
                     </MenuPopover>
@@ -2236,14 +2240,14 @@ export function MailView({
               <div style={{ marginLeft: "auto", display: "flex", gap: 2 }}>
                 {selectedSummary && (
                   <>
-                    <Tooltip content={selectedSummary.isUnread ? "Als gelesen markieren (U)" : "Als ungelesen markieren (U)"} relationship="label">
+                    <Tooltip content={selectedSummary.isUnread ? txt.markReadWithKey : txt.markUnreadWithKey} relationship="label">
                       <Button
                         appearance="subtle"
                         icon={selectedSummary.isUnread ? <MailRead20Regular /> : <MailUnread20Regular />}
                         onClick={() => toggleUnread(null, selectedSummary)}
                       />
                     </Tooltip>
-                    <Tooltip content={selectedSummary.isStarred ? "Stern entfernen (S)" : "Mit Stern markieren (S)"} relationship="label">
+                    <Tooltip content={selectedSummary.isStarred ? txt.removeStarWithKey : txt.addStarWithKey} relationship="label">
                       <Button
                         appearance="subtle"
                         aria-pressed={selectedSummary.isStarred}
@@ -2253,11 +2257,11 @@ export function MailView({
                     </Tooltip>
                   </>
                 )}
-                <Tooltip content="Tastenkürzel (?)" relationship="label">
+                <Tooltip content={txt.shortcutsWithKey} relationship="label">
                   <Button appearance="subtle" icon={<Keyboard20Regular />} onClick={() => setShortcutsOpen(true)} />
                 </Tooltip>
                 <Tooltip
-                  content={darkCanvas ? "Helle E-Mail-Ansicht (Original)" : "Dunkle E-Mail-Ansicht"}
+                  content={darkCanvas ? txt.lightMailViewOriginal : txt.darkMailView}
                   relationship="label"
                 >
                   <Button
@@ -2293,8 +2297,8 @@ export function MailView({
                       type="button"
                       className="thread-collapse-bar"
                       onClick={() => setShowMiddleMessages(true)}
-                      title={`${hiddenMiddleCount} weitere Nachrichten anzeigen`}
-                      aria-label={`${hiddenMiddleCount} weitere Nachrichten anzeigen`}
+                      title={txt.showMoreMessages(hiddenMiddleCount)}
+                      aria-label={txt.showMoreMessages(hiddenMiddleCount)}
                     >
                       <div className="thread-collapse-pill">{hiddenMiddleCount}</div>
                       <div className="thread-collapse-line" />
@@ -2329,7 +2333,7 @@ export function MailView({
                   icon={<ArrowReply20Regular />}
                   onClick={() => handleReply(latestMessage)}
                 >
-                  Antworten
+                  {txt.reply}
                 </Button>
                 <Button
                   appearance="secondary"
@@ -2338,7 +2342,7 @@ export function MailView({
                   icon={<ArrowReplyAll20Regular />}
                   onClick={() => handleReplyAll(latestMessage)}
                 >
-                  Allen antworten
+                  {txt.replyAll}
                 </Button>
                 <Button
                   appearance="secondary"
@@ -2347,7 +2351,7 @@ export function MailView({
                   icon={<ArrowForward20Regular />}
                   onClick={() => handleForward(latestMessage)}
                 >
-                  Weiterleiten
+                  {txt.forward}
                 </Button>
               </div>
             </div>
@@ -2360,11 +2364,11 @@ export function MailView({
       <Dialog open={shortcutsOpen} onOpenChange={(_, d) => setShortcutsOpen(d.open)}>
         <DialogSurface style={{ maxWidth: 420 }}>
           <DialogBody>
-            <DialogTitle>Tastenkürzel</DialogTitle>
+            <DialogTitle>{txt.shortcutsTitle}</DialogTitle>
             <DialogContent>
               <table style={{ width: "100%", borderCollapse: "collapse" }}>
                 <tbody>
-                  {SHORTCUTS.map(([keys, what]) => (
+                  {mailShortcuts(txt).map(([keys, what]) => (
                     <tr key={keys}>
                       <td style={{ padding: "4px 12px 4px 0", whiteSpace: "nowrap" }}>
                         <kbd className="xc-kbd">{keys}</kbd>
@@ -2377,7 +2381,7 @@ export function MailView({
             </DialogContent>
             <DialogActions>
               <Button appearance="primary" onClick={() => setShortcutsOpen(false)}>
-                Schließen
+                {txt.close}
               </Button>
             </DialogActions>
           </DialogBody>

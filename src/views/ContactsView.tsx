@@ -14,6 +14,7 @@ import { ask } from "@tauri-apps/plugin-dialog";
 import { Account, api, Contact } from "../api/tauri";
 import { ContextMenu, type ContextMenuState } from "../components/ContextMenu";
 import { loadPaneWidth, ResizeHandle, savePaneWidth } from "../components/ResizeHandle";
+import { contactsText } from "../i18n/messages/contacts";
 
 interface Props {
   activeAccount: Account | null;
@@ -26,6 +27,7 @@ type StatusKind = "info" | "error";
 const SEARCH_DEBOUNCE_MS = 200;
 
 export function ContactsView({ activeAccount, refreshTick, onMailToContact }: Props) {
+  const t = contactsText.use();
   const [query, setQuery] = useState("");
   const [debouncedQuery, setDebouncedQuery] = useState("");
   const [contacts, setContacts] = useState<Contact[]>([]);
@@ -78,7 +80,7 @@ export function ContactsView({ activeAccount, refreshTick, onMailToContact }: Pr
       setLoadError("");
     } catch (e) {
       if (seq !== loadSeqRef.current) return;
-      setLoadError(`Kontakte konnten nicht geladen werden: ${String(e)}`);
+      setLoadError(contactsText.get().loadError(String(e)));
     } finally {
       if (seq === loadSeqRef.current) {
         setLoading(false);
@@ -130,7 +132,7 @@ export function ContactsView({ activeAccount, refreshTick, onMailToContact }: Pr
   const saveContact = async () => {
     if (!activeAccount) return;
     if (!displayName.trim() && !email.trim()) {
-      showError("Bitte Name oder E-Mail eingeben.");
+      showError(t.nameOrEmailRequired);
       return;
     }
     try {
@@ -145,28 +147,30 @@ export function ContactsView({ activeAccount, refreshTick, onMailToContact }: Pr
         notes: notes.trim(),
       });
       setSelected(saved);
-      showInfo("Kontakt gespeichert.");
+      showInfo(t.saved);
       await loadContacts();
     } catch (e) {
-      showError(`Kontakt konnte nicht gespeichert werden: ${String(e)}`);
+      showError(t.saveError(String(e)));
     }
   };
 
   const deleteContactWithConfirm = async (c: Contact) => {
     if (!activeAccount) return;
     const name = c.displayName.trim() || c.primaryEmail.trim();
-    const confirmed = await ask(
-      `Möchtest du ${name ? `„${name}“` : "diesen Kontakt"} wirklich löschen? Der Kontakt wird auch in deinen Google-Kontakten gelöscht.`,
-      { title: "Kontakt löschen", kind: "warning", okLabel: "Löschen", cancelLabel: "Abbrechen" }
-    );
+    const confirmed = await ask(t.confirmDelete(name), {
+      title: t.deleteContact,
+      kind: "warning",
+      okLabel: t.delete,
+      cancelLabel: t.cancel,
+    });
     if (!confirmed) return;
     try {
       await api.deleteContact(activeAccount.id, c.resourceName);
       if (selected?.resourceName === c.resourceName) resetForm();
-      showInfo("Kontakt gelöscht.");
+      showInfo(t.deleted);
       await loadContacts();
     } catch (e) {
-      showError(`Kontakt konnte nicht gelöscht werden: ${String(e)}`);
+      showError(t.deleteError(String(e)));
     }
   };
 
@@ -187,24 +191,24 @@ export function ContactsView({ activeAccount, refreshTick, onMailToContact }: Pr
         ...(c.primaryEmail
           ? [
               {
-                label: "E-Mail schreiben",
+                label: t.sendEmail,
                 icon: <Mail20Regular />,
                 onClick: () => onMailToContact(c.primaryEmail),
               },
               {
-                label: "E-Mail-Adresse kopieren",
+                label: t.copyEmail,
                 icon: <Copy20Regular />,
                 onClick: () => {
                   navigator.clipboard
                     .writeText(c.primaryEmail)
-                    .catch((err) => showError(`E-Mail-Adresse konnte nicht kopiert werden: ${String(err)}`));
+                    .catch((err) => showError(t.copyError(String(err))));
                 },
               },
               { type: "separator" as const },
             ]
           : []),
         {
-          label: "Kontakt löschen",
+          label: t.deleteContact,
           icon: <Delete20Regular />,
           danger: true,
           onClick: () => {
@@ -233,18 +237,18 @@ export function ContactsView({ activeAccount, refreshTick, onMailToContact }: Pr
         <div style={{ padding: 14, display: "flex", flexDirection: "column", gap: 10 }}>
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
             <Text size={500} weight="semibold">
-              Kontakte
+              {t.title}
             </Text>
             <Button appearance="primary" size="small" icon={<PersonAdd20Regular />} onClick={resetForm}>
-              Neu
+              {t.new}
             </Button>
           </div>
           <Input
-            placeholder="Kontakte durchsuchen..."
-            aria-label="Kontakte durchsuchen"
+            placeholder={t.searchPlaceholder}
+            aria-label={t.searchLabel}
             value={query}
             onChange={(_, d) => setQuery(d.value)}
-            contentAfter={loading && loadedOnce ? <Spinner size="extra-tiny" aria-label="Suche läuft" /> : undefined}
+            contentAfter={loading && loadedOnce ? <Spinner size="extra-tiny" aria-label={t.searching} /> : undefined}
           />
           {loadError && (
             <MessageBar intent="error">
@@ -256,7 +260,7 @@ export function ContactsView({ activeAccount, refreshTick, onMailToContact }: Pr
         <div style={{ flex: 1, overflowY: "auto" }}>
           {showInitialSpinner && (
             <div style={{ padding: 24, display: "flex", justifyContent: "center" }}>
-              <Spinner size="small" label="Kontakte werden geladen..." />
+              <Spinner size="small" label={t.loading} />
             </div>
           )}
 
@@ -264,21 +268,21 @@ export function ContactsView({ activeAccount, refreshTick, onMailToContact }: Pr
             (trimmedSearch ? (
               <div style={{ padding: "24px 14px", textAlign: "center" }}>
                 <Text size={300} block>
-                  Keine Treffer für „{trimmedSearch}“
+                  {t.noResults(trimmedSearch)}
                 </Text>
                 <Text size={200} style={{ opacity: 0.68, marginTop: 4 }} block>
-                  Prüfe die Schreibweise oder suche nach Name, E-Mail oder Firma.
+                  {t.noResultsHint}
                 </Text>
               </div>
             ) : (
               <div style={{ padding: "24px 14px", textAlign: "center" }}>
                 <Text size={300} weight="semibold" block>
-                  Keine Kontakte
+                  {t.noContacts}
                 </Text>
                 <Text size={200} style={{ opacity: 0.68, marginTop: 4 }} block>
                   {activeAccount
-                    ? "Lege mit „Neu“ einen Kontakt an oder synchronisiere dein Google-Konto."
-                    : "Verbinde in den Einstellungen ein Google-Konto, um deine Kontakte zu sehen."}
+                    ? t.noContactsHint
+                    : t.noAccountHint}
                 </Text>
               </div>
             ))}
@@ -352,31 +356,31 @@ export function ContactsView({ activeAccount, refreshTick, onMailToContact }: Pr
       <main style={{ flex: 1, padding: 24, overflowY: "auto" }}>
         <div style={{ maxWidth: 480, display: "flex", flexDirection: "column", gap: 12 }}>
           <Text size={500} weight="semibold">
-            {selected ? "Kontakt bearbeiten" : "Neuer Kontakt"}
+            {selected ? t.editContact : t.newContact}
           </Text>
-          <Input placeholder="Name" aria-label="Name" value={displayName} onChange={(_, d) => setDisplayName(d.value)} />
-          <Input placeholder="E-Mail" aria-label="E-Mail" value={email} onChange={(_, d) => setEmail(d.value)} />
-          <Input placeholder="Telefon" aria-label="Telefon" value={phone} onChange={(_, d) => setPhone(d.value)} />
+          <Input placeholder={t.name} aria-label={t.name} value={displayName} onChange={(_, d) => setDisplayName(d.value)} />
+          <Input placeholder={t.email} aria-label={t.email} value={email} onChange={(_, d) => setEmail(d.value)} />
+          <Input placeholder={t.phone} aria-label={t.phone} value={phone} onChange={(_, d) => setPhone(d.value)} />
           <Input
-            placeholder="Organisation / Firma"
-            aria-label="Organisation / Firma"
+            placeholder={t.organization}
+            aria-label={t.organization}
             value={organization}
             onChange={(_, d) => setOrganization(d.value)}
           />
-          <Textarea placeholder="Notizen" aria-label="Notizen" value={notes} onChange={(_, d) => setNotes(d.value)} rows={4} />
+          <Textarea placeholder={t.notes} aria-label={t.notes} value={notes} onChange={(_, d) => setNotes(d.value)} rows={4} />
 
           <div style={{ display: "flex", gap: 8, marginTop: 4 }}>
             <Button appearance="primary" icon={<Save20Regular />} onClick={saveContact}>
-              Speichern
+              {t.save}
             </Button>
             {email && (
               <Button appearance="secondary" icon={<Mail20Regular />} onClick={() => onMailToContact(email)}>
-                E-Mail schreiben
+                {t.sendEmail}
               </Button>
             )}
             {selected && (
               <Button appearance="subtle" icon={<Delete20Regular />} onClick={() => deleteContactWithConfirm(selected)}>
-                Löschen
+                {t.delete}
               </Button>
             )}
           </div>

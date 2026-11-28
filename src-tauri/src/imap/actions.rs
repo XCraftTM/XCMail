@@ -4,7 +4,9 @@
 
 use super::connect::ImapSession;
 use super::folders::{self, label_for_folder, split_message_id};
+use super::step_err;
 use super::sync::list_folders;
+use crate::i18n::{is_en, tr};
 use crate::models::{ImapAccountConfig, MailMessage};
 use futures::TryStreamExt;
 use std::collections::BTreeMap;
@@ -130,7 +132,12 @@ pub async fn ensure_role_folder(session: &mut ImapSession, config: &mut ImapAcco
                 // Created meanwhile by another client is fine; anything else is an error.
                 let (list, _) = list_folders(session).await?;
                 if !list.iter().any(|f| f.name == name) {
-                    return Err(format!("Ordner „{}“ konnte nicht angelegt werden: {e}", folders::decode_utf7(&name)));
+                    let shown = folders::decode_utf7(&name);
+                    return Err(if is_en() {
+                        format!("Couldn't create the folder \"{shown}\": {e}")
+                    } else {
+                        format!("Ordner „{shown}“ konnte nicht angelegt werden: {e}")
+                    });
                 }
             }
             name
@@ -170,7 +177,7 @@ pub async fn apply_label_change(
 
     let mut local = Vec::new();
     for (folder, items) in by_folder {
-        let mailbox = session.select(&folder).await.map_err(|e| format!("Ordner öffnen: {e}"))?;
+        let mailbox = session.select(&folder).await.map_err(step_err("Ordner öffnen", "Opening folder"))?;
         let validity = mailbox.uid_validity.unwrap_or(0);
         let items: Vec<_> = items.into_iter().filter(|(v, ..)| *v == validity).collect();
         if items.is_empty() {
@@ -188,10 +195,10 @@ pub async fn apply_label_change(
                     let _: Vec<_> = session
                         .uid_store(uids.join(","), format!("{sign}FLAGS.SILENT ({flag})"))
                         .await
-                        .map_err(|e| format!("Markieren: {e}"))?
+                        .map_err(step_err("Markieren", "Flagging"))?
                         .try_collect()
                         .await
-                        .map_err(|e| format!("Markieren: {e}"))?;
+                        .map_err(step_err("Markieren", "Flagging"))?;
                 }
             }
         }
@@ -205,13 +212,13 @@ pub async fn apply_label_change(
                 Target::Folder(name) => name.clone(),
                 Target::Spam => match &roles.spam {
                     Some(s) => s.clone(),
-                    None => return Err("Dieses Konto hat keinen Spam-Ordner.".into()),
+                    None => return Err(tr("Dieses Konto hat keinen Spam-Ordner.", "This account has no spam folder.")),
                 },
                 Target::Role(role) => {
                     let (name, changed) = ensure_role_folder(session, config, *role).await?;
                     config_changed |= changed;
                     // ensure_role_folder may have listed folders: select the source again.
-                    session.select(&folder).await.map_err(|e| format!("Ordner öffnen: {e}"))?;
+                    session.select(&folder).await.map_err(step_err("Ordner öffnen", "Opening folder"))?;
                     name
                 }
             };
@@ -250,63 +257,71 @@ pub async fn apply_label_change(
 /// Moves messages (UIDs in the selected folder): MOVE where supported, else COPY + delete.
 async fn move_uids(session: &mut ImapSession, set: &str, dest: &str, can_move: bool, uidplus: bool) -> Result<(), String> {
     if can_move {
-        return session.uid_mv(set, dest).await.map_err(|e| format!("Verschieben: {e}"));
+        return session.uid_mv(set, dest).await.map_err(step_err("Verschieben", "Moving"));
     }
-    session.uid_copy(set, dest).await.map_err(|e| format!("Kopieren: {e}"))?;
+    session.uid_copy(set, dest).await.map_err(step_err("Kopieren", "Copying"))?;
     let _: Vec<_> = session
         .uid_store(set, "+FLAGS.SILENT (\\Deleted)")
         .await
-        .map_err(|e| format!("Verschieben: {e}"))?
+        .map_err(step_err("Verschieben", "Moving"))?
         .try_collect()
         .await
-        .map_err(|e| format!("Verschieben: {e}"))?;
+        .map_err(step_err("Verschieben", "Moving"))?;
     // UID EXPUNGE removes only these messages; plain EXPUNGE also anything else marked deleted.
     if uidplus {
         let _: Vec<_> = session
             .uid_expunge(set)
             .await
-            .map_err(|e| format!("Verschieben: {e}"))?
+            .map_err(step_err("Verschieben", "Moving"))?
             .try_collect()
             .await
-            .map_err(|e| format!("Verschieben: {e}"))?;
+            .map_err(step_err("Verschieben", "Moving"))?;
     } else {
         let _: Vec<_> = session
             .expunge()
             .await
-            .map_err(|e| format!("Verschieben: {e}"))?
+            .map_err(step_err("Verschieben", "Moving"))?
             .try_collect()
             .await
-            .map_err(|e| format!("Verschieben: {e}"))?;
+            .map_err(step_err("Verschieben", "Moving"))?;
     }
     Ok(())
 }
 
 /// The full raw message from the server (source view, attachments, .eml export).
 pub async fn fetch_raw(session: &mut ImapSession, message_id: &str) -> Result<Vec<u8>, String> {
-    let (folder, validity, uid) = split_message_id(message_id).ok_or("Unbekannte Nachrichten-ID")?;
-    let mailbox = session.examine(folder).await.map_err(|e| format!("Ordner öffnen: {e}"))?;
+    let (folder, validity, uid) = split_message_id(message_id).ok_or_else(|| tr("Unbekannte Nachrichten-ID", "Unknown message ID"))?;
+    let mailbox = session.examine(folder).await.map_err(step_err("Ordner öffnen", "Opening folder"))?;
     if mailbox.uid_validity.unwrap_or(0) != validity {
-        return Err("Der Ordner wurde auf dem Server neu nummeriert. Bitte synchronisieren (F5) und erneut versuchen.".into());
+        return Err(tr(
+            "Der Ordner wurde auf dem Server neu nummeriert. Bitte synchronisieren (F5) und erneut versuchen.",
+            "The folder was renumbered on the server. Please sync (F5) and try again.",
+        ));
     }
     let fetches: Vec<_> = session
         .uid_fetch(uid.to_string(), "(UID BODY.PEEK[])")
         .await
-        .map_err(|e| format!("Nachricht laden: {e}"))?
+        .map_err(step_err("Nachricht laden", "Loading message"))?
         .try_collect()
         .await
-        .map_err(|e| format!("Nachricht laden: {e}"))?;
+        .map_err(step_err("Nachricht laden", "Loading message"))?;
     fetches
         .iter()
         .find(|f| f.uid == Some(uid))
         .and_then(|f| f.body())
         .map(<[u8]>::to_vec)
-        .ok_or_else(|| "Die Nachricht ist auf dem Server nicht mehr da (verschoben oder gelöscht). Bitte synchronisieren (F5).".into())
+        .ok_or_else(|| {
+            tr(
+                "Die Nachricht ist auf dem Server nicht mehr da (verschoben oder gelöscht). Bitte synchronisieren (F5).",
+                "The message is no longer on the server (moved or deleted). Please sync (F5).",
+            )
+        })
 }
 
 /// Decoded bytes of attachment number `index` (as numbered by `parse::parse_message`).
 pub fn attachment_bytes(raw: &[u8], index: usize) -> Result<Vec<u8>, String> {
-    let msg = mail_parser::MessageParser::new().parse(raw).ok_or("Nachricht nicht lesbar")?;
-    let part = msg.attachments().nth(index).ok_or("Anhang nicht gefunden")?;
+    let msg = mail_parser::MessageParser::new().parse(raw).ok_or_else(|| tr("Nachricht nicht lesbar", "Message not readable"))?;
+    let part = msg.attachments().nth(index).ok_or_else(|| tr("Anhang nicht gefunden", "Attachment not found"))?;
     Ok(part.decoded().into_owned())
 }
 
@@ -315,7 +330,14 @@ pub async fn append(session: &mut ImapSession, folder: &str, flags: &str, raw: &
     session
         .append(folder, Some(flags), None, raw)
         .await
-        .map_err(|e| format!("Ablegen in „{}“: {e}", folders::decode_utf7(folder)))
+        .map_err(|e| {
+            let shown = folders::decode_utf7(folder);
+            if is_en() {
+                format!("Saving to \"{shown}\": {e}")
+            } else {
+                format!("Ablegen in „{shown}“: {e}")
+            }
+        })
 }
 
 #[cfg(test)]

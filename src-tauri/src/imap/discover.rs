@@ -53,7 +53,7 @@ fn domain_of(email: &str) -> Option<String> {
 fn resolver() -> Result<TokioResolver, String> {
     TokioResolver::builder_tokio()
         .and_then(|b| b.build())
-        .map_err(|e| format!("DNS nicht verfügbar: {e}"))
+        .map_err(|e| format!("{}: {e}", crate::i18n::tr("DNS nicht verfügbar", "DNS not available")))
 }
 
 /// (host, port) of the best SRV record, or None (also for "." = service not offered).
@@ -112,6 +112,11 @@ fn server(host: &str, port: u16, security: TlsMode) -> ServerConfig {
     ServerConfig { host: host.to_string(), port, security }
 }
 
+/// Where the servers were found: the MX record.
+fn mx_source(host: &str) -> String {
+    format!("{}: {host}", crate::i18n::tr("MX-Eintrag", "MX record"))
+}
+
 pub async fn discover(email: &str) -> Result<Option<DiscoveredServers>, String> {
     let Some(domain) = domain_of(email) else { return Ok(None) };
     let resolver = resolver()?;
@@ -152,7 +157,7 @@ pub async fn discover(email: &str) -> Result<Option<DiscoveredServers>, String> 
             imap: None,
             smtp: None,
             provider: Some(provider.to_string()),
-            source: format!("MX-Eintrag: {}", mx_host.unwrap_or_default()),
+            source: mx_source(&mx_host.unwrap_or_default()),
         }));
     }
     if let Some(host) = &mx_host {
@@ -175,11 +180,11 @@ pub async fn discover(email: &str) -> Result<Option<DiscoveredServers>, String> 
         return Ok(None);
     }
     let source = if from_srv {
-        "SRV-Einträge der Domain".to_string()
+        crate::i18n::tr("SRV-Einträge der Domain", "the domain's SRV records")
     } else if let Some(host) = mx_host.filter(|h| imap.as_ref().is_some_and(|s| &s.host == h)) {
-        format!("MX-Eintrag: {host}")
+        mx_source(&host)
     } else {
-        "übliche Servernamen".to_string()
+        crate::i18n::tr("übliche Servernamen", "common server names")
     };
     Ok(Some(DiscoveredServers { imap, smtp, provider: None, source }))
 }

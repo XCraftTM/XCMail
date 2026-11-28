@@ -10,6 +10,7 @@ import {
 } from "@fluentui/react-components";
 import { Add20Regular, Checkmark16Regular, Settings20Regular } from "@fluentui/react-icons";
 import { Account } from "../api/tauri";
+import { mailText } from "../i18n/messages/mail";
 
 interface Props {
   accounts: Account[];
@@ -26,6 +27,7 @@ export function AccountSwitcher({
   onAddAccount,
   onOpenSettings,
 }: Props) {
+  const t = mailText.use();
   return (
     <Popover positioning="below-end">
       <PopoverTrigger disableButtonEnhancement>
@@ -40,7 +42,7 @@ export function AccountSwitcher({
             padding: "4px 6px",
             borderRadius: 20,
           }}
-          title={activeAccount ? `${activeAccount.displayName} (${activeAccount.email})` : "Konto wählen"}
+          title={activeAccount ? `${activeAccount.displayName} (${activeAccount.email})` : t.chooseAccount}
         >
           <Avatar
             name={activeAccount?.displayName ?? "XCMail"}
@@ -123,10 +125,10 @@ export function AccountSwitcher({
 
         <div style={{ display: "flex", flexDirection: "column", gap: 4, paddingTop: 8 }}>
           <Button appearance="subtle" icon={<Add20Regular />} style={{ justifyContent: "flex-start" }} onClick={onAddAccount}>
-            Weiteres Konto hinzufügen
+            {t.addAccount}
           </Button>
           <Button appearance="subtle" icon={<Settings20Regular />} style={{ justifyContent: "flex-start" }} onClick={onOpenSettings}>
-            Konten &amp; Einstellungen verwalten
+            {t.manageAccounts}
           </Button>
         </div>
       </PopoverSurface>

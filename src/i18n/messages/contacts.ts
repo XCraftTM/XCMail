@@ -1,0 +1,81 @@
+import { defineMessages } from "../index";
+
+/** Texts of the contacts view (src/views/ContactsView.tsx). */
+export const contactsText = defineMessages({
+  de: {
+    title: "Kontakte",
+    new: "Neu",
+    searchPlaceholder: "Kontakte durchsuchen...",
+    searchLabel: "Kontakte durchsuchen",
+    searching: "Suche läuft",
+    loading: "Kontakte werden geladen...",
+    noResults: (query: string) => `Keine Treffer für „${query}“`,
+    noResultsHint: "Prüfe die Schreibweise oder suche nach Name, E-Mail oder Firma.",
+    noContacts: "Keine Kontakte",
+    noContactsHint: "Lege mit „Neu“ einen Kontakt an oder synchronisiere dein Google-Konto.",
+    noAccountHint: "Verbinde in den Einstellungen ein Google-Konto, um deine Kontakte zu sehen.",
+
+    editContact: "Kontakt bearbeiten",
+    newContact: "Neuer Kontakt",
+    name: "Name",
+    email: "E-Mail",
+    phone: "Telefon",
+    organization: "Organisation / Firma",
+    notes: "Notizen",
+    save: "Speichern",
+    sendEmail: "E-Mail schreiben",
+    delete: "Löschen",
+    cancel: "Abbrechen",
+
+    copyEmail: "E-Mail-Adresse kopieren",
+    deleteContact: "Kontakt löschen",
+
+    loadError: (err: string) => `Kontakte konnten nicht geladen werden: ${err}`,
+    nameOrEmailRequired: "Bitte Name oder E-Mail eingeben.",
+    saved: "Kontakt gespeichert.",
+    saveError: (err: string) => `Kontakt konnte nicht gespeichert werden: ${err}`,
+    deleted: "Kontakt gelöscht.",
+    deleteError: (err: string) => `Kontakt konnte nicht gelöscht werden: ${err}`,
+    copyError: (err: string) => `E-Mail-Adresse konnte nicht kopiert werden: ${err}`,
+    confirmDelete: (name: string) =>
+      `Möchtest du ${name ? `„${name}“` : "diesen Kontakt"} wirklich löschen? Der Kontakt wird auch in deinen Google-Kontakten gelöscht.`,
+  },
+  en: {
+    title: "Contacts",
+    new: "New",
+    searchPlaceholder: "Search contacts...",
+    searchLabel: "Search contacts",
+    searching: "Searching",
+    loading: "Loading contacts...",
+    noResults: (query: string) => `No results for "${query}"`,
+    noResultsHint: "Check the spelling or search by name, email or company.",
+    noContacts: "No contacts",
+    noContactsHint: "Create a contact with \"New\" or sync your Google account.",
+    noAccountHint: "Connect a Google account in Settings to see your contacts.",
+
+    editContact: "Edit contact",
+    newContact: "New contact",
+    name: "Name",
+    email: "Email",
+    phone: "Phone",
+    organization: "Organization / Company",
+    notes: "Notes",
+    save: "Save",
+    sendEmail: "Send email",
+    delete: "Delete",
+    cancel: "Cancel",
+
+    copyEmail: "Copy email address",
+    deleteContact: "Delete contact",
+
+    loadError: (err: string) => `Couldn't load contacts: ${err}`,
+    nameOrEmailRequired: "Please enter a name or email.",
+    saved: "Contact saved.",
+    saveError: (err: string) => `Couldn't save contact: ${err}`,
+    deleted: "Contact deleted.",
+    deleteError: (err: string) => `Couldn't delete contact: ${err}`,
+    copyError: (err: string) => `Couldn't copy email address: ${err}`,
+    confirmDelete: (name: string) =>
+      `Delete ${name ? `"${name}"` : "this contact"}? It will also be deleted from your Google Contacts.`,
+  },
+});

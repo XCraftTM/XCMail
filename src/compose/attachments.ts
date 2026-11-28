@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { composeText } from "../i18n/messages/compose";
 
 /**
  * Hands a file the user dropped onto the app to the backend, which stores it in XCMail's
@@ -11,7 +12,7 @@ import { invoke } from "@tauri-apps/api/core";
 export async function stageAttachment(file: File): Promise<string> {
   const bytes = new Uint8Array(await file.arrayBuffer());
   return invoke<string>("stage_attachment", bytes, {
-    headers: { "X-File-Name": encodeURIComponent(file.name || "anhang") },
+    headers: { "X-File-Name": encodeURIComponent(file.name || composeText.get().attachmentFileName) },
   });
 }
 

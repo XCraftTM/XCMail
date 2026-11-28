@@ -1,3 +1,4 @@
+use crate::i18n::tr;
 use crate::models::{Contact, UpsertContactRequest};
 use crate::oauth::GoogleAuth;
 use reqwest::Client;
@@ -49,7 +50,7 @@ impl ContactsClient {
                 if sync_token.is_some() && is_expired_sync_token_error(status.as_u16(), &body) {
                     return Ok((vec![], vec![], None, true));
                 }
-                return Err(format!("People API Fehler ({status})"));
+                return Err(format!("{} ({status})", tr("People API Fehler", "People API error")));
             }
             let json: Value = resp.json().await.map_err(|e| e.to_string())?;
 
@@ -88,7 +89,7 @@ impl ContactsClient {
             .await
             .map_err(|e| e.to_string())?;
         if !resp.status().is_success() {
-            return Err(format!("Kontakt konnte nicht geladen werden ({})", resp.status()));
+            return Err(format!("{} ({})", tr("Kontakt konnte nicht geladen werden", "Couldn't load the contact"), resp.status()));
         }
         resp.json().await.map_err(|e| e.to_string())
     }
@@ -146,10 +147,10 @@ impl ContactsClient {
         };
 
         if !resp.status().is_success() {
-            return Err(format!("Kontakt speichern fehlgeschlagen ({})", resp.status()));
+            return Err(format!("{} ({})", tr("Kontakt speichern fehlgeschlagen", "Saving the contact failed"), resp.status()));
         }
         let json: Value = resp.json().await.map_err(|e| e.to_string())?;
-        parse_contact(&req.account_id, &json).ok_or_else(|| "Ungültige Kontakt-Antwort".to_string())
+        parse_contact(&req.account_id, &json).ok_or_else(|| tr("Ungültige Kontakt-Antwort", "Invalid contact response"))
     }
 
     pub async fn delete_contact(&self, account_id: &str, resource_name: &str) -> Result<(), String> {
@@ -162,7 +163,7 @@ impl ContactsClient {
             .await
             .map_err(|e| e.to_string())?;
         if !resp.status().is_success() {
-            return Err(format!("Kontakt löschen fehlgeschlagen ({})", resp.status()));
+            return Err(format!("{} ({})", tr("Kontakt löschen fehlgeschlagen", "Deleting the contact failed"), resp.status()));
         }
         Ok(())
     }
@@ -317,7 +318,7 @@ fn parse_contact(account_id: &str, item: &Value) -> Option<Contact> {
         .and_then(|n| n["displayName"].as_str())
         .filter(|s| !s.is_empty())
         .map(|s| s.to_string())
-        .unwrap_or_else(|| if primary_email.is_empty() { "(Unbenannt)".to_string() } else { primary_email.clone() });
+        .unwrap_or_else(|| if primary_email.is_empty() { tr("(Unbenannt)", "(Unnamed)") } else { primary_email.clone() });
     let organization = item["organizations"]
         .as_array()
         .and_then(|a| a.first())

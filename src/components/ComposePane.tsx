@@ -89,6 +89,7 @@ import {
 import { ContextMenu, type ContextMenuEntry, type ContextMenuState } from "./ContextMenu";
 import { TableBuilderDialog } from "./TableBuilderDialog";
 import { CodeBlockDialog, LinkDialog } from "./InsertDialogs";
+import { composeText } from "../i18n/messages/compose";
 
 type TextRange = { start: number; end: number };
 
@@ -220,6 +221,7 @@ function insertBlock(el: HTMLTextAreaElement, start: number, end: number, block:
 }
 
 export function ComposePane({ tab, accounts, appTheme = "dark", onChange, onSent, onSavedDraft, onDiscard }: Props) {
+  const t = composeText.use();
   const [surfaceDark, setSurfaceDark] = useState(() => loadSurfaceDark(appTheme));
   const toggleSurface = () => {
     setSurfaceDark((dark) => {
@@ -343,15 +345,15 @@ export function ComposePane({ tab, accounts, appTheme = "dark", onChange, onSent
     const el = sourceRef.current;
     if (!el) return;
     if (format === "markdown") {
-      if (cmd === "bold") wrapSelection(el, "**", "**", "fett");
-      else if (cmd === "italic") wrapSelection(el, "*", "*", "kursiv");
-      else if (cmd === "underline") wrapSelection(el, "<u>", "</u>", "unterstrichen");
+      if (cmd === "bold") wrapSelection(el, "**", "**", t.phBold);
+      else if (cmd === "italic") wrapSelection(el, "*", "*", t.phItalic);
+      else if (cmd === "underline") wrapSelection(el, "<u>", "</u>", t.phUnderline);
       else prefixLines(el, "- ");
     } else {
-      if (cmd === "bold") wrapSelection(el, "<strong>", "</strong>", "fett");
-      else if (cmd === "italic") wrapSelection(el, "<em>", "</em>", "kursiv");
-      else if (cmd === "underline") wrapSelection(el, "<u>", "</u>", "unterstrichen");
-      else wrapSelection(el, "<ul>\n  <li>", "</li>\n</ul>", "Eintrag");
+      if (cmd === "bold") wrapSelection(el, "<strong>", "</strong>", t.phBold);
+      else if (cmd === "italic") wrapSelection(el, "<em>", "</em>", t.phItalic);
+      else if (cmd === "underline") wrapSelection(el, "<u>", "</u>", t.phUnderline);
+      else wrapSelection(el, "<ul>\n  <li>", "</li>\n</ul>", t.phListItem);
     }
   };
 
@@ -362,17 +364,17 @@ export function ComposePane({ tab, accounts, appTheme = "dark", onChange, onSent
     const accepted = files.filter((f) => f.type.startsWith("image/"));
     const tooBig = accepted.filter((f) => f.size > MAX_INLINE_IMAGE_BYTES);
     if (tooBig.length > 0) {
-      notify({ intent: "warning", title: "Bild zu groß", body: `${tooBig.map((f) => f.name).join(", ")}: max. 10 MB pro eingebettetem Bild. Als Anhang senden?` });
+      notify({ intent: "warning", title: t.imageTooLarge, body: t.imageTooLargeBody(tooBig.map((f) => f.name).join(", ")) });
     }
     const usable = accepted.filter((f) => f.size <= MAX_INLINE_IMAGE_BYTES);
     if (usable.length === 0) return;
     let added: InlineImage[];
     try {
       added = await Promise.all(
-        usable.map(async (f) => ({ id: newInlineImageId(), name: f.name || "bild.png", dataUrl: await readFileAsDataUrl(f) }))
+        usable.map(async (f) => ({ id: newInlineImageId(), name: f.name || `${t.imageFileBase}.png`, dataUrl: await readFileAsDataUrl(f) }))
       );
     } catch (e) {
-      notify({ intent: "error", title: "Bild konnte nicht gelesen werden", body: errorText(e) });
+      notify({ intent: "error", title: t.imageReadFailed, body: errorText(e) });
       return;
     }
     const current = tabRef.current;
@@ -416,7 +418,7 @@ export function ComposePane({ tab, accounts, appTheme = "dark", onChange, onSent
   // ---- Attachments ----------------------------------------------------------------------------
 
   const pickAttachments = async () => {
-    const selected = await open({ multiple: true, title: "Dateien anhängen" });
+    const selected = await open({ multiple: true, title: t.attachDialogTitle });
     if (!selected) return;
     const files = Array.isArray(selected) ? selected : [selected];
     onChange({
@@ -434,7 +436,7 @@ export function ComposePane({ tab, accounts, appTheme = "dark", onChange, onSent
     const paths = results.flatMap((r) => (r.status === "fulfilled" ? [r.value] : []));
     const failed = results.filter((r) => r.status === "rejected") as PromiseRejectedResult[];
     if (failed.length > 0) {
-      notify({ intent: "error", title: "Anhang konnte nicht hinzugefügt werden", body: errorText(failed[0].reason) });
+      notify({ intent: "error", title: t.attachmentFailed, body: errorText(failed[0].reason) });
     }
     if (paths.length > 0) {
       onChange({
@@ -495,11 +497,11 @@ export function ComposePane({ tab, accounts, appTheme = "dark", onChange, onSent
   const handleSend = async () => {
     const current = tabRef.current;
     if (current.to.length === 0 && current.cc.length === 0 && current.bcc.length === 0) {
-      setError("Bitte mindestens einen Empfänger angeben.");
+      setError(t.needRecipient);
       return;
     }
     if (stagingCount > 0) {
-      setError("Anhänge werden noch hinzugefügt – bitte kurz warten.");
+      setError(t.attachmentsPending);
       return;
     }
     setSending(true);
@@ -507,7 +509,7 @@ export function ComposePane({ tab, accounts, appTheme = "dark", onChange, onSent
     try {
       await api.sendMail(buildRequest());
       onSent(current.id);
-      notify({ intent: "success", title: "Nachricht gesendet", body: current.subject.trim() || undefined });
+      notify({ intent: "success", title: t.sent, body: current.subject.trim() || undefined });
     } catch (e) {
       setError(errorText(e));
     } finally {
@@ -521,7 +523,7 @@ export function ComposePane({ tab, accounts, appTheme = "dark", onChange, onSent
     try {
       await api.saveGmailDraft(buildRequest());
       onSavedDraft(tabRef.current.id);
-      notify({ intent: "success", title: "Entwurf in Gmail gespeichert" });
+      notify({ intent: "success", title: t.draftSaved });
     } catch (e) {
       setError(errorText(e));
     } finally {
@@ -590,7 +592,7 @@ export function ComposePane({ tab, accounts, appTheme = "dark", onChange, onSent
           canvas.getContext("2d")!.putImageData(new ImageData(new Uint8ClampedArray(rgba), size.width, size.height), 0, 0);
           const blob = await new Promise<Blob | null>((res) => canvas.toBlob(res, "image/png"));
           if (blob) {
-            withRange(range, () => insertImages([new File([blob], "bild.png", { type: "image/png" })]));
+            withRange(range, () => insertImages([new File([blob], `${t.imageFileBase}.png`, { type: "image/png" })]));
             return;
           }
         }
@@ -611,7 +613,7 @@ export function ComposePane({ tab, accounts, appTheme = "dark", onChange, onSent
         const images: File[] = [];
         for (const item of items) {
           const type = item.types.find((t) => t.startsWith("image/"));
-          if (type) images.push(new File([await item.getType(type)], `bild.${type.split("/")[1]}`, { type }));
+          if (type) images.push(new File([await item.getType(type)], `${t.imageFileBase}.${type.split("/")[1]}`, { type }));
         }
         if (images.length > 0) {
           withRange(range, () => insertImages(images));
@@ -623,8 +625,8 @@ export function ComposePane({ tab, accounts, appTheme = "dark", onChange, onSent
     } catch {
       notify({
         intent: "info",
-        title: "Bitte mit Strg+V einfügen",
-        body: "Der Zugriff auf die Zwischenablage über das Menü wurde vom System verweigert.",
+        title: t.pasteWithKeyboard,
+        body: t.clipboardDenied,
       });
     }
   };
@@ -647,52 +649,52 @@ export function ComposePane({ tab, accounts, appTheme = "dark", onChange, onSent
       });
 
     const items: ContextMenuEntry[] = [
-      { label: "Rückgängig (Strg+Z)", icon: <ArrowUndo20Regular />, onClick: () => withRange(range, () => document.execCommand("undo")) },
-      { label: "Wiederholen (Strg+Y)", icon: <ArrowRedo20Regular />, onClick: () => withRange(range, () => document.execCommand("redo")) },
+      { label: t.undo, icon: <ArrowUndo20Regular />, onClick: () => withRange(range, () => document.execCommand("undo")) },
+      { label: t.redo, icon: <ArrowRedo20Regular />, onClick: () => withRange(range, () => document.execCommand("redo")) },
       { type: "separator" },
-      { label: "Ausschneiden (Strg+X)", icon: <Cut20Regular />, disabled: !hasSelection, onClick: () => withRange(range, () => document.execCommand("cut")) },
-      { label: "Kopieren (Strg+C)", icon: <Copy20Regular />, disabled: !hasSelection, onClick: () => withRange(range, () => document.execCommand("copy")) },
-      { label: "Einfügen (Strg+V)", icon: <ClipboardPaste20Regular />, onClick: () => pasteFromClipboard(range) },
-      { label: "Alles auswählen (Strg+A)", icon: <SelectAllOn20Regular />, onClick: () => withRange({ start: 0, end: el.value.length }, () => {}) },
+      { label: t.cut, icon: <Cut20Regular />, disabled: !hasSelection, onClick: () => withRange(range, () => document.execCommand("cut")) },
+      { label: t.copy, icon: <Copy20Regular />, disabled: !hasSelection, onClick: () => withRange(range, () => document.execCommand("copy")) },
+      { label: t.paste, icon: <ClipboardPaste20Regular />, onClick: () => pasteFromClipboard(range) },
+      { label: t.selectAll, icon: <SelectAllOn20Regular />, onClick: () => withRange({ start: 0, end: el.value.length }, () => {}) },
       { type: "separator" },
-      { label: "Fett", icon: <TextBold20Regular />, onClick: wrap("bold") },
-      { label: "Kursiv", icon: <TextItalic20Regular />, onClick: wrap("italic") },
-      { label: "Durchgestrichen", icon: <TextStrikethrough20Regular />, onClick: wrap("strike") },
-      { label: "Inline-Code", icon: <Code20Regular />, onClick: wrap("code") },
-      { label: "Link…", icon: <Link20Regular />, onClick: () => setLinkDialog({ initialText: selected, asButton: false, range }) },
+      { label: t.bold, icon: <TextBold20Regular />, onClick: wrap("bold") },
+      { label: t.italic, icon: <TextItalic20Regular />, onClick: wrap("italic") },
+      { label: t.strikethrough, icon: <TextStrikethrough20Regular />, onClick: wrap("strike") },
+      { label: t.inlineCode, icon: <Code20Regular />, onClick: wrap("code") },
+      { label: t.linkMenu, icon: <Link20Regular />, onClick: () => setLinkDialog({ initialText: selected, asButton: false, range }) },
       { type: "separator" },
       tabular
         ? {
-            label: "Auswahl in Tabelle umwandeln…",
+            label: t.tableFromSelection,
             icon: <Table20Regular />,
             onClick: () => setTableDialog({ initial: parseDelimited(selected), range }),
           }
-        : { label: "Tabelle…", icon: <Table20Regular />, onClick: () => setTableDialog({ range }) },
-      { label: "Code-Block…", icon: <CodeBlock20Regular />, onClick: () => setCodeDialog({ initialCode: selected, range }) },
-      { label: "Überschrift", icon: <TextHeader2Regular />, onClick: block(heading(fmt, selected)) },
-      { label: "Nummerierte Liste", icon: <TextNumberListLtr20Regular />, onClick: block(numberedList(fmt, selected)) },
-      { label: "Aufgabenliste", icon: <TaskListSquareLtr20Regular />, onClick: block(taskList(fmt, selected)) },
-      { label: "Zitat", icon: <TextQuote20Regular />, onClick: block(quote(fmt, selected)) },
-      { label: "Trennlinie", icon: <LineHorizontal120Regular />, onClick: () => withRange(atEnd, (t) => insertBlock(t, atEnd.start, atEnd.end, divider(fmt))) },
-      { label: "Button…", icon: <Button20Regular />, onClick: () => setLinkDialog({ initialText: selected, asButton: true, range }) },
-      { label: "Bild…", icon: <Image20Regular />, onClick: () => withRange(atEnd, () => imageInputRef.current?.click()) },
+        : { label: t.tableMenu, icon: <Table20Regular />, onClick: () => setTableDialog({ range }) },
+      { label: t.codeBlockMenu, icon: <CodeBlock20Regular />, onClick: () => setCodeDialog({ initialCode: selected, range }) },
+      { label: t.heading, icon: <TextHeader2Regular />, onClick: block(heading(fmt, selected)) },
+      { label: t.numberedList, icon: <TextNumberListLtr20Regular />, onClick: block(numberedList(fmt, selected)) },
+      { label: t.taskList, icon: <TaskListSquareLtr20Regular />, onClick: block(taskList(fmt, selected)) },
+      { label: t.quote, icon: <TextQuote20Regular />, onClick: block(quote(fmt, selected)) },
+      { label: t.divider, icon: <LineHorizontal120Regular />, onClick: () => withRange(atEnd, (t) => insertBlock(t, atEnd.start, atEnd.end, divider(fmt))) },
+      { label: t.buttonMenu, icon: <Button20Regular />, onClick: () => setLinkDialog({ initialText: selected, asButton: true, range }) },
+      { label: t.imageMenu, icon: <Image20Regular />, onClick: () => withRange(atEnd, () => imageInputRef.current?.click()) },
       ...(fmt === "markdown"
         ? [
             {
-              label: "Fußnote",
+              label: t.footnote,
               icon: <TextFootnote20Regular />,
               onClick: () =>
                 withRange(atEnd, (t) => {
                   // Definition at the end first (keeps the cursor position valid), then the marker.
                   const n = nextFootnoteNumber(t.value);
-                  const definition = `${t.value.endsWith("\n") ? "\n" : "\n\n"}[^${n}]: Fußnotentext`;
+                  const definition = `${t.value.endsWith("\n") ? "\n" : "\n\n"}[^${n}]: ${composeText.get().phFootnote}`;
                   replaceRange(t, t.value.length, t.value.length, definition);
                   replaceRange(t, atEnd.start, atEnd.end, `[^${n}]`);
                 }),
             } as ContextMenuEntry,
           ]
         : []),
-      { label: `Datum (${today()})`, icon: <CalendarToday20Regular />, onClick: () => withRange(atEnd, (t) => replaceRange(t, atEnd.start, atEnd.end, today())) },
+      { label: t.dateMenu(today()), icon: <CalendarToday20Regular />, onClick: () => withRange(atEnd, (t) => replaceRange(t, atEnd.start, atEnd.end, today())) },
     ];
     setSourceMenu({ x: e.clientX, y: e.clientY, items });
   };
@@ -703,12 +705,8 @@ export function ComposePane({ tab, accounts, appTheme = "dark", onChange, onSent
       className="compose-source"
       value={source}
       spellCheck={format === "markdown"}
-      aria-label={format === "markdown" ? "Markdown-Text" : "HTML-Quelltext"}
-      placeholder={
-        format === "markdown"
-          ? "# Überschrift\n\n**Fett**, *kursiv*, ~~durchgestrichen~~, `Code`\n\n- Liste\n- [x] Aufgabe erledigt\n- [ ] Aufgabe offen\n\n| Spalte | Wert |\n| --- | --- |\n| A | 1 |\n\n```js\nconsole.log(\"Hallo\");\n```\n\n> Zitat\n\nFußnote[^1]\n\n[^1]: Text der Fußnote"
-          : "<p>Hallo,</p>\n<p>hier kannst du <strong>HTML</strong> direkt schreiben.</p>"
-      }
+      aria-label={format === "markdown" ? t.markdownAria : t.htmlAria}
+      placeholder={format === "markdown" ? t.markdownPlaceholder : t.htmlPlaceholder}
       onChange={(e) => setSource(e.target.value)}
       onPaste={handlePaste}
       onContextMenu={openSourceContextMenu}
@@ -725,7 +723,7 @@ export function ComposePane({ tab, accounts, appTheme = "dark", onChange, onSent
 
   const preview = (
     <iframe
-      title="Vorschau der E-Mail"
+      title={t.previewTitle}
       className="compose-preview"
       sandbox=""
       srcDoc={previewHtml}
@@ -759,22 +757,22 @@ export function ComposePane({ tab, accounts, appTheme = "dark", onChange, onSent
       {fileDragActive && (
         <div className="compose-drop-overlay" aria-hidden="true">
           <ArrowUpload24Regular />
-          <span>Loslassen zum Anhängen</span>
-          <span className="compose-drop-hint">Bilder in den Text ziehen, um sie einzufügen</span>
+          <span>{t.dropToAttach}</span>
+          <span className="compose-drop-hint">{t.dropImagesHint}</span>
         </div>
       )}
 
       {/* Top Compose Action Bar */}
       <div className="reading-toolbar" ref={toolbarRef} style={{ gap: 6 }}>
-        <Tooltip content="Senden (Strg+Enter)" relationship="description">
+        <Tooltip content={t.sendTooltip} relationship="description">
           <Button appearance="primary" icon={<Send20Regular />} disabled={sending} onClick={handleSend}>
-            {sending ? "Sende..." : "Senden"}
+            {sending ? t.sending : t.send}
           </Button>
         </Tooltip>
 
         <ToolbarButton
           compact={compact}
-          label={savingDraft ? "Speichere..." : compact ? "Als Entwurf speichern" : "Entwurf"}
+          label={savingDraft ? t.saving : compact ? t.saveDraftLong : t.saveDraftShort}
           appearance="subtle"
           icon={<Save20Regular />}
           disabled={savingDraft}
@@ -783,7 +781,7 @@ export function ComposePane({ tab, accounts, appTheme = "dark", onChange, onSent
 
         <div className="toolbar-divider" />
 
-        <Tooltip content={format === "rich" ? "Fett (Strg+B)" : "Fett"} relationship="label">
+        <Tooltip content={format === "rich" ? t.boldShortcut : t.bold} relationship="label">
           <Button
             appearance="subtle"
             size="small"
@@ -793,7 +791,7 @@ export function ComposePane({ tab, accounts, appTheme = "dark", onChange, onSent
             onClick={() => execFmt("bold")}
           />
         </Tooltip>
-        <Tooltip content={format === "rich" ? "Kursiv (Strg+I)" : "Kursiv"} relationship="label">
+        <Tooltip content={format === "rich" ? t.italicShortcut : t.italic} relationship="label">
           <Button
             appearance="subtle"
             size="small"
@@ -803,7 +801,7 @@ export function ComposePane({ tab, accounts, appTheme = "dark", onChange, onSent
             onClick={() => execFmt("italic")}
           />
         </Tooltip>
-        <Tooltip content={format === "rich" ? "Unterstrichen (Strg+U)" : "Unterstrichen"} relationship="label">
+        <Tooltip content={format === "rich" ? t.underlineShortcut : t.underline} relationship="label">
           <Button
             appearance="subtle"
             size="small"
@@ -813,7 +811,7 @@ export function ComposePane({ tab, accounts, appTheme = "dark", onChange, onSent
             onClick={() => execFmt("underline")}
           />
         </Tooltip>
-        <Tooltip content="Aufzählungsliste" relationship="label">
+        <Tooltip content={t.bulletList} relationship="label">
           <Button
             appearance="subtle"
             size="small"
@@ -823,7 +821,7 @@ export function ComposePane({ tab, accounts, appTheme = "dark", onChange, onSent
             onClick={() => execFmt("insertUnorderedList")}
           />
         </Tooltip>
-        <Tooltip content="Bild in den Text einfügen (auch per Einfügen oder Hineinziehen)" relationship="label">
+        <Tooltip content={t.insertImageTooltip} relationship="label">
           <Button
             appearance="subtle"
             size="small"
@@ -846,7 +844,7 @@ export function ComposePane({ tab, accounts, appTheme = "dark", onChange, onSent
         />
         <ToolbarButton
           compact={compact}
-          label={compact ? "Dateien anhängen" : "Anhängen"}
+          label={compact ? t.attachLong : t.attachShort}
           appearance="subtle"
           size="small"
           icon={<Attach20Regular />}
@@ -854,7 +852,7 @@ export function ComposePane({ tab, accounts, appTheme = "dark", onChange, onSent
         />
 
         <div style={{ marginLeft: "auto", display: "flex", alignItems: "center", gap: 4 }}>
-          <Tooltip content={surfaceDark ? "Helle Schreibfläche" : "Dunkle Schreibfläche"} relationship="label">
+          <Tooltip content={surfaceDark ? t.surfaceLight : t.surfaceDark} relationship="label">
             <Button
               appearance="subtle"
               icon={surfaceDark ? <WeatherSunny20Regular /> : <WeatherMoon20Regular />}
@@ -865,7 +863,7 @@ export function ComposePane({ tab, accounts, appTheme = "dark", onChange, onSent
           </Tooltip>
           <ToolbarButton
             compact={compact}
-            label={compact ? "Entwurf verwerfen" : "Verwerfen"}
+            label={compact ? t.discardLong : t.discardShort}
             appearance="subtle"
             icon={<Delete20Regular />}
             onClick={() => onDiscard(tab.id)}
@@ -880,7 +878,7 @@ export function ComposePane({ tab, accounts, appTheme = "dark", onChange, onSent
           // A Menu sizes to its content, so full addresses are always readable.
           <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
             <Text size={300} style={{ width: 42, opacity: 0.72, flexShrink: 0 }}>
-              Von
+              {t.from}
             </Text>
             <Menu positioning="below-start">
               <MenuTrigger disableButtonEnhancement>
@@ -918,13 +916,13 @@ export function ComposePane({ tab, accounts, appTheme = "dark", onChange, onSent
 
         <div style={{ display: "flex", alignItems: "flex-start", gap: 10 }}>
           <Text size={300} style={{ width: 42, paddingTop: 7, opacity: 0.72, flexShrink: 0 }}>
-            An
+            {t.to}
           </Text>
           <EmailChipInput
             accountId={tab.accountId}
             values={tab.to}
             onChange={(to) => onChange({ ...tabRef.current, to })}
-            placeholder="Empfänger eingeben (Space / Enter / Komma)..."
+            placeholder={t.toPlaceholder}
           />
           <Button appearance="subtle" size="small" onClick={() => setShowCcBcc((v) => !v)} style={{ marginTop: 3 }}>
             Cc/Bcc
@@ -941,7 +939,7 @@ export function ComposePane({ tab, accounts, appTheme = "dark", onChange, onSent
                 accountId={tab.accountId}
                 values={tab.cc}
                 onChange={(cc) => onChange({ ...tabRef.current, cc })}
-                placeholder="Cc hinzufügen..."
+                placeholder={t.ccPlaceholder}
               />
             </div>
             <div style={{ display: "flex", alignItems: "flex-start", gap: 10 }}>
@@ -952,14 +950,14 @@ export function ComposePane({ tab, accounts, appTheme = "dark", onChange, onSent
                 accountId={tab.accountId}
                 values={tab.bcc}
                 onChange={(bcc) => onChange({ ...tabRef.current, bcc })}
-                placeholder="Bcc hinzufügen..."
+                placeholder={t.bccPlaceholder}
               />
             </div>
           </>
         )}
 
         <Input
-          placeholder="Betreff hinzufügen"
+          placeholder={t.subjectPlaceholder}
           value={tab.subject}
           onChange={(_, d) => onChange({ ...tabRef.current, subject: d.value })}
           appearance="underline"
@@ -986,8 +984,8 @@ export function ComposePane({ tab, accounts, appTheme = "dark", onChange, onSent
                 <span>{p.split(/[\\/]/).pop()}</span>
                 <button
                   type="button"
-                  aria-label={`Anhang ${p.split(/[\\/]/).pop()} entfernen`}
-                  title="Anhang entfernen"
+                  aria-label={t.removeAttachmentNamed(p.split(/[\\/]/).pop() ?? "")}
+                  title={t.removeAttachment}
                   onClick={() => onChange({ ...tabRef.current, attachments: tabRef.current.attachments.filter((x) => x !== p) })}
                   style={{ background: "transparent", border: "none", cursor: "pointer", color: "inherit", display: "flex" }}
                 >
@@ -997,7 +995,7 @@ export function ComposePane({ tab, accounts, appTheme = "dark", onChange, onSent
             ))}
             {stagingCount > 0 && (
               <Text size={200} style={{ opacity: 0.7 }}>
-                {stagingCount === 1 ? "1 Anhang wird hinzugefügt..." : `${stagingCount} Anhänge werden hinzugefügt...`}
+                {t.attachmentsStaging(stagingCount)}
               </Text>
             )}
           </div>
@@ -1015,7 +1013,7 @@ export function ComposePane({ tab, accounts, appTheme = "dark", onChange, onSent
             size="small"
             selectedValue={format}
             onTabSelect={(_, d) => switchFormat(d.value as ComposeFormat)}
-            aria-label="Format der Nachricht"
+            aria-label={t.formatAria}
           >
             {(Object.keys(COMPOSE_FORMAT_LABELS) as ComposeFormat[]).map((f) => (
               <Tab key={f} value={f}>
@@ -1029,11 +1027,11 @@ export function ComposePane({ tab, accounts, appTheme = "dark", onChange, onSent
               appearance="subtle"
               selectedValue={effectiveView}
               onTabSelect={(_, d) => setSourceView(d.value as SourceView)}
-              aria-label="Ansicht"
+              aria-label={t.viewAria}
             >
-              <Tab value="edit">Bearbeiten</Tab>
-              <Tab value="preview">Vorschau</Tab>
-              <Tab value="split">Geteilt</Tab>
+              <Tab value="edit">{t.viewEdit}</Tab>
+              <Tab value="preview">{t.viewPreview}</Tab>
+              <Tab value="split">{t.viewSplit}</Tab>
             </TabList>
           )}
         </div>
@@ -1048,7 +1046,7 @@ export function ComposePane({ tab, accounts, appTheme = "dark", onChange, onSent
               contentEditable
               role="textbox"
               aria-multiline="true"
-              aria-label="Nachricht"
+              aria-label={t.messageAria}
               onInput={syncBody}
               onKeyUp={refreshFormatState}
               onMouseUp={refreshFormatState}

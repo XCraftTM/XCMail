@@ -37,6 +37,8 @@ import {
 import { Account, api, CalendarEvent, CalendarInfo, MailMessage } from "../api/tauri";
 import { ContextMenu, type ContextMenuState } from "../components/ContextMenu";
 import { loadPaneWidth, ResizeHandle, savePaneWidth } from "../components/ResizeHandle";
+import { dateLocale, useLang, type Lang } from "../i18n";
+import { calendarText } from "../i18n/messages/calendar";
 
 interface Props {
   accounts: Account[];
@@ -49,7 +51,6 @@ interface Props {
 }
 
 type ViewMode = "month" | "week" | "day";
-const WEEKDAYS = ["Mo", "Di", "Mi", "Do", "Fr", "Sa", "So"];
 const START_HOUR = 6;
 const END_HOUR = 22;
 const HOUR_HEIGHT = 54;
@@ -57,7 +58,6 @@ const HOURS = Array.from({ length: END_HOUR - START_HOUR }, (_, i) => START_HOUR
 const GRID_HEIGHT = HOURS.length * HOUR_HEIGHT;
 const MIN_EVENT_HEIGHT = 26;
 const HOUR_MS = 3_600_000;
-const LOAD_ERROR_PREFIX = "Kalender konnten nicht geladen werden: ";
 
 /** A timed event as drawn in one day column of the week/day grid. */
 interface TimedLayoutItem {
@@ -73,6 +73,9 @@ interface TimedLayoutItem {
 }
 
 export function CalendarView({ accounts, activeAccount, sidebarOpen, onToggleSidebar, refreshTick, prefillMail, onConsumePrefill }: Props) {
+  const t = calendarText.use();
+  const lang = useLang();
+  const weekdays = useMemo(() => weekdayNames(lang), [lang]);
   const [viewMode, setViewMode] = useState<ViewMode>("month");
   const [anchorDate, setAnchorDate] = useState(() => new Date());
   const [calendars, setCalendars] = useState<CalendarInfo[]>([]);
@@ -121,7 +124,7 @@ export function CalendarView({ accounts, activeAccount, sidebarOpen, onToggleSid
     openCreateModal(new Date(), undefined, prefillMail.accountId);
     setTitle(prefillMail.subject);
     setAttendees(prefillMail.fromEmail);
-    setDescription(`Aus E-Mail von ${prefillMail.fromRaw}:\n\n${prefillMail.snippet}`);
+    setDescription(t.prefillDescription(prefillMail.fromRaw, prefillMail.snippet));
     onConsumePrefill();
   }, [prefillMail]);
 
@@ -172,7 +175,7 @@ export function CalendarView({ accounts, activeAccount, sidebarOpen, onToggleSid
       return {
         rangeStart: mDays[0],
         rangeEnd: end,
-        headerLabel: d.toLocaleDateString("de-DE", { month: "long", year: "numeric" }),
+        headerLabel: d.toLocaleDateString(dateLocale(lang), { month: "long", year: "numeric" }),
         monthDays: mDays,
         weekDays: wDays,
       };
@@ -184,7 +187,7 @@ export function CalendarView({ accounts, activeAccount, sidebarOpen, onToggleSid
       return {
         rangeStart: wDays[0],
         rangeEnd: end,
-        headerLabel: `${wDays[0].toLocaleDateString("de-DE", { day: "2-digit", month: "short" })} – ${wDays[6].toLocaleDateString("de-DE", { day: "2-digit", month: "short", year: "numeric" })}`,
+        headerLabel: `${wDays[0].toLocaleDateString(dateLocale(lang), { day: "2-digit", month: "short" })} – ${wDays[6].toLocaleDateString(dateLocale(lang), { day: "2-digit", month: "short", year: "numeric" })}`,
         monthDays: mDays,
         weekDays: wDays,
       };
@@ -195,11 +198,11 @@ export function CalendarView({ accounts, activeAccount, sidebarOpen, onToggleSid
     return {
       rangeStart: d,
       rangeEnd: dayEnd,
-      headerLabel: d.toLocaleDateString("de-DE", { weekday: "long", day: "2-digit", month: "long", year: "numeric" }),
+      headerLabel: d.toLocaleDateString(dateLocale(lang), { weekday: "long", day: "2-digit", month: "long", year: "numeric" }),
       monthDays: mDays,
       weekDays: [d],
     };
-  }, [anchorDate, viewMode]);
+  }, [anchorDate, viewMode, lang]);
 
   // The visible range as of the latest render. loadLocal reads it from here, so a load that
   // runs after a long sync (whose closure is from an older render) still loads what is on
@@ -229,10 +232,10 @@ export function CalendarView({ accounts, activeAccount, sidebarOpen, onToggleSid
       if (seq !== loadSeqRef.current) return;
       setCalendars(cals);
       setEvents(evs);
-      setActionError((prev) => (prev.startsWith(LOAD_ERROR_PREFIX) ? "" : prev));
+      setActionError((prev) => (isLoadError(prev) ? "" : prev));
     } catch (e) {
       if (seq !== loadSeqRef.current) return;
-      setActionError(`${LOAD_ERROR_PREFIX}${String(e)}`);
+      setActionError(`${calendarText.get().loadErrorPrefix}${String(e)}`);
     } finally {
       if (seq === loadSeqRef.current) setLocalLoaded(true);
     }
@@ -272,7 +275,7 @@ export function CalendarView({ accounts, activeAccount, sidebarOpen, onToggleSid
     try {
       await api.setCalendarVisibility(cal.accountId, cal.id, !cal.isVisible);
     } catch (e) {
-      setActionError(`Sichtbarkeit von „${cal.summary}" konnte nicht geändert werden: ${String(e)}`);
+      setActionError(t.visibilityError(cal.summary, String(e)));
       return;
     }
     await loadLocal();
@@ -378,14 +381,14 @@ export function CalendarView({ accounts, activeAccount, sidebarOpen, onToggleSid
 
   const saveEvent = async () => {
     if (!editingAccountId || !title.trim()) {
-      setEditorError("Bitte einen Titel eingeben.");
+      setEditorError(t.titleRequired);
       return;
     }
     let startIso: string;
     let endIso: string;
     if (isAllDay) {
       if (endDateStr < dateStr) {
-        setEditorError("Das Ende darf nicht vor dem Beginn liegen.");
+        setEditorError(t.endBeforeStart);
         return;
       }
       // Google expects the day after the last day (exclusive end).
@@ -397,7 +400,7 @@ export function CalendarView({ accounts, activeAccount, sidebarOpen, onToggleSid
       const start = new Date(`${dateStr}T${startTime}:00`);
       const end = new Date(`${endDateStr}T${endTime}:00`);
       if (!(end > start)) {
-        setEditorError("Das Ende muss nach dem Beginn liegen.");
+        setEditorError(t.endNotAfterStart);
         return;
       }
       startIso = start.toISOString();
@@ -453,7 +456,7 @@ export function CalendarView({ accounts, activeAccount, sidebarOpen, onToggleSid
       if (editingId === ev.id) setEditorOpen(false);
       await loadLocal();
     } catch (e) {
-      onError(`Termin „${ev.title}" konnte nicht gelöscht werden: ${String(e)}`);
+      onError(t.deleteError(ev.title, String(e)));
     } finally {
       setDeleting(false);
     }
@@ -489,16 +492,16 @@ export function CalendarView({ accounts, activeAccount, sidebarOpen, onToggleSid
       x,
       y,
       items: [
-        { label: "Details anzeigen", icon: <CalendarLtr20Regular />, onClick: () => openDetail(ev) },
-        { label: "Termin bearbeiten", icon: <Edit20Regular />, onClick: () => openEditModal(ev) },
+        { label: t.showDetails, icon: <CalendarLtr20Regular />, onClick: () => openDetail(ev) },
+        { label: t.editEvent, icon: <Edit20Regular />, onClick: () => openEditModal(ev) },
         {
-          label: "Titel & Zeit kopieren",
+          label: t.copyTitleAndTime,
           icon: <Copy20Regular />,
           onClick: () =>
             navigator.clipboard.writeText(`${ev.title} (${formatEventRange(ev)})`),
         },
         { type: "separator" },
-        { label: "Termin löschen", icon: <Delete20Regular />, danger: true, onClick: () => void deleteEventById(ev) },
+        { label: t.deleteEvent, icon: <Delete20Regular />, danger: true, onClick: () => void deleteEventById(ev) },
       ],
     });
   };
@@ -593,10 +596,10 @@ export function CalendarView({ accounts, activeAccount, sidebarOpen, onToggleSid
   })();
   const stepLabel = (dir: -1 | 1) =>
     viewMode === "day"
-      ? dir < 0 ? "Vorheriger Tag" : "Nächster Tag"
+      ? dir < 0 ? t.prevDay : t.nextDay
       : viewMode === "week"
-        ? dir < 0 ? "Vorherige Woche" : "Nächste Woche"
-        : dir < 0 ? "Vorheriger Monat" : "Nächster Monat";
+        ? dir < 0 ? t.prevWeek : t.nextWeek
+        : dir < 0 ? t.prevMonth : t.nextMonth;
 
   return (
     <div className="cal-shell">
@@ -621,7 +624,7 @@ export function CalendarView({ accounts, activeAccount, sidebarOpen, onToggleSid
               style={{ borderRadius: 10, justifyContent: "center", flexShrink: 0 }}
               onClick={() => openCreateModal()}
             >
-              Neuer Termin
+              {t.newEvent}
             </Button>
 
             <div className="folder-scroll" style={{ gap: 10 }}>
@@ -639,7 +642,7 @@ export function CalendarView({ accounts, activeAccount, sidebarOpen, onToggleSid
 
                   {accCals.length === 0 && !syncing && (
                     <Text size={100} style={{ opacity: 0.55, padding: "2px 6px" }}>
-                      Keine Kalender geladen
+                      {t.noCalendarsLoaded}
                     </Text>
                   )}
 
@@ -649,7 +652,7 @@ export function CalendarView({ accounts, activeAccount, sidebarOpen, onToggleSid
                       className="cal-calendar-toggle"
                       role="checkbox"
                       aria-checked={cal.isVisible}
-                      aria-label={`Kalender ${cal.summary} anzeigen`}
+                      aria-label={t.showCalendar(cal.summary)}
                       tabIndex={0}
                       onClick={() => toggleCalendar(cal)}
                       onKeyDown={(e) => {
@@ -723,14 +726,14 @@ export function CalendarView({ accounts, activeAccount, sidebarOpen, onToggleSid
             <Button
               appearance="subtle"
               icon={<PanelLeft20Regular />}
-              title={sidebarOpen ? "Kalenderleiste ausblenden" : "Kalenderleiste einblenden"}
-              aria-label={sidebarOpen ? "Kalenderleiste ausblenden" : "Kalenderleiste einblenden"}
+              title={sidebarOpen ? t.hideSidebar : t.showSidebar}
+              aria-label={sidebarOpen ? t.hideSidebar : t.showSidebar}
               aria-expanded={sidebarOpen}
               onClick={onToggleSidebar}
             />
             {!sidebarOpen && (
               <Button appearance="primary" size="small" icon={<Add20Regular />} onClick={() => openCreateModal()}>
-                Neuer Termin
+                {t.newEvent}
               </Button>
             )}
             <Button
@@ -741,7 +744,7 @@ export function CalendarView({ accounts, activeAccount, sidebarOpen, onToggleSid
               onClick={() => step(-1)}
             />
             <Button appearance="subtle" onClick={() => setAnchorDate(new Date())}>
-              Heute
+              {t.today}
             </Button>
             <Button
               appearance="subtle"
@@ -768,7 +771,7 @@ export function CalendarView({ accounts, activeAccount, sidebarOpen, onToggleSid
               onClick={syncAllCalendars}
               disabled={syncing}
             >
-              Sync
+              {t.sync}
             </Button>
             <Button
               appearance={viewMode === "day" ? "primary" : "subtle"}
@@ -776,7 +779,7 @@ export function CalendarView({ accounts, activeAccount, sidebarOpen, onToggleSid
               aria-pressed={viewMode === "day"}
               onClick={() => setViewMode("day")}
             >
-              Tag
+              {t.viewDay}
             </Button>
             <Button
               appearance={viewMode === "week" ? "primary" : "subtle"}
@@ -784,7 +787,7 @@ export function CalendarView({ accounts, activeAccount, sidebarOpen, onToggleSid
               aria-pressed={viewMode === "week"}
               onClick={() => setViewMode("week")}
             >
-              Woche
+              {t.viewWeek}
             </Button>
             <Button
               appearance={viewMode === "month" ? "primary" : "subtle"}
@@ -792,7 +795,7 @@ export function CalendarView({ accounts, activeAccount, sidebarOpen, onToggleSid
               aria-pressed={viewMode === "month"}
               onClick={() => setViewMode("month")}
             >
-              Monat
+              {t.viewMonth}
             </Button>
           </div>
         </div>
@@ -819,7 +822,7 @@ export function CalendarView({ accounts, activeAccount, sidebarOpen, onToggleSid
                 icon={<PersonAdd20Regular />}
                 onClick={reconnectForCalendarScope}
               >
-                Kalender-Rechte aktualisieren
+                {t.updateCalendarAccess}
               </Button>
             )}
           </div>
@@ -845,8 +848,8 @@ export function CalendarView({ accounts, activeAccount, sidebarOpen, onToggleSid
               appearance="subtle"
               size="small"
               icon={<Dismiss20Regular />}
-              title="Meldung schließen"
-              aria-label="Meldung schließen"
+              title={t.dismissMessage}
+              aria-label={t.dismissMessage}
               onClick={() => setActionError("")}
             />
           </div>
@@ -855,7 +858,7 @@ export function CalendarView({ accounts, activeAccount, sidebarOpen, onToggleSid
         {initialLoading && (
           <div className="cal-loading" role="status">
             <Spinner size="tiny" />
-            <Text size={200}>Kalender wird geladen…</Text>
+            <Text size={200}>{t.loading}</Text>
           </div>
         )}
 
@@ -863,7 +866,7 @@ export function CalendarView({ accounts, activeAccount, sidebarOpen, onToggleSid
         {viewMode === "month" && (
           <>
             <div className="cal-month-header">
-              {WEEKDAYS.map((w) => (
+              {weekdays.map((w) => (
                 <div key={w} className="cal-month-header-cell">
                   {w}
                 </div>
@@ -881,8 +884,8 @@ export function CalendarView({ accounts, activeAccount, sidebarOpen, onToggleSid
                     className={`cal-day-cell ${isOtherMonth ? "other-month" : ""}`}
                     data-day={dayKey}
                     role="group"
-                    aria-label={`${day.toLocaleDateString("de-DE", { weekday: "long", day: "numeric", month: "long", year: "numeric" })}, ${countLabel(dayEvents.length)}`}
-                    aria-description="Eingabetaste: neuer Termin an diesem Tag. Pfeiltasten: anderer Tag."
+                    aria-label={`${day.toLocaleDateString(dateLocale(lang), { weekday: "long", day: "numeric", month: "long", year: "numeric" })}, ${t.eventCount(dayEvents.length)}`}
+                    aria-description={t.monthCellHint}
                     aria-current={isToday ? "date" : undefined}
                     tabIndex={dayKey === monthTabKey ? 0 : -1}
                     onFocus={() => setFocusDayKey(dayKey)}
@@ -913,15 +916,15 @@ export function CalendarView({ accounts, activeAccount, sidebarOpen, onToggleSid
                           <span className="cal-event-pill-text">
                             {!ev.isAllDay && (
                               <span style={{ opacity: 0.78, marginRight: 4 }}>
-                                {new Date(ev.startUnixMs).toLocaleTimeString("de-DE", { hour: "2-digit", minute: "2-digit" })}
+                                {new Date(ev.startUnixMs).toLocaleTimeString(dateLocale(lang), { hour: "2-digit", minute: "2-digit" })}
                               </span>
                             )}
                             {ev.title}
                           </span>
                           <button
                             className="cal-event-edit-btn"
-                            title="Termin bearbeiten"
-                            aria-label={`${ev.title} bearbeiten`}
+                            title={t.editEvent}
+                            aria-label={t.editEventNamed(ev.title)}
                             onClick={(e) => {
                               e.stopPropagation();
                               openEditModal(ev);
@@ -934,7 +937,7 @@ export function CalendarView({ accounts, activeAccount, sidebarOpen, onToggleSid
                     })}
                     {dayEvents.length > 4 && (
                       <Text size={100} style={{ opacity: 0.65, paddingLeft: 4 }}>
-                        +{dayEvents.length - 4} weitere
+                        {t.moreEvents(dayEvents.length - 4)}
                       </Text>
                     )}
                   </div>
@@ -969,7 +972,7 @@ export function CalendarView({ accounts, activeAccount, sidebarOpen, onToggleSid
                     }}
                   >
                     <div style={{ fontSize: 11.5, opacity: 0.7 }}>
-                      {day.toLocaleDateString("de-DE", { weekday: "short" })}
+                      {day.toLocaleDateString(dateLocale(lang), { weekday: "short" })}
                     </div>
                     <div className={`cal-day-num ${isToday ? "today" : ""}`} style={{ margin: "2px auto 0" }}>
                       {day.getDate()}
@@ -989,7 +992,7 @@ export function CalendarView({ accounts, activeAccount, sidebarOpen, onToggleSid
                 flexShrink: 0,
               }}
             >
-              <div style={{ fontSize: 10.5, opacity: 0.55, padding: "6px 6px 0", textAlign: "right" }}>Tag</div>
+              <div style={{ fontSize: 10.5, opacity: 0.55, padding: "6px 6px 0", textAlign: "right" }}>{t.allDayRow}</div>
               {weekDays.map((day) => {
                 const allDayEvs = eventsForDay(day).filter((ev) => ev.isAllDay);
                 return (
@@ -1021,8 +1024,8 @@ export function CalendarView({ accounts, activeAccount, sidebarOpen, onToggleSid
                           <span className="cal-event-pill-text">{ev.title}</span>
                           <button
                             className="cal-event-edit-btn"
-                            title="Termin bearbeiten"
-                            aria-label={`${ev.title} bearbeiten`}
+                            title={t.editEvent}
+                            aria-label={t.editEventNamed(ev.title)}
                             onClick={(e) => {
                               e.stopPropagation();
                               openEditModal(ev);
@@ -1059,8 +1062,8 @@ export function CalendarView({ accounts, activeAccount, sidebarOpen, onToggleSid
                       className="cal-time-col"
                       role="group"
                       tabIndex={0}
-                      aria-label={`${day.toLocaleDateString("de-DE", { weekday: "long", day: "numeric", month: "long", year: "numeric" })}, ${countLabel(timedLayout.length)} mit Uhrzeit`}
-                      aria-description="Eingabetaste: neuer Termin an diesem Tag um 09:00."
+                      aria-label={`${day.toLocaleDateString(dateLocale(lang), { weekday: "long", day: "numeric", month: "long", year: "numeric" })}, ${t.timedEventCount(timedLayout.length)}`}
+                      aria-description={t.timeColumnHint}
                       aria-current={isToday ? "date" : undefined}
                       onKeyDown={(e) => {
                         if (e.target !== e.currentTarget) return;
@@ -1125,8 +1128,8 @@ export function CalendarView({ accounts, activeAccount, sidebarOpen, onToggleSid
                               </div>
                               <button
                                 className="cal-event-edit-btn"
-                                title="Termin bearbeiten"
-                                aria-label={`${ev.title} bearbeiten`}
+                                title={t.editEvent}
+                                aria-label={t.editEventNamed(ev.title)}
                                 onClick={(btnEv) => {
                                   btnEv.stopPropagation();
                                   openEditModal(ev);
@@ -1256,14 +1259,14 @@ export function CalendarView({ accounts, activeAccount, sidebarOpen, onToggleSid
                   disabled={deleting}
                   onClick={() => void deleteEventById(detailEvent, setDetailError)}
                 >
-                  Löschen
+                  {t.delete}
                 </Button>
                 <Button
                   appearance="primary"
                   icon={<Edit20Regular />}
                   onClick={() => openEditModal(detailEvent)}
                 >
-                  Bearbeiten
+                  {t.edit}
                 </Button>
               </DialogActions>
             </DialogBody>
@@ -1275,7 +1278,7 @@ export function CalendarView({ accounts, activeAccount, sidebarOpen, onToggleSid
       <Dialog open={editorOpen} onOpenChange={(_, d) => !d.open && setEditorOpen(false)}>
         <DialogSurface style={{ maxWidth: 520, width: "92vw" }}>
           <DialogBody>
-            <DialogTitle>{editingId ? "Termin bearbeiten" : "Neuer Termin"}</DialogTitle>
+            <DialogTitle>{editingId ? t.editEvent : t.newEvent}</DialogTitle>
             <DialogContent style={{ display: "flex", flexDirection: "column", gap: 10, paddingTop: 4 }}>
               {accounts.length > 1 && !editingId && (
                 <Dropdown
@@ -1297,7 +1300,7 @@ export function CalendarView({ accounts, activeAccount, sidebarOpen, onToggleSid
 
               {editorCalendars.length > 0 && (
                 <Dropdown
-                  value={editorCalendars.find((c) => c.id === editingCalendarId)?.summary ?? "Primärer Kalender"}
+                  value={editorCalendars.find((c) => c.id === editingCalendarId)?.summary ?? t.primaryCalendar}
                   onOptionSelect={(_, d) => setEditingCalendarId(d.optionValue ?? "primary")}
                 >
                   {editorCalendars.map((c) => (
@@ -1308,12 +1311,12 @@ export function CalendarView({ accounts, activeAccount, sidebarOpen, onToggleSid
                 </Dropdown>
               )}
 
-              <Input placeholder="Titel" value={title} onChange={(_, d) => setTitle(d.value)} />
+              <Input placeholder={t.titlePlaceholder} value={title} onChange={(_, d) => setTitle(d.value)} />
               <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
-                <Text size={200} style={{ width: 48 }}>Beginn</Text>
+                <Text size={200} style={{ width: 48 }}>{t.start}</Text>
                 <Input
                   type="date"
-                  aria-label="Startdatum"
+                  aria-label={t.startDate}
                   value={dateStr}
                   onChange={(_, d) => changeStartDate(d.value)}
                   style={{ flex: 1 }}
@@ -1321,7 +1324,7 @@ export function CalendarView({ accounts, activeAccount, sidebarOpen, onToggleSid
                 {!isAllDay && (
                   <Input
                     type="time"
-                    aria-label="Startzeit"
+                    aria-label={t.startTime}
                     value={startTime}
                     onChange={(_, d) => setStartTime(d.value)}
                     style={{ flex: 1 }}
@@ -1329,10 +1332,10 @@ export function CalendarView({ accounts, activeAccount, sidebarOpen, onToggleSid
                 )}
               </div>
               <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
-                <Text size={200} style={{ width: 48 }}>Ende</Text>
+                <Text size={200} style={{ width: 48 }}>{t.end}</Text>
                 <Input
                   type="date"
-                  aria-label="Enddatum"
+                  aria-label={t.endDate}
                   value={endDateStr}
                   min={dateStr}
                   onChange={(_, d) => setEndDateStr(d.value)}
@@ -1341,37 +1344,37 @@ export function CalendarView({ accounts, activeAccount, sidebarOpen, onToggleSid
                 {!isAllDay && (
                   <Input
                     type="time"
-                    aria-label="Endzeit"
+                    aria-label={t.endTime}
                     value={endTime}
                     onChange={(_, d) => setEndTime(d.value)}
                     style={{ flex: 1 }}
                   />
                 )}
               </div>
-              <Checkbox label="Ganztägig" checked={isAllDay} onChange={(_, d) => setIsAllDay(Boolean(d.checked))} />
+              <Checkbox label={t.allDay} checked={isAllDay} onChange={(_, d) => setIsAllDay(Boolean(d.checked))} />
 
-              <Input placeholder="Ort / Meeting-Link" value={location} onChange={(_, d) => setLocation(d.value)} />
-              <Input placeholder="Teilnehmer (E-Mails, kommagetrennt)" value={attendees} onChange={(_, d) => setAttendees(d.value)} />
+              <Input placeholder={t.locationPlaceholder} value={location} onChange={(_, d) => setLocation(d.value)} />
+              <Input placeholder={t.attendeesPlaceholder} value={attendees} onChange={(_, d) => setAttendees(d.value)} />
 
               <Dropdown
                 value={
                   recurrence === "DAILY"
-                    ? "Täglich"
+                    ? t.repeatDaily
                     : recurrence === "WEEKLY"
-                      ? "Wöchentlich"
+                      ? t.repeatWeekly
                       : recurrence === "MONTHLY"
-                        ? "Monatlich"
-                        : "Einmalig"
+                        ? t.repeatMonthly
+                        : t.repeatNone
                 }
                 onOptionSelect={(_, d) => setRecurrence(d.optionValue ?? "NONE")}
               >
-                <Option value="NONE">Einmalig</Option>
-                <Option value="DAILY">Täglich</Option>
-                <Option value="WEEKLY">Wöchentlich</Option>
-                <Option value="MONTHLY">Monatlich</Option>
+                <Option value="NONE">{t.repeatNone}</Option>
+                <Option value="DAILY">{t.repeatDaily}</Option>
+                <Option value="WEEKLY">{t.repeatWeekly}</Option>
+                <Option value="MONTHLY">{t.repeatMonthly}</Option>
               </Dropdown>
 
-              <Textarea placeholder="Beschreibung" value={description} onChange={(_, d) => setDescription(d.value)} rows={4} />
+              <Textarea placeholder={t.descriptionPlaceholder} value={description} onChange={(_, d) => setDescription(d.value)} rows={4} />
 
               {editorError && (
                 <Text role="alert" size={200} style={{ color: "var(--colorPaletteRedForeground1)" }}>
@@ -1388,14 +1391,14 @@ export function CalendarView({ accounts, activeAccount, sidebarOpen, onToggleSid
                   style={{ marginRight: "auto" }}
                   onClick={() => void deleteEventById(editingEvent, setEditorError)}
                 >
-                  Löschen
+                  {t.delete}
                 </Button>
               )}
               <Button appearance="secondary" onClick={() => setEditorOpen(false)}>
-                Abbrechen
+                {t.cancel}
               </Button>
               <Button appearance="primary" icon={<Save20Regular />} disabled={saving} onClick={saveEvent}>
-                {saving ? "Speichere..." : "Speichern"}
+                {saving ? t.saving : t.save}
               </Button>
             </DialogActions>
           </DialogBody>
@@ -1419,20 +1422,20 @@ function formatEventRange(ev: CalendarEvent): string {
     const startKey = new Date(ev.startUnixMs).toISOString().slice(0, 10);
     const [y, m, d] = startKey.split("-").map(Number);
     const localDate = new Date(y, m - 1, d);
-    return `${localDate.toLocaleDateString("de-DE", { weekday: "long", day: "2-digit", month: "long", year: "numeric" })} · Ganztägig`;
+    return `${localDate.toLocaleDateString(dateLocale(), { weekday: "long", day: "2-digit", month: "long", year: "numeric" })} · ${calendarText.get().allDay}`;
   }
   const s = new Date(ev.startUnixMs);
   const e = new Date(ev.endUnixMs);
   const longDate: Intl.DateTimeFormatOptions = { weekday: "long", day: "2-digit", month: "long", year: "numeric" };
   if (s.toDateString() !== e.toDateString()) {
     // Overnight / multi-day timed event: name both days.
-    return `${s.toLocaleDateString("de-DE", longDate)}, ${formatTime(s)} – ${e.toLocaleDateString("de-DE", longDate)}, ${formatTime(e)}`;
+    return `${s.toLocaleDateString(dateLocale(), longDate)}, ${formatTime(s)} – ${e.toLocaleDateString(dateLocale(), longDate)}, ${formatTime(e)}`;
   }
-  return `${s.toLocaleDateString("de-DE", longDate)}, ${formatTime(s)} – ${formatTime(e)}`;
+  return `${s.toLocaleDateString(dateLocale(), longDate)}, ${formatTime(s)} – ${formatTime(e)}`;
 }
 
 function formatTime(d: Date): string {
-  return d.toLocaleTimeString("de-DE", { hour: "2-digit", minute: "2-digit" });
+  return d.toLocaleTimeString(dateLocale(), { hour: "2-digit", minute: "2-digit" });
 }
 
 /** Short time range for a chip: "09:00 – 10:00", or with dates when it spans midnight. */
@@ -1440,12 +1443,20 @@ function formatTimeSpan(ev: CalendarEvent): string {
   const s = new Date(ev.startUnixMs);
   const e = new Date(ev.endUnixMs);
   if (s.toDateString() === e.toDateString()) return `${formatTime(s)} – ${formatTime(e)}`;
-  const shortDate = (d: Date) => d.toLocaleDateString("de-DE", { day: "2-digit", month: "2-digit" });
+  const shortDate = (d: Date) => d.toLocaleDateString(dateLocale(), { day: "2-digit", month: "2-digit" });
   return `${shortDate(s)} ${formatTime(s)} – ${shortDate(e)} ${formatTime(e)}`;
 }
 
-function countLabel(n: number): string {
-  return n === 0 ? "keine Termine" : n === 1 ? "1 Termin" : `${n} Termine`;
+/** Short weekday names, Monday first (German without the trailing dot: "Mo", "Di", …). */
+function weekdayNames(lang: Lang): string[] {
+  const fmt = new Intl.DateTimeFormat(dateLocale(lang), { weekday: "short" });
+  // 1 January 2024 was a Monday.
+  return Array.from({ length: 7 }, (_, i) => fmt.format(new Date(2024, 0, 1 + i)).replace(/\.$/, ""));
+}
+
+/** Whether a banner message is a load error (in either language; it may have changed since). */
+function isLoadError(msg: string): boolean {
+  return Object.values(calendarText.tables).some((tb) => msg.startsWith(tb.loadErrorPrefix));
 }
 
 function eventAriaLabel(ev: CalendarEvent): string {
@@ -1464,20 +1475,17 @@ function isRecurringOccurrence(ev: CalendarEvent): boolean {
 
 /** Confirmation before deleting an event; the deletion also happens in Google Kalender. */
 async function confirmDeleteEvent(ev: CalendarEvent): Promise<boolean> {
-  const name = ev.title.trim() || "(Ohne Titel)";
+  const t = calendarText.get();
+  const name = ev.title.trim() || t.untitled;
   let text: string;
   if (isRecurringOccurrence(ev)) {
-    text =
-      `Soll dieses Vorkommen der Terminserie „${name}" (${formatEventRange(ev)}) gelöscht werden?\n\n` +
-      "Es wird auch in Google Kalender gelöscht. Die übrigen Termine der Serie bleiben erhalten.";
+    text = t.confirmDeleteOccurrence(name, formatEventRange(ev));
   } else if (ev.recurrenceRule) {
-    text =
-      `Soll die gesamte Terminserie „${name}" gelöscht werden?\n\n` +
-      "Alle Termine der Serie werden auch in Google Kalender gelöscht.";
+    text = t.confirmDeleteSeries(name);
   } else {
-    text = `Soll der Termin „${name}" (${formatEventRange(ev)}) gelöscht werden?\n\nEr wird auch in Google Kalender gelöscht.`;
+    text = t.confirmDeleteSingle(name, formatEventRange(ev));
   }
-  return ask(text, { title: "Termin löschen", kind: "warning", okLabel: "Löschen", cancelLabel: "Abbrechen" });
+  return ask(text, { title: t.deleteEvent, kind: "warning", okLabel: t.delete, cancelLabel: t.cancel });
 }
 
 /**

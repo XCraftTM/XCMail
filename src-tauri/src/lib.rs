@@ -62,7 +62,9 @@ where
     let db = db.clone();
     tauri::async_runtime::spawn_blocking(move || f(&db))
         .await
-        .map_err(|e| format!("Datenbank-Task fehlgeschlagen: {e}"))?
+        .map_err(|e| {
+            if i18n::is_en() { format!("Database task failed: {e}") } else { format!("Datenbank-Task fehlgeschlagen: {e}") }
+        })?
 }
 
 impl AppState {
@@ -189,7 +191,7 @@ async fn render_mail_html(
     let (acc, mid) = (account_id.clone(), message_id.clone());
     let mut msg = db_call(&state.db, move |db| db.get_message(&acc, &mid))
         .await?
-        .ok_or_else(|| "Nachricht nicht gefunden".to_string())?;
+        .ok_or_else(|| i18n::tr("Nachricht nicht gefunden", "Message not found"))?;
 
     let mut html = msg.body_html.clone();
 
@@ -485,7 +487,13 @@ async fn untrash_thread(
         db.apply_label_delta(&account_id, Some(&thread_id), None, &add, &["TRASH".to_string()])
     })
     .await?;
-    inbox.map_err(|e| format!("Aus dem Papierkorb geholt, aber nicht in den Posteingang verschoben: {e}"))
+    inbox.map_err(|e| {
+        if i18n::is_en() {
+            format!("Restored from the trash, but not moved to the inbox: {e}")
+        } else {
+            format!("Aus dem Papierkorb geholt, aber nicht in den Posteingang verschoben: {e}")
+        }
+    })
 }
 
 /// The attachment paths come from the frontend: only accept absolute paths to existing
@@ -503,7 +511,7 @@ async fn send_mail(state: State<'_, AppState>, request: ComposeRequest) -> Resul
     let acc_id = request.account_id.clone();
     let account = db_call(&state.db, move |db| db.get_account(&acc_id))
         .await?
-        .ok_or_else(|| "Account nicht gefunden".to_string())?;
+        .ok_or_else(|| i18n::tr("Account nicht gefunden", "Account not found"))?;
     if let Some((config, password)) = imap_context(&state, &account.id).await? {
         imap_send(&state, &account, config, password, &request).await?;
         remove_staged_attachments(&state, &request.attachment_paths);
@@ -532,10 +540,13 @@ fn outgoing_dir(state: &AppState) -> std::path::PathBuf {
 #[tauri::command]
 async fn stage_attachment(state: State<'_, AppState>, request: tauri::ipc::Request<'_>) -> Result<String, String> {
     let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else {
-        return Err("Ungültige Anhangsdaten".to_string());
+        return Err(i18n::tr("Ungültige Anhangsdaten", "Invalid attachment data"));
     };
     if bytes.len() > MAX_STAGED_ATTACHMENT_BYTES {
-        return Err("Anhänge dürfen höchstens 25 MiB groß sein.".to_string());
+        return Err(i18n::tr(
+            "Anhänge dürfen höchstens 25 MiB groß sein.",
+            "Attachments can be at most 25 MiB.",
+        ));
     }
     let raw_name = request
         .headers()
@@ -583,7 +594,7 @@ async fn save_gmail_draft(state: State<'_, AppState>, request: ComposeRequest) -
     let acc_id = request.account_id.clone();
     let account = db_call(&state.db, move |db| db.get_account(&acc_id))
         .await?
-        .ok_or_else(|| "Account nicht gefunden".to_string())?;
+        .ok_or_else(|| i18n::tr("Account nicht gefunden", "Account not found"))?;
     if let Some((mut config, password)) = imap_context(&state, &account.id).await? {
         let mut draft = request.clone();
         let no_recipient = draft.to.trim().is_empty()
@@ -699,7 +710,7 @@ fn mark_as_downloaded_from_internet(path: &std::path::Path) {
 #[tauri::command]
 fn open_external_url(url: String) -> Result<(), String> {
     if !url.starts_with("http://") && !url.starts_with("https://") && !url.starts_with("mailto:") {
-        return Err("Ungültige URL".to_string());
+        return Err(i18n::tr("Ungültige URL", "Invalid URL"));
     }
     tauri_plugin_opener::open_url(&url, None::<&str>).map_err(|e| e.to_string())
 }
@@ -712,12 +723,19 @@ const MAX_SAVED_IMAGE_BYTES: usize = 25 * 1024 * 1024;
 #[tauri::command]
 async fn save_image_from_src(state: State<'_, AppState>, src: String, target_path: String) -> Result<(), String> {
     let target = state.paths.check_image_save_path(&target_path)?;
-    let too_large = || "Das Bild ist zu groß (maximal 25 MiB).".to_string();
+    let too_large = || i18n::tr("Das Bild ist zu groß (maximal 25 MiB).", "The image is too large (max. 25 MiB).");
+    let load_failed = |detail: String| {
+        if i18n::is_en() {
+            format!("Couldn't load the image{detail}")
+        } else {
+            format!("Bild konnte nicht geladen werden{detail}")
+        }
+    };
 
     let bytes = if let Some(rest) = src.strip_prefix("data:") {
         let (_, b64) = rest
             .split_once(";base64,")
-            .ok_or_else(|| "Nicht unterstütztes Data-URI-Format".to_string())?;
+            .ok_or_else(|| i18n::tr("Nicht unterstütztes Data-URI-Format", "Unsupported data URI format"))?;
         if b64.len() / 4 * 3 > MAX_SAVED_IMAGE_BYTES {
             return Err(too_large());
         }
@@ -732,9 +750,9 @@ async fn save_image_from_src(state: State<'_, AppState>, src: String, target_pat
             .timeout(std::time::Duration::from_secs(20))
             .send()
             .await
-            .map_err(|e| format!("Bild konnte nicht geladen werden: {e}"))?;
+            .map_err(|e| load_failed(format!(": {e}")))?;
         if !resp.status().is_success() {
-            return Err(format!("Bild konnte nicht geladen werden ({})", resp.status()));
+            return Err(load_failed(format!(" ({})", resp.status())));
         }
         if resp.content_length().is_some_and(|n| n > MAX_SAVED_IMAGE_BYTES as u64) {
             return Err(too_large());
@@ -743,7 +761,7 @@ async fn save_image_from_src(state: State<'_, AppState>, src: String, target_pat
         while let Some(chunk) = resp
             .chunk()
             .await
-            .map_err(|e| format!("Bild konnte nicht geladen werden: {e}"))?
+            .map_err(|e| load_failed(format!(": {e}")))?
         {
             if raw.len() + chunk.len() > MAX_SAVED_IMAGE_BYTES {
                 return Err(too_large());
@@ -752,7 +770,7 @@ async fn save_image_from_src(state: State<'_, AppState>, src: String, target_pat
         }
         raw
     } else {
-        return Err("Nicht unterstützte Bildquelle".to_string());
+        return Err(i18n::tr("Nicht unterstützte Bildquelle", "Unsupported image source"));
     };
 
     tokio::fs::write(&target, bytes).await.map_err(|e| e.to_string())
@@ -808,7 +826,13 @@ async fn get_raw_message(
         }
     })
     .await
-    .map_err(|e| format!("Quelltext konnte nicht verarbeitet werden: {e}"))
+    .map_err(|e| {
+        if i18n::is_en() {
+            format!("Couldn't process the message source: {e}")
+        } else {
+            format!("Quelltext konnte nicht verarbeitet werden: {e}")
+        }
+    })
 }
 
 /// "Als .eml speichern": writes the complete raw source to the path picked in the save
@@ -1010,7 +1034,11 @@ async fn sync_single_account(
             Ok(None) => (
                 0,
                 None,
-                Some(format!("{}: Passwort fehlt, bitte das Konto in den Einstellungen neu verbinden.", account.email)),
+                Some(if i18n::is_en() {
+                    format!("{}: Password missing, please reconnect the account in Settings.", account.email)
+                } else {
+                    format!("{}: Passwort fehlt, bitte das Konto in den Einstellungen neu verbinden.", account.email)
+                }),
             ),
             Err(e) => (0, None, Some(e)),
         };
@@ -1092,10 +1120,7 @@ async fn sync_single_account(
                 if !failed.is_empty() {
                     // Keep the old cursor so the next sync asks Gmail for the same changes
                     // again; otherwise these messages would never be fetched.
-                    return Err(format!(
-                        "{} Nachricht(en) konnten nicht geladen werden, erneuter Versuch beim nächsten Sync.",
-                        failed.len()
-                    ));
+                    return Err(messages_not_loaded(failed.len()));
                 }
                 let acc_id = account.id.clone();
                 db_call(&state.db, move |db| db.set_sync_cursor(&acc_id, "mail", &latest_hist)).await?;
@@ -1249,6 +1274,15 @@ async fn sync_calendar_into_db(state: &AppState, account_id: &str, calendar_id: 
     Ok(count)
 }
 
+/// Sync error when some messages couldn't be fetched (they are retried next time).
+fn messages_not_loaded(count: usize) -> String {
+    if i18n::is_en() {
+        format!("{count} message(s) couldn't be loaded, retrying on the next sync.")
+    } else {
+        format!("{count} Nachricht(en) konnten nicht geladen werden, erneuter Versuch beim nächsten Sync.")
+    }
+}
+
 async fn full_initial_mail_sync(state: &AppState, account_id: &str) -> Result<(), String> {
     use std::collections::HashSet;
     let (_, history_id) = state.gmail.get_profile(account_id).await?;
@@ -1283,10 +1317,7 @@ async fn full_initial_mail_sync(state: &AppState, account_id: &str) -> Result<()
     if !failed.is_empty() {
         // Don't set the cursor (or prune): the next sync repeats the initial load instead of
         // starting incremental sync with holes in the mailbox.
-        return Err(format!(
-            "{} Nachricht(en) konnten nicht geladen werden, erneuter Versuch beim nächsten Sync.",
-            failed.len()
-        ));
+        return Err(messages_not_loaded(failed.len()));
     }
     let acc_id = account_id.to_string();
     db_call(&state.db, move |db| {
@@ -1307,11 +1338,18 @@ async fn imap_context(state: &AppState, account_id: &str) -> Result<Option<(Imap
     let id = account_id.to_string();
     let config = db_call(&state.db, move |db| db.get_imap_config(&id))
         .await?
-        .ok_or_else(|| "Für dieses Konto fehlen die Server-Einstellungen.".to_string())?;
-    let password = state
-        .auth
-        .load_password(account_id)?
-        .ok_or_else(|| "Passwort fehlt: bitte das Konto in den Einstellungen neu verbinden.".to_string())?;
+        .ok_or_else(|| {
+            i18n::tr(
+                "Für dieses Konto fehlen die Server-Einstellungen.",
+                "The server settings for this account are missing.",
+            )
+        })?;
+    let password = state.auth.load_password(account_id)?.ok_or_else(|| {
+        i18n::tr(
+            "Passwort fehlt: bitte das Konto in den Einstellungen neu verbinden.",
+            "Password missing: please reconnect the account in Settings.",
+        )
+    })?;
     Ok(Some((config, password)))
 }
 
@@ -1424,7 +1462,7 @@ async fn attachment_bytes(
         if raw_cache.is_none() {
             *raw_cache = Some(raw_message(state, account_id, message_id).await?);
         }
-        let index: usize = attachment_id.parse().map_err(|_| "Unbekannter Anhang".to_string())?;
+        let index: usize = attachment_id.parse().map_err(|_| i18n::tr("Unbekannter Anhang", "Unknown attachment"))?;
         return imap::actions::attachment_bytes(raw_cache.as_deref().unwrap_or_default(), index);
     }
     state.gmail.download_attachment(account_id, message_id, attachment_id).await
@@ -1464,7 +1502,7 @@ async fn imap_send(state: &AppState, account: &Account, mut config: ImapAccountC
                 let _ = db_call(&state.db, move |db| db.upsert_imap_config(&to_save)).await;
             }
             Ok(false) => {}
-            Err(e) => eprintln!("Kopie in Gesendet fehlgeschlagen: {e}"),
+            Err(e) => eprintln!("Copy to Sent failed: {e}"),
         }
     }
     request_imap_resync(state, &account.id);
@@ -1474,14 +1512,22 @@ async fn imap_send(state: &AppState, account: &Account, mut config: ImapAccountC
 fn validate_imap_request(request: &ImapAccountRequest) -> Result<(), String> {
     let email = request.email.trim();
     if !email.contains('@') || email.starts_with('@') || email.ends_with('@') {
-        return Err("Bitte eine gültige E-Mail-Adresse angeben.".into());
+        return Err(i18n::tr("Bitte eine gültige E-Mail-Adresse angeben.", "Please enter a valid email address."));
     }
     if request.password.is_empty() {
-        return Err("Bitte das Passwort angeben.".into());
+        return Err(i18n::tr("Bitte das Passwort angeben.", "Please enter the password."));
     }
-    for (server, label) in [(&request.imap, "Posteingangsserver (IMAP)"), (&request.smtp, "Postausgangsserver (SMTP)")] {
+    let servers = [
+        (&request.imap, i18n::tr("Posteingangsserver (IMAP)", "Incoming server (IMAP)")),
+        (&request.smtp, i18n::tr("Postausgangsserver (SMTP)", "Outgoing server (SMTP)")),
+    ];
+    for (server, label) in servers {
         if server.host.trim().is_empty() || server.host.contains(char::is_whitespace) || server.port == 0 {
-            return Err(format!("{label}: Server und Port prüfen."));
+            return Err(if i18n::is_en() {
+                format!("{label}: Check the server and port.")
+            } else {
+                format!("{label}: Server und Port prüfen.")
+            });
         }
     }
     Ok(())
@@ -1600,7 +1646,10 @@ async fn get_imap_account_settings(state: State<'_, AppState>, account_id: Strin
 async fn require_google(state: &AppState, account_id: &str) -> Result<(), String> {
     let id = account_id.to_string();
     match db_call(&state.db, move |db| db.account_kind(&id)).await? {
-        Some(AccountKind::Imap) => Err("Diese Funktion gibt es nur für Google-Konten.".to_string()),
+        Some(AccountKind::Imap) => Err(i18n::tr(
+            "Diese Funktion gibt es nur für Google-Konten.",
+            "This feature is only available for Google accounts.",
+        )),
         _ => Ok(()),
     }
 }

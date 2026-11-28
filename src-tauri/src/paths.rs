@@ -1,3 +1,4 @@
+use crate::i18n::tr;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
@@ -16,7 +17,7 @@ impl AppPaths {
         let root = match custom_root {
             Some(r) => r,
             None => dirs::data_local_dir()
-                .ok_or_else(|| "LOCALAPPDATA nicht gefunden".to_string())?
+                .ok_or_else(|| tr("LOCALAPPDATA nicht gefunden", "LOCALAPPDATA not found"))?
                 .join("XCMail"),
         };
 
@@ -53,7 +54,10 @@ impl AppPaths {
         self.check_save_path(
             target,
             IMAGE_EXTENSIONS,
-            "Bilder können nur als PNG, JPG, GIF, WebP, BMP oder SVG gespeichert werden.",
+            &tr(
+                "Bilder können nur als PNG, JPG, GIF, WebP, BMP oder SVG gespeichert werden.",
+                "Images can only be saved as PNG, JPG, GIF, WebP, BMP or SVG.",
+            ),
         )
     }
 
@@ -63,7 +67,10 @@ impl AppPaths {
         self.check_save_path(
             target,
             EML_EXTENSIONS,
-            "Der Quelltext kann nur als .eml- oder .txt-Datei gespeichert werden.",
+            &tr(
+                "Der Quelltext kann nur als .eml- oder .txt-Datei gespeichert werden.",
+                "The message source can only be saved as an .eml or .txt file.",
+            ),
         )
     }
 
@@ -76,10 +83,10 @@ impl AppPaths {
         let file_name = path
             .file_name()
             .and_then(|n| n.to_str())
-            .ok_or_else(|| "Ungültiger Dateiname.".to_string())?;
+            .ok_or_else(|| tr("Ungültiger Dateiname.", "Invalid file name."))?;
         // A ':' in the name would address an NTFS alternate data stream of another file.
         if file_name.contains(':') {
-            return Err("Ungültiger Dateiname.".to_string());
+            return Err(tr("Ungültiger Dateiname.", "Invalid file name."));
         }
         let ext = path
             .extension()
@@ -89,21 +96,21 @@ impl AppPaths {
         if !extensions.contains(&ext.as_str()) {
             return Err(ext_error.to_string());
         }
-        let parent = path.parent().ok_or_else(|| "Ungültiger Zielordner.".to_string())?;
-        let parent = fs::canonicalize(parent).map_err(|e| format!("Zielordner nicht gefunden: {e}"))?;
+        let parent = path.parent().ok_or_else(|| tr("Ungültiger Zielordner.", "Invalid target folder."))?;
+        let parent = fs::canonicalize(parent).map_err(|e| format!("{}: {e}", tr("Zielordner nicht gefunden", "Target folder not found")))?;
         let target = parent.join(file_name);
         if self.is_in_data_dir(&target) {
-            return Err("In den Datenordner von XCMail kann nicht gespeichert werden.".to_string());
+            return Err(data_dir_error());
         }
         // An existing link could point somewhere else (e.g. into the data directory).
         if let Ok(meta) = fs::symlink_metadata(&target) {
             if meta.is_dir() {
-                return Err("Das Ziel ist ein Ordner.".to_string());
+                return Err(tr("Das Ziel ist ein Ordner.", "The target is a folder."));
             }
             if meta.file_type().is_symlink() {
                 let resolved = fs::canonicalize(&target).map_err(|e| e.to_string())?;
                 if resolved.is_dir() || self.is_in_data_dir(&resolved) {
-                    return Err("In den Datenordner von XCMail kann nicht gespeichert werden.".to_string());
+                    return Err(data_dir_error());
                 }
             }
         }
@@ -115,17 +122,30 @@ impl AppPaths {
     /// downloaded attachments (`attachments_dir`) can.
     pub fn check_attachment_path(&self, path: &str) -> Result<(), String> {
         let p = Path::new(path);
-        check_local_absolute(p).map_err(|e| format!("Anhang '{path}': {e}"))?;
-        let resolved = fs::canonicalize(p).map_err(|e| format!("Anhang '{path}' nicht gefunden: {e}"))?;
-        let meta = fs::metadata(&resolved).map_err(|e| format!("Anhang '{path}': {e}"))?;
+        let label = tr("Anhang", "Attachment");
+        check_local_absolute(p).map_err(|e| format!("{label} '{path}': {e}"))?;
+        let resolved = fs::canonicalize(p).map_err(|e| {
+            if crate::i18n::is_en() {
+                format!("Attachment '{path}' not found: {e}")
+            } else {
+                format!("Anhang '{path}' nicht gefunden: {e}")
+            }
+        })?;
+        let meta = fs::metadata(&resolved).map_err(|e| format!("{label} '{path}': {e}"))?;
         if !meta.is_file() {
-            return Err(format!("Anhang ist keine Datei: {path}"));
+            return Err(format!("{}: {path}", tr("Anhang ist keine Datei", "Attachment is not a file")));
         }
         let in_attachments = fs::canonicalize(&self.attachments_dir)
             .map(|dir| resolved.starts_with(dir))
             .unwrap_or(false);
         if self.is_in_data_dir(&resolved) && !in_attachments {
-            return Err(format!("Dateien aus dem Datenordner von XCMail können nicht angehängt werden: {path}"));
+            return Err(format!(
+                "{}: {path}",
+                tr(
+                    "Dateien aus dem Datenordner von XCMail können nicht angehängt werden",
+                    "Files from XCMail's data folder can't be attached",
+                )
+            ));
         }
         Ok(())
     }
@@ -138,24 +158,31 @@ impl AppPaths {
     }
 }
 
+fn data_dir_error() -> String {
+    tr(
+        "In den Datenordner von XCMail kann nicht gespeichert werden.",
+        "Can't save into XCMail's data folder.",
+    )
+}
+
 /// Accepts only absolute paths on a drive letter (`C:\…`, mapped network drives included)
 /// without `..`. Rejected on Windows: UNC paths (`\\server\share`; opening one makes Windows
 /// authenticate to that server), `\\?\` and `\\.\` verbatim/device paths, and drive- or
 /// root-relative paths.
 fn check_local_absolute(path: &Path) -> Result<(), String> {
     if !path.is_absolute() {
-        return Err("Pfad muss absolut sein.".to_string());
+        return Err(tr("Pfad muss absolut sein.", "The path must be absolute."));
     }
     #[cfg(windows)]
     {
         use std::path::Prefix;
         match path.components().next() {
             Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_)) => {}
-            _ => return Err("Netzwerk- und Gerätepfade werden nicht unterstützt.".to_string()),
+            _ => return Err(tr("Netzwerk- und Gerätepfade werden nicht unterstützt.", "Network and device paths aren't supported.")),
         }
     }
     if path.components().any(|c| matches!(c, Component::ParentDir)) {
-        return Err("Pfad darf kein '..' enthalten.".to_string());
+        return Err(tr("Pfad darf kein '..' enthalten.", "The path can't contain '..'."));
     }
     Ok(())
 }

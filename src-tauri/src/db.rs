@@ -1579,7 +1579,11 @@ fn run_in_transaction(
         Ok(()) => conn.execute_batch("COMMIT").map_err(|e| e.to_string()),
         Err(e) => {
             let _ = conn.execute_batch("ROLLBACK");
-            Err(format!("Datenbank-Migration auf Version {version} fehlgeschlagen: {e}"))
+            Err(if crate::i18n::is_en() {
+                format!("Database migration to version {version} failed: {e}")
+            } else {
+                format!("Datenbank-Migration auf Version {version} fehlgeschlagen: {e}")
+            })
         }
     }
 }

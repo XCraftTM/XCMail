@@ -25,6 +25,7 @@ import {
 } from "@fluentui/react-icons";
 import { parseDelimited } from "../compose/csv";
 import { type ColumnAlign, type TableData } from "../compose/snippets";
+import { composeText } from "../i18n/messages/compose";
 
 const MAX_COLS = 20;
 const MAX_ROWS = 300;
@@ -43,7 +44,6 @@ const ALIGN_ICON: Record<ColumnAlign, ReactElement> = {
   center: <TextAlignCenter16Regular />,
   right: <TextAlignRight16Regular />,
 };
-const ALIGN_LABEL: Record<ColumnAlign, string> = { left: "Linksbündig", center: "Zentriert", right: "Rechtsbündig" };
 const NEXT_ALIGN: Record<ColumnAlign, ColumnAlign> = { left: "center", center: "right", right: "left" };
 
 /** Looks like a number column → right-aligned by default after an import. */
@@ -53,6 +53,8 @@ function guessAlign(rows: string[][], col: number, header: boolean): ColumnAlign
 }
 
 export function TableBuilderDialog({ initial, onInsert, onClose }: Props) {
+  const t = composeText.use();
+  const ALIGN_LABEL: Record<ColumnAlign, string> = { left: t.alignLeft, center: t.alignCenter, right: t.alignRight };
   const [rows, setRows] = useState<string[][]>(() => (initial && initial.length > 0 ? initial : blank(3, 3)));
   const [header, setHeader] = useState(true);
   const [align, setAlign] = useState<ColumnAlign[]>(() => {
@@ -87,7 +89,7 @@ export function TableBuilderDialog({ initial, onInsert, onClose }: Props) {
   const importTable = (text: string) => {
     const parsed = parseDelimited(text);
     if (parsed.length === 0) {
-      setNotice("Keine Tabellendaten erkannt.");
+      setNotice(composeText.get().noTableData);
       return;
     }
     const truncated = parsed.length > MAX_ROWS || parsed[0].length > MAX_COLS;
@@ -96,8 +98,8 @@ export function TableBuilderDialog({ initial, onInsert, onClose }: Props) {
     setAlign(Array.from({ length: next[0].length }, (_, i) => guessAlign(next, i, header)));
     setNotice(
       truncated
-        ? `Importiert, aber auf ${MAX_ROWS} Zeilen × ${MAX_COLS} Spalten gekürzt.`
-        : `${next.length} Zeilen × ${next[0].length} Spalten importiert.`
+        ? composeText.get().importTruncated(MAX_ROWS, MAX_COLS)
+        : composeText.get().imported(next.length, next[0].length)
     );
     setCsvOpen(false);
     setCsvText("");
@@ -106,7 +108,7 @@ export function TableBuilderDialog({ initial, onInsert, onClose }: Props) {
   const onFile = async (file: File | undefined) => {
     if (!file) return;
     if (file.size > 2 * 1024 * 1024) {
-      setNotice("Die Datei ist zu groß (max. 2 MB).");
+      setNotice(composeText.get().csvTooLarge);
       return;
     }
     importTable(await file.text());
@@ -144,22 +146,22 @@ export function TableBuilderDialog({ initial, onInsert, onClose }: Props) {
     <Dialog open onOpenChange={(_, d) => !d.open && onClose()}>
       <DialogSurface style={{ maxWidth: 940, width: "92vw" }}>
         <DialogBody>
-          <DialogTitle>Tabelle einfügen</DialogTitle>
+          <DialogTitle>{t.tableTitle}</DialogTitle>
           <DialogContent style={{ display: "flex", flexDirection: "column", gap: 10 }}>
             <div style={{ display: "flex", flexWrap: "wrap", gap: 6, alignItems: "center" }}>
               <Button size="small" icon={<Add16Regular />} onClick={() => addRow()} disabled={rows.length >= MAX_ROWS}>
-                Zeile
+                {t.row}
               </Button>
               <Button size="small" icon={<Add16Regular />} onClick={addCol} disabled={cols >= MAX_COLS}>
-                Spalte
+                {t.column}
               </Button>
-              <Checkbox label="Erste Zeile ist Kopfzeile" checked={header} onChange={(_, d) => setHeader(Boolean(d.checked))} />
+              <Checkbox label={t.headerRow} checked={header} onChange={(_, d) => setHeader(Boolean(d.checked))} />
               <div style={{ marginLeft: "auto", display: "flex", gap: 6 }}>
                 <Button size="small" icon={<TableSimple20Regular />} onClick={() => setCsvOpen((v) => !v)}>
-                  CSV einfügen
+                  {t.pasteCsv}
                 </Button>
                 <Button size="small" icon={<DocumentArrowUp20Regular />} onClick={() => fileRef.current?.click()}>
-                  CSV-Datei öffnen…
+                  {t.openCsv}
                 </Button>
                 <input
                   ref={fileRef}
@@ -179,16 +181,16 @@ export function TableBuilderDialog({ initial, onInsert, onClose }: Props) {
                 <Textarea
                   value={csvText}
                   onChange={(_, d) => setCsvText(d.value)}
-                  placeholder={"Name;Menge;Preis\nÄpfel;3;2,50 €\n\nKomma, Semikolon, Tab (aus Excel kopiert) und | werden erkannt."}
+                  placeholder={t.csvPlaceholder}
                   resize="vertical"
                   textarea={{ style: { fontFamily: "Consolas, monospace", minHeight: 110 } }}
                 />
                 <div style={{ display: "flex", gap: 6, justifyContent: "flex-end" }}>
                   <Button size="small" onClick={() => setCsvOpen(false)}>
-                    Abbrechen
+                    {t.cancel}
                   </Button>
                   <Button size="small" appearance="primary" disabled={!csvText.trim()} onClick={() => importTable(csvText)}>
-                    Übernehmen (ersetzt die Tabelle)
+                    {t.csvApply}
                   </Button>
                 </div>
               </div>
@@ -208,7 +210,7 @@ export function TableBuilderDialog({ initial, onInsert, onClose }: Props) {
                     {Array.from({ length: cols }, (_, c) => (
                       <th key={c}>
                         <div className="table-builder-colbar">
-                          <Tooltip content={`${ALIGN_LABEL[align[c] ?? "left"]} – klicken zum Ändern`} relationship="label">
+                          <Tooltip content={t.alignTooltip(ALIGN_LABEL[align[c] ?? "left"])} relationship="label">
                             <Button
                               size="small"
                               appearance="subtle"
@@ -218,7 +220,7 @@ export function TableBuilderDialog({ initial, onInsert, onClose }: Props) {
                               }
                             />
                           </Tooltip>
-                          <Tooltip content="Spalte entfernen" relationship="label">
+                          <Tooltip content={t.removeColumn} relationship="label">
                             <Button size="small" appearance="subtle" icon={<Delete16Regular />} disabled={cols <= 1} onClick={() => removeCol(c)} />
                           </Tooltip>
                         </div>
@@ -230,7 +232,7 @@ export function TableBuilderDialog({ initial, onInsert, onClose }: Props) {
                   {rows.map((row, r) => (
                     <tr key={r} className={header && r === 0 ? "is-header" : undefined}>
                       <td className="table-builder-rowbar">
-                        <Tooltip content="Zeile entfernen" relationship="label">
+                        <Tooltip content={t.removeRow} relationship="label">
                           <Button size="small" appearance="subtle" icon={<Delete16Regular />} disabled={rows.length <= 1} onClick={() => removeRow(r)} />
                         </Tooltip>
                       </td>
@@ -240,8 +242,8 @@ export function TableBuilderDialog({ initial, onInsert, onClose }: Props) {
                             className="table-builder-cell"
                             value={value}
                             style={{ textAlign: align[c] ?? "left" }}
-                            aria-label={`Zeile ${r + 1}, Spalte ${c + 1}`}
-                            placeholder={header && r === 0 ? `Spalte ${c + 1}` : ""}
+                            aria-label={t.cellAria(r + 1, c + 1)}
+                            placeholder={header && r === 0 ? t.columnPlaceholder(c + 1) : ""}
                             onChange={(e) => setCell(r, c, e.target.value)}
                             onPaste={(e) => onCellPaste(e, r, c)}
                             onKeyDown={(e) => {
@@ -260,13 +262,13 @@ export function TableBuilderDialog({ initial, onInsert, onClose }: Props) {
               </table>
             </div>
             <Text size={200} style={{ opacity: 0.7 }}>
-              Tipp: Zellen aus Excel oder Google Sheets lassen sich direkt in eine Zelle einfügen.
+              {t.tableTip}
             </Text>
           </DialogContent>
           <DialogActions>
-            <Button onClick={onClose}>Abbrechen</Button>
+            <Button onClick={onClose}>{t.cancel}</Button>
             <Button appearance="primary" disabled={isEmpty} onClick={() => onInsert({ rows, header, align })}>
-              Einfügen
+              {t.insert}
             </Button>
           </DialogActions>
         </DialogBody>

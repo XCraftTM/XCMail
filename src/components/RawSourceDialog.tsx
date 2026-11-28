@@ -20,6 +20,8 @@ import { Checkmark20Regular, Copy20Regular, Save20Regular } from "@fluentui/reac
 import { save } from "@tauri-apps/plugin-dialog";
 import { api, formatFileSize, MailMessage, RawMessageResult } from "../api/tauri";
 import { errorText, useNotify } from "./Notifications";
+import { dateLocale } from "../i18n";
+import { composeText } from "../i18n/messages/compose";
 
 type SourceTab = "mime" | "html" | "text";
 
@@ -34,6 +36,7 @@ interface Props {
  */
 export function RawSourceDialog({ message, onClose }: Props) {
   const notify = useNotify();
+  const t = composeText.use();
   const [tab, setTab] = useState<SourceTab>("mime");
   const [wrap, setWrap] = useState(false);
   const [raw, setRaw] = useState<RawMessageResult | null>(null);
@@ -66,7 +69,7 @@ export function RawSourceDialog({ message, onClose }: Props) {
 
   useEffect(() => () => window.clearTimeout(copiedTimer.current), []);
 
-  const headers = useMemo(() => (raw ? summarizeHeaders(parseHeaderBlock(raw.source)) : []), [raw]);
+  const headers = useMemo(() => (raw ? summarizeHeaders(parseHeaderBlock(raw.source)) : []), [raw, t]);
 
   const activeText = tab === "mime" ? (raw?.source ?? "") : tab === "html" ? message.bodyHtml : message.bodyText;
 
@@ -77,32 +80,32 @@ export function RawSourceDialog({ message, onClose }: Props) {
       window.clearTimeout(copiedTimer.current);
       copiedTimer.current = window.setTimeout(() => setCopied(false), 1500);
     } catch (e) {
-      notify({ intent: "error", title: "Kopieren fehlgeschlagen", body: errorText(e) });
+      notify({ intent: "error", title: t.rawCopyFailed, body: errorText(e) });
     }
   };
 
   const saveAsEml = async () => {
     try {
       const path = await save({
-        title: "Als .eml speichern",
+        title: t.rawSaveEml,
         defaultPath: `${safeFileName(message.subject)}.eml`,
         filters: [
-          { name: "E-Mail-Datei (.eml)", extensions: ["eml"] },
-          { name: "Textdatei (.txt)", extensions: ["txt"] },
+          { name: t.rawEmlFilter, extensions: ["eml"] },
+          { name: t.rawTxtFilter, extensions: ["txt"] },
         ],
       });
       if (!path) return;
       setSaving(true);
       await api.saveRawMessage(message.accountId, message.id, path);
-      notify({ intent: "success", title: "Als .eml gespeichert", body: path });
+      notify({ intent: "success", title: t.rawSaved, body: path });
     } catch (e) {
-      notify({ intent: "error", title: "Speichern fehlgeschlagen", body: errorText(e) });
+      notify({ intent: "error", title: t.rawSaveFailed, body: errorText(e) });
     } finally {
       setSaving(false);
     }
   };
 
-  const subtitle = [message.subject || "(kein Betreff)", message.fromRaw || message.fromEmail]
+  const subtitle = [message.subject || t.rawNoSubject, message.fromRaw || message.fromEmail]
     .filter(Boolean)
     .join(" · ");
 
@@ -111,37 +114,37 @@ export function RawSourceDialog({ message, onClose }: Props) {
     if (loading) {
       body = (
         <div className="raw-source-status">
-          <Spinner size="small" label="Quelltext wird geladen…" />
+          <Spinner size="small" label={t.rawLoading} />
         </div>
       );
     } else if (loadError) {
       body = (
         <MessageBar intent="error">
-          <MessageBarBody>Der Quelltext konnte nicht geladen werden: {loadError}</MessageBarBody>
+          <MessageBarBody>{t.rawLoadError(loadError)}</MessageBarBody>
           <MessageBarActions>
             <Button size="small" onClick={() => setReloadTick((t) => t + 1)}>
-              Erneut versuchen
+              {t.rawRetry}
             </Button>
           </MessageBarActions>
         </MessageBar>
       );
     } else {
-      body = <SourceText text={raw?.source ?? ""} wrap={wrap} label="Original (MIME)" />;
+      body = <SourceText text={raw?.source ?? ""} wrap={wrap} label={t.rawMime} />;
     }
   } else if (tab === "html") {
     body = message.bodyHtml ? (
-      <SourceText text={message.bodyHtml} wrap={wrap} label="HTML-Teil" />
+      <SourceText text={message.bodyHtml} wrap={wrap} label={t.rawHtmlPart} />
     ) : (
       <div className="raw-source-status">
-        <Text>Diese E-Mail hat keinen HTML-Teil.</Text>
+        <Text>{t.rawNoHtml}</Text>
       </div>
     );
   } else {
     body = message.bodyText ? (
-      <SourceText text={message.bodyText} wrap={wrap} label="Textteil" />
+      <SourceText text={message.bodyText} wrap={wrap} label={t.rawTextPart} />
     ) : (
       <div className="raw-source-status">
-        <Text>Diese E-Mail hat keinen Textteil.</Text>
+        <Text>{t.rawNoText}</Text>
       </div>
     );
   }
@@ -151,7 +154,7 @@ export function RawSourceDialog({ message, onClose }: Props) {
       <DialogSurface className="raw-source-surface">
         <DialogBody className="raw-source-body">
           <DialogTitle>
-            Original der E-Mail
+            {t.rawTitle}
             <Text as="span" block size={200} weight="regular" className="raw-source-subtitle" truncate wrap={false} title={subtitle}>
               {subtitle}
             </Text>
@@ -159,7 +162,7 @@ export function RawSourceDialog({ message, onClose }: Props) {
 
           <DialogContent className="raw-source-content">
             {headers.length > 0 && (
-              <dl className="raw-source-headers" aria-label="Kopfzeilen">
+              <dl className="raw-source-headers" aria-label={t.rawHeadersAria}>
                 {headers.map(([name, value, full]) => (
                   <div key={name} className="raw-source-header-row">
                     <dt>{name}</dt>
@@ -172,17 +175,16 @@ export function RawSourceDialog({ message, onClose }: Props) {
             {tab === "mime" && raw?.truncated && (
               <MessageBar intent="warning">
                 <MessageBarBody>
-                  Gekürzt: angezeigt werden die ersten 2 MB von {formatMegabytes(raw.totalBytes)} MB — zum
-                  vollständigen Quelltext „Als .eml speichern“
+                  {t.rawTruncated(formatMegabytes(raw.totalBytes))}
                 </MessageBarBody>
               </MessageBar>
             )}
 
             <div className="raw-source-toolbar">
               <TabList selectedValue={tab} onTabSelect={(_, d) => setTab(d.value as SourceTab)} size="small">
-                <Tab value="mime">Original (MIME)</Tab>
-                <Tab value="html">HTML</Tab>
-                <Tab value="text">Text</Tab>
+                <Tab value="mime">{t.rawMime}</Tab>
+                <Tab value="html">{t.rawHtmlTab}</Tab>
+                <Tab value="text">{t.rawTextTab}</Tab>
               </TabList>
               <div className="raw-source-toolbar-end">
                 {tab === "mime" && raw && (
@@ -190,7 +192,7 @@ export function RawSourceDialog({ message, onClose }: Props) {
                     {formatFileSize(raw.totalBytes)}
                   </Text>
                 )}
-                <Switch label="Zeilen umbrechen" checked={wrap} onChange={(_, d) => setWrap(d.checked)} />
+                <Switch label={t.rawWrap} checked={wrap} onChange={(_, d) => setWrap(d.checked)} />
               </div>
             </div>
 
@@ -204,7 +206,7 @@ export function RawSourceDialog({ message, onClose }: Props) {
               disabled={!activeText}
               onClick={copy}
             >
-              {copied ? "Kopiert" : "Kopieren"}
+              {copied ? t.rawCopied : t.rawCopy}
             </Button>
             <Button
               appearance="secondary"
@@ -212,10 +214,10 @@ export function RawSourceDialog({ message, onClose }: Props) {
               disabled={saving}
               onClick={saveAsEml}
             >
-              Als .eml speichern
+              {t.rawSaveEml}
             </Button>
             <Button appearance="primary" onClick={onClose}>
-              Schließen
+              {t.rawClose}
             </Button>
           </DialogActions>
         </DialogBody>
@@ -234,7 +236,7 @@ function SourceText({ text, wrap, label }: { text: string; wrap: boolean; label:
 }
 
 function formatMegabytes(bytes: number): string {
-  return (bytes / (1024 * 1024)).toLocaleString("de-DE", { maximumFractionDigits: 1 });
+  return (bytes / (1024 * 1024)).toLocaleString(dateLocale(), { maximumFractionDigits: 1 });
 }
 
 /** Subject as a Windows file name for the save dialog. */
@@ -247,7 +249,7 @@ function safeFileName(subject: string): string {
     .trim()
     .slice(0, 100)
     .replace(/[. ]+$/, "");
-  if (!cleaned || /^(con|prn|aux|nul|com\d|lpt\d)$/i.test(cleaned)) return "E-Mail";
+  if (!cleaned || /^(con|prn|aux|nul|com\d|lpt\d)$/i.test(cleaned)) return composeText.get().rawDefaultFileName;
   return cleaned;
 }
 
@@ -272,6 +274,7 @@ export function parseHeaderBlock(source: string): [string, string][] {
 
 /** [label, shown value, full value for the tooltip] for the compact header table. */
 function summarizeHeaders(headers: [string, string][]): [string, string, string][] {
+  const t = composeText.get();
   const first = (name: string) => headers.find(([n]) => n.toLowerCase() === name.toLowerCase())?.[1];
   const rows: [string, string, string][] = [];
 
@@ -292,7 +295,7 @@ function summarizeHeaders(headers: [string, string][]): [string, string, string]
 
   const auth = first("Authentication-Results");
   if (auth === undefined) {
-    rows.push(["Authentication-Results", "nicht vorhanden", ""]);
+    rows.push(["Authentication-Results", t.rawNotPresent, ""]);
   } else {
     const results = [...auth.matchAll(/\b(spf|dkim|dmarc|arc)=([a-z]+)/gi)].map((m) => `${m[1]}=${m[2]}`);
     const unique = [...new Set(results.map((r) => r.toLowerCase()))];
@@ -300,15 +303,15 @@ function summarizeHeaders(headers: [string, string][]): [string, string, string]
   }
 
   const spf = first("Received-SPF");
-  rows.push(["Received-SPF", spf ?? "nicht vorhanden", spf ?? ""]);
+  rows.push(["Received-SPF", spf ?? t.rawNotPresent, spf ?? ""]);
 
   const dkim = headers.filter(([n]) => n.toLowerCase() === "dkim-signature").map(([, v]) => v);
   if (dkim.length === 0) {
-    rows.push(["DKIM-Signature", "nicht vorhanden", ""]);
+    rows.push(["DKIM-Signature", t.rawNotPresent, ""]);
   } else {
     const domains = dkim.map((v) => /(?:^|;)\s*d=([^;\s]+)/i.exec(v)?.[1]).filter(Boolean);
     const detail = domains.length > 0 ? ` (d=${[...new Set(domains)].join(", d=")})` : "";
-    rows.push(["DKIM-Signature", `vorhanden${dkim.length > 1 ? ` (${dkim.length}×)` : ""}${detail}`, dkim.join("\n\n")]);
+    rows.push(["DKIM-Signature", t.rawPresent(dkim.length, detail), dkim.join("\n\n")]);
   }
   return rows;
 }

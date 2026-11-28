@@ -37,6 +37,7 @@ import { getComposeSurfacePref, setComposeSurfacePref, type ComposeSurfacePref }
 import { getAutostartEnabled, setAutostartEnabled } from "../autostart";
 import { AddAccountDialog } from "../components/AddAccountDialog";
 import { setLanguagePref } from "../i18n";
+import { settingsText } from "../i18n/messages/settings";
 import { checkForUpdate, installUpdate, type Update } from "../updater";
 import {
   type ComposeFormatPref,
@@ -59,22 +60,29 @@ interface Props {
 
 type SectionId = "accounts" | "general" | "appearance" | "compose" | "notifications" | "privacy";
 
-const SECTIONS: { id: SectionId; label: string; icon: ReactNode; description: string }[] = [
-  { id: "accounts", label: "Konten", icon: <PersonAccounts20Regular />, description: "Google-Zugang und verbundene Konten." },
-  { id: "general", label: "Allgemein", icon: <Settings20Regular />, description: "Start, Hintergrundbetrieb und Synchronisierung." },
-  { id: "appearance", label: "Darstellung & Lesen", icon: <PaintBrush20Regular />, description: "Design der App und wie E-Mails angezeigt werden." },
-  { id: "compose", label: "Verfassen", icon: <Compose20Regular />, description: "Standards für neue Nachrichten und Signaturen." },
-  { id: "notifications", label: "Benachrichtigungen", icon: <Alert20Regular />, description: "Hinweise bei neuen E-Mails im Posteingang." },
-  { id: "privacy", label: "Datenschutz & Daten", icon: <ShieldLock20Regular />, description: "Was XCMail aus dem Internet nachlädt und wo deine Daten liegen." },
+type SettingsText = ReturnType<typeof settingsText.get>;
+
+const SECTIONS: {
+  id: SectionId;
+  label: (t: SettingsText) => string;
+  icon: ReactNode;
+  description: (t: SettingsText) => string;
+}[] = [
+  { id: "accounts", label: (t) => t.accounts, icon: <PersonAccounts20Regular />, description: (t) => t.accountsDesc },
+  { id: "general", label: (t) => t.general, icon: <Settings20Regular />, description: (t) => t.generalDesc },
+  { id: "appearance", label: (t) => t.appearance, icon: <PaintBrush20Regular />, description: (t) => t.appearanceDesc },
+  { id: "compose", label: (t) => t.compose, icon: <Compose20Regular />, description: (t) => t.composeDesc },
+  { id: "notifications", label: (t) => t.notifications, icon: <Alert20Regular />, description: (t) => t.notificationsDesc },
+  { id: "privacy", label: (t) => t.privacy, icon: <ShieldLock20Regular />, description: (t) => t.privacyDesc },
 ];
 
-const SYNC_PRESETS: { seconds: number; label: string }[] = [
-  { seconds: 15, label: "Alle 15 Sekunden" },
-  { seconds: 30, label: "Alle 30 Sekunden" },
-  { seconds: 60, label: "Jede Minute" },
-  { seconds: 120, label: "Alle 2 Minuten" },
-  { seconds: 300, label: "Alle 5 Minuten" },
-  { seconds: 600, label: "Alle 10 Minuten" },
+const SYNC_PRESETS: { seconds: number; label: (t: SettingsText) => string }[] = [
+  { seconds: 15, label: (t) => t.everySeconds(15) },
+  { seconds: 30, label: (t) => t.everySeconds(30) },
+  { seconds: 60, label: (t) => t.everyMinute },
+  { seconds: 120, label: (t) => t.everyMinutes(2) },
+  { seconds: 300, label: (t) => t.everyMinutes(5) },
+  { seconds: 600, label: (t) => t.everyMinutes(10) },
 ];
 
 type StatusKind = "info" | "error";
@@ -130,6 +138,7 @@ export function SettingsView({ accounts, settings, addAccountRequest = 0, onSett
     if (addAccountRequest > 0) setSection("accounts");
   }, [addAccountRequest]);
   const notify = useNotify();
+  const t = settingsText.use();
   const [settingsError, setSettingsError] = useState("");
 
   const updateSettings = async (patch: Partial<AppSettings>) => {
@@ -139,7 +148,7 @@ export function SettingsView({ accounts, settings, addAccountRequest = 0, onSett
       await api.saveSettings(next);
       setSettingsError("");
     } catch (e) {
-      setSettingsError(`Einstellungen konnten nicht gespeichert werden: ${String(e)}`);
+      setSettingsError(settingsText.get().saveFailed(String(e)));
     }
   };
 
@@ -147,9 +156,9 @@ export function SettingsView({ accounts, settings, addAccountRequest = 0, onSett
 
   return (
     <div className="xc-settings">
-      <nav className="xc-settings-nav" aria-label="Einstellungsbereiche">
+      <nav className="xc-settings-nav" aria-label={t.navAria}>
         <Text size={500} weight="semibold" className="xc-settings-title" block>
-          Einstellungen
+          {t.title}
         </Text>
         <TabList
           vertical
@@ -159,7 +168,7 @@ export function SettingsView({ accounts, settings, addAccountRequest = 0, onSett
         >
           {SECTIONS.map((s) => (
             <Tab key={s.id} value={s.id} icon={<span>{s.icon}</span>}>
-              {s.label}
+              {s.label(t)}
             </Tab>
           ))}
         </TabList>
@@ -169,10 +178,10 @@ export function SettingsView({ accounts, settings, addAccountRequest = 0, onSett
         <div className="xc-settings-inner">
           <header style={{ marginBottom: 16 }}>
             <Text size={600} weight="semibold" block>
-              {current.label}
+              {current.label(t)}
             </Text>
             <Text size={300} className="xc-setting-desc" block>
-              {current.description}
+              {current.description(t)}
             </Text>
           </header>
 
@@ -213,6 +222,7 @@ function AccountsSection({
   addAccountRequest: number;
   onAccountsChanged: () => void;
 }) {
+  const t = settingsText.use();
   const [addOpen, setAddOpen] = useState(addAccountRequest > 0);
   const [editAccount, setEditAccount] = useState<Account | null>(null);
   useEffect(() => {
@@ -242,7 +252,7 @@ function AccountsSection({
       setConfig(await api.getConfigStatus());
       setConfigError("");
     } catch (e) {
-      setConfigError(`Konfiguration konnte nicht gelesen werden: ${String(e)}`);
+      setConfigError(t.configReadFailed(String(e)));
     }
   };
 
@@ -254,15 +264,15 @@ function AccountsSection({
     try {
       const selected = await open({
         multiple: false,
-        title: "Google Desktop OAuth JSON auswählen",
+        title: t.pickJsonTitle,
         filters: [{ name: "JSON", extensions: ["json"] }],
       });
       if (!selected || Array.isArray(selected)) return;
       await api.importClientConfig(selected);
       await loadConfig();
-      showInfo("google-client.json erfolgreich importiert.");
+      showInfo(t.jsonImported);
     } catch (e) {
-      setConfigError(`google-client.json konnte nicht importiert werden: ${String(e)}`);
+      setConfigError(t.jsonImportFailed(String(e)));
     }
   };
 
@@ -285,37 +295,37 @@ function AccountsSection({
 
   /** `email`: reconnect that account (preselected in Google's sign-in). */
   const switchToEmbeddedClient = async () => {
-    const confirmed = await ask(
-      "Zum eingebauten Google-Zugang wechseln? Konten, die über deinen eigenen OAuth-Client verbunden wurden, müssen danach neu verbunden werden.",
-      { title: "Eingebauten Zugang verwenden", kind: "warning", okLabel: "Wechseln", cancelLabel: "Abbrechen" }
-    );
+    const confirmed = await ask(t.useEmbeddedConfirm, {
+      title: t.useEmbeddedTitle,
+      kind: "warning",
+      okLabel: t.switchLabel,
+      cancelLabel: t.cancel,
+    });
     if (!confirmed) return;
     try {
       await api.removeImportedClientConfig();
       await loadConfig();
-      showInfo("Eingebauter Google-Zugang aktiv.");
+      showInfo(t.embeddedActive);
     } catch (e) {
-      setConfigError(`Wechsel fehlgeschlagen: ${String(e)}`);
+      setConfigError(t.switchFailed(String(e)));
     }
   };
 
   const connectGoogle = async (email?: string) => {
     setConnecting(true);
-    showInfo("Browser für Google-Anmeldung wird geöffnet...");
+    showInfo(t.openingBrowser);
     let connectedEmail: string | null = null;
     try {
       const acc = await api.connectGoogleAccount(email);
       connectedEmail = acc.email;
-      showInfo(`Verbunden mit ${acc.email}. Synchronisiere Daten...`);
+      showInfo(t.connectedSyncingData(acc.email));
       onAccountsChanged();
       await api.syncAllAccounts();
       onAccountsChanged();
-      showInfo(`Synchronisation für ${acc.email} abgeschlossen.`);
+      showInfo(t.syncDone(acc.email));
     } catch (e) {
       showError(
-        connectedEmail
-          ? `${connectedEmail} ist verbunden, aber die Synchronisation ist fehlgeschlagen: ${String(e)}`
-          : `Verbindung mit Google fehlgeschlagen: ${String(e)}`
+        connectedEmail ? t.connectedSyncFailed(connectedEmail, String(e)) : t.googleConnectFailed(String(e))
       );
     } finally {
       setConnecting(false);
@@ -323,32 +333,34 @@ function AccountsSection({
   };
 
   const disconnect = async (accountId: string, email: string) => {
-    const confirmed = await ask(
-      `Möchtest du das Konto ${email} wirklich trennen? Die lokal gespeicherten E-Mails und weiteren Daten dieses Kontos werden von diesem Computer entfernt. Auf dem Server deines Anbieters bleibt alles erhalten, und du kannst das Konto später jederzeit wieder verbinden.`,
-      { title: "Konto trennen", kind: "warning", okLabel: "Trennen", cancelLabel: "Abbrechen" }
-    );
+    const confirmed = await ask(t.disconnectConfirm(email), {
+      title: t.disconnectTitle,
+      kind: "warning",
+      okLabel: t.disconnect,
+      cancelLabel: t.cancel,
+    });
     if (!confirmed) return;
     setDisconnectingId(accountId);
     try {
       await api.disconnectGoogleAccount(accountId);
-      showInfo(`Konto ${email} getrennt.`);
+      showInfo(t.disconnected(email));
       onAccountsChanged();
     } catch (e) {
-      showError(`Konto ${email} konnte nicht getrennt werden: ${String(e)}`);
+      showError(t.disconnectFailed(email, String(e)));
     } finally {
       setDisconnectingId(null);
     }
   };
 
   const imapAdded = async (acc: Account) => {
-    showInfo(`Verbunden mit ${acc.email}. Synchronisiere…`);
+    showInfo(t.connectedSyncing(acc.email));
     onAccountsChanged();
     try {
       await api.syncAllAccounts();
       onAccountsChanged();
-      showInfo(`${acc.email} ist eingerichtet.`);
+      showInfo(t.accountReady(acc.email));
     } catch (e) {
-      showError(`${acc.email} ist verbunden, aber die Synchronisation ist fehlgeschlagen: ${String(e)}`);
+      showError(t.connectedSyncFailed(acc.email, String(e)));
     }
   };
 
@@ -364,13 +376,8 @@ function AccountsSection({
         onAdded={imapAdded}
         onConnectGoogle={() => connectGoogle()}
       />
-      <SettingGroup title="Verbundene Konten">
-        {accounts.length === 0 && (
-          <SettingRow
-            label="Noch kein Konto verbunden"
-            description="Verbinde ein Google-Konto (mit Kalender und Kontakten) oder ein E-Mail-Konto eines anderen Anbieters."
-          />
-        )}
+      <SettingGroup title={t.connectedAccounts}>
+        {accounts.length === 0 && <SettingRow label={t.noAccount} description={t.noAccountDesc} />}
         {accounts.map((acc) => (
           <div key={acc.id} className="xc-setting-row">
             <Avatar
@@ -385,7 +392,7 @@ function AccountsSection({
               </Text>
               <Text size={200} className="xc-setting-desc" block>
                 {acc.email}
-                {acc.kind === "imap" ? " · E-Mail (IMAP)" : " · Google"}
+                {acc.kind === "imap" ? t.kindImap : t.kindGoogle}
               </Text>
             </div>
             <div className="xc-setting-control">
@@ -398,12 +405,12 @@ function AccountsSection({
                     setAddOpen(true);
                   }}
                 >
-                  {idle[acc.id]?.state === "needsScope" ? "Passwort aktualisieren" : "Bearbeiten"}
+                  {idle[acc.id]?.state === "needsScope" ? t.updatePassword : t.edit}
                 </Button>
               ) : (
                 idle[acc.id]?.state === "needsScope" && (
                   <Button appearance="primary" disabled={connecting} onClick={() => connectGoogle(acc.email)}>
-                    Neu verbinden
+                    {t.reconnect}
                   </Button>
                 )
               )}
@@ -413,12 +420,12 @@ function AccountsSection({
                 disabled={disconnectingId === acc.id}
                 onClick={() => disconnect(acc.id, acc.email)}
               >
-                {disconnectingId === acc.id ? "Trenne..." : "Trennen"}
+                {disconnectingId === acc.id ? t.disconnecting : t.disconnect}
               </Button>
             </div>
           </div>
         ))}
-        <SettingRow label="Weiteres Konto" description="Google, GMX, WEB.DE, iCloud, Telekom und alle anderen Anbieter mit IMAP.">
+        <SettingRow label={t.anotherAccount} description={t.anotherAccountDesc}>
           <Button
             appearance="primary"
             icon={<PersonAdd20Regular />}
@@ -428,18 +435,14 @@ function AccountsSection({
               setAddOpen(true);
             }}
           >
-            {connecting ? "Verbinde..." : "Konto hinzufügen"}
+            {connecting ? t.connecting : t.addAccount}
           </Button>
         </SettingRow>
       </SettingGroup>
 
       {accounts.some((a) => a.kind !== "imap" && idle[a.id]?.state === "needsScope") && (
         <MessageBar intent="info" style={{ marginBottom: 16 }}>
-          <MessageBarBody>
-            Für die Sofort-Zustellung braucht XCMail die Google-Berechtigung „Vollzugriff auf Gmail“ (IMAP). Sie wird nur
-            genutzt, damit Gmail neue E-Mails sofort meldet. Bei „Neu verbinden“ einmal zustimmen, bis dahin wird wie bisher
-            regelmäßig abgefragt.
-          </MessageBarBody>
+          <MessageBarBody>{t.needsScopeInfo}</MessageBarBody>
         </MessageBar>
       )}
 
@@ -454,59 +457,48 @@ function AccountsSection({
           </Text>
         ))}
 
-      <SettingGroup title="Google-Zugang">
+      <SettingGroup title={t.googleAccess}>
         {config?.clientSource === "imported" ? (
           <SettingRow
-            label="Eigener OAuth-Client"
+            label={t.ownClient}
             description={
               <>
-                Anmeldung über deinen importierten Desktop-OAuth-Client.
+                {t.ownClientDesc}
                 <br />
-                <span style={{ wordBreak: "break-all" }}>Pfad: {config.clientConfigPath}</span>
+                <span style={{ wordBreak: "break-all" }}>{t.clientPath(config.clientConfigPath)}</span>
               </>
             }
           >
             <Badge appearance="tint" color="informative">
-              Eigener Client
+              {t.ownClientBadge}
             </Badge>
             <Button icon={<FolderOpen20Regular />} onClick={importJson}>
-              Ersetzen
+              {t.replace}
             </Button>
             {config.hasEmbeddedClient && (
               <Button appearance="subtle" onClick={switchToEmbeddedClient}>
-                Eingebauten verwenden
+                {t.useEmbedded}
               </Button>
             )}
           </SettingRow>
         ) : config?.clientSource === "embedded" ? (
-          <SettingRow
-            label="Eingebauter Google-Zugang"
-            description="XCMail bringt einen eigenen OAuth-Client mit, du musst nichts einrichten. Nur für Fortgeschrittene: einen eigenen Desktop-OAuth-Client aus der Google Cloud Console verwenden."
-          >
+          <SettingRow label={t.embeddedClient} description={t.embeddedClientDesc}>
             <Badge appearance="tint" color="success">
-              Eingebaut
+              {t.embeddedBadge}
             </Badge>
             <Button appearance="subtle" icon={<FolderOpen20Regular />} onClick={importJson}>
-              Eigenen importieren
+              {t.importOwn}
             </Button>
           </SettingRow>
         ) : (
-          <SettingRow
-            label="Desktop-OAuth-Client"
-            description={
-              <>
-                Diese Version hat keinen eingebauten Google-Zugang. Aktiviere in der Google Cloud Console Gmail API,
-                Calendar API &amp; People API und importiere die OAuth-JSON deiner Desktop-App.
-              </>
-            }
-          >
+          <SettingRow label={t.desktopClient} description={t.desktopClientDesc}>
             {config && (
               <Badge appearance="tint" color="danger">
-                Fehlt
+                {t.missingBadge}
               </Badge>
             )}
             <Button icon={<FolderOpen20Regular />} onClick={importJson}>
-              Importieren
+              {t.importLabel}
             </Button>
           </SettingRow>
         )}
@@ -521,28 +513,29 @@ function AccountsSection({
 }
 
 function IdleBadge({ status, imap }: { status?: IdleStatus; imap?: boolean }) {
+  const t = settingsText.use();
   if (!status) return null;
   if (imap && status.state === "needsScope") {
     return (
-      <Tooltip content={status.message ?? "Der Server hat die Anmeldung abgelehnt."} relationship="description">
+      <Tooltip content={status.message ?? t.loginRejected} relationship="description">
         <Badge appearance="tint" color="danger">
-          Anmeldung fehlgeschlagen
+          {t.loginFailed}
         </Badge>
       </Tooltip>
     );
   }
   const { label, color, tip } = {
-    live: { label: "Sofort-Zustellung", color: "success" as const, tip: "Gmail meldet neue E-Mails sofort (IMAP IDLE)." },
-    connecting: { label: "Verbinde…", color: "informative" as const, tip: "Verbindung für die Sofort-Zustellung wird aufgebaut." },
+    live: { label: t.idleLive, color: "success" as const, tip: t.idleLiveTip },
+    connecting: { label: t.idleConnecting, color: "informative" as const, tip: t.idleConnectingTip },
     needsScope: {
-      label: "Nur Abfrage",
+      label: t.idlePolling,
       color: "warning" as const,
-      tip: "Für die Sofort-Zustellung das Konto neu verbinden. Bis dahin wird regelmäßig abgefragt.",
+      tip: t.idleNeedsScopeTip,
     },
     error: {
-      label: "Nur Abfrage",
+      label: t.idlePolling,
       color: "warning" as const,
-      tip: `Sofort-Zustellung gerade nicht verbunden, neuer Versuch läuft automatisch.${status.message ? ` (${status.message})` : ""}`,
+      tip: t.idleErrorTip(status.message ?? undefined),
     },
   }[status.state];
   return (
@@ -566,6 +559,7 @@ function GeneralSection({
   updateSettings: UpdateSettings;
   notify: Notify;
 }) {
+  const t = settingsText.use();
   // null until the real state is read from Windows (the Run registry entry).
   const [autostart, setAutostart] = useState<boolean | null>(null);
   const [autostartBusy, setAutostartBusy] = useState(false);
@@ -581,7 +575,7 @@ function GeneralSection({
       await setAutostartEnabled(on);
       setAutostart(await getAutostartEnabled());
     } catch (e) {
-      notify({ intent: "error", title: "Autostart konnte nicht geändert werden", body: errorText(e) });
+      notify({ intent: "error", title: t.autostartFailed, body: errorText(e) });
     } finally {
       setAutostartBusy(false);
     }
@@ -604,7 +598,7 @@ function GeneralSection({
     try {
       setFound(await checkForUpdate());
     } catch (e) {
-      notify({ intent: "error", title: "Suche nach Updates fehlgeschlagen", body: errorText(e) });
+      notify({ intent: "error", title: t.updateCheckFailed, body: errorText(e) });
     } finally {
       setChecking(false);
     }
@@ -617,88 +611,76 @@ function GeneralSection({
       await installUpdate(found, setInstalling);
     } catch (e) {
       setInstalling(undefined);
-      notify({ intent: "error", title: "Update fehlgeschlagen", body: errorText(e) });
+      notify({ intent: "error", title: t.updateFailed, body: errorText(e) });
     }
   };
 
   const updateDescription =
     installing !== undefined
       ? installing === null
-        ? "Update wird heruntergeladen…"
-        : `Update wird heruntergeladen… ${installing} %`
+        ? t.downloading
+        : t.downloadingPercent(installing)
       : found
-        ? `Version ${found.version} ist verfügbar. XCMail startet nach der Installation neu.`
+        ? t.updateAvailable(found.version)
         : found === null
-          ? "XCMail ist auf dem neuesten Stand."
-          : "Updates kommen von den GitHub Releases und werden vor der Installation auf ihre Signatur geprüft.";
+          ? t.upToDate
+          : t.updateSource;
 
   const interval = settings.syncIntervalSeconds;
   const isPreset = SYNC_PRESETS.some((p) => p.seconds === interval);
 
   return (
     <>
-      <SettingGroup title="Start & Hintergrund">
-        <SettingRow
-          label="Mit Windows starten"
-          description="Startet unsichtbar im System-Tray, Synchronisierung und Benachrichtigungen laufen sofort."
-        >
+      <SettingGroup title={t.startBackground}>
+        <SettingRow label={t.startWithWindows} description={t.startWithWindowsDesc}>
           <Switch
-            aria-label="Mit Windows starten"
+            aria-label={t.startWithWindows}
             checked={autostart ?? false}
             disabled={autostart === null || autostartBusy}
             onChange={(_, d) => toggleAutostart(d.checked)}
           />
         </SettingRow>
-        <SettingRow
-          label="Beim Schließen in den Tray"
-          description="Das Fenster-X beendet XCMail nicht, Hintergrund-Sync und Benachrichtigungen bleiben aktiv. Beenden über das Tray-Menü."
-        >
+        <SettingRow label={t.closeToTray} description={t.closeToTrayDesc}>
           <Switch
-            aria-label="Beim Schließen in den Tray"
+            aria-label={t.closeToTray}
             checked={settings.minimizeToTray}
             onChange={(_, d) => updateSettings({ minimizeToTray: d.checked })}
           />
         </SettingRow>
       </SettingGroup>
 
-      <SettingGroup title="Synchronisierung">
-        <SettingRow
-          label="Regelmäßig abgleichen"
-          description="Neue E-Mails im Posteingang kommen per Sofort-Zustellung (siehe Konten). Der Abgleich erfasst zusätzlich andere Ordner, Labels und Gelesen-Status von anderen Geräten. Kalender und Kontakte höchstens alle 5 Minuten, F5 jederzeit sofort."
-        >
+      <SettingGroup title={t.sync}>
+        <SettingRow label={t.syncRegularly} description={t.syncRegularlyDesc}>
           <Select
-            aria-label="Sync-Intervall"
+            aria-label={t.syncIntervalAria}
             value={String(interval)}
             onChange={(_, d) => updateSettings({ syncIntervalSeconds: Number(d.value) })}
           >
-            {!isPreset && <option value={String(interval)}>Alle {interval} Sekunden</option>}
+            {!isPreset && <option value={String(interval)}>{t.everySeconds(interval)}</option>}
             {SYNC_PRESETS.map((p) => (
               <option key={p.seconds} value={String(p.seconds)}>
-                {p.label}
+                {p.label(t)}
               </option>
             ))}
           </Select>
         </SettingRow>
       </SettingGroup>
 
-      <SettingGroup title="Updates">
+      <SettingGroup title={t.updates}>
         <SettingRow label={version ? `XCMail ${version}` : "XCMail"} description={updateDescription}>
           {found ? (
             <Button appearance="primary" disabled={installing !== undefined} onClick={installNow}>
-              Jetzt aktualisieren
+              {t.updateNow}
             </Button>
           ) : (
             <Button disabled={checking} onClick={checkNow}>
-              {checking ? "Suche…" : "Nach Updates suchen"}
+              {checking ? t.checking : t.checkForUpdates}
             </Button>
           )}
         </SettingRow>
-        <SettingRow
-          label="Automatisch nach Updates suchen"
-          description="Kurz nach dem Start und alle 6 Stunden. Installiert wird erst, wenn du zustimmst."
-        >
+        <SettingRow label={t.autoUpdate} description={t.autoUpdateDesc}>
           <Switch
-            aria-label="Automatisch nach Updates suchen"
+            aria-label={t.autoUpdate}
             checked={autoUpdateCheck}
             onChange={(_, d) => setPref("autoUpdateCheck", d.checked)}
           />
@@ -712,15 +694,16 @@ function GeneralSection({
 // Darstellung & Lesen
 
 function AppearanceSection({ settings, updateSettings }: { settings: AppSettings; updateSettings: UpdateSettings }) {
+  const t = settingsText.use();
   const mailCanvas = usePref("mailCanvas");
   const markRead = usePref("markRead");
 
   return (
     <>
-      <SettingGroup title="App">
-        <SettingRow label="Sprache / Language" description="„System“ folgt der Anzeigesprache von Windows.">
+      <SettingGroup title={t.appGroup}>
+        <SettingRow label={t.language} description={t.languageDesc}>
           <Select
-            aria-label="Sprache / Language"
+            aria-label={t.language}
             value={settings.language}
             onChange={(_, d) => {
               const language = d.value as AppSettings["language"];
@@ -728,50 +711,45 @@ function AppearanceSection({ settings, updateSettings }: { settings: AppSettings
               updateSettings({ language });
             }}
           >
-            <option value="system">System</option>
+            <option value="system">{t.system}</option>
+            {/* Language names stay in their own language. */}
             <option value="de">Deutsch</option>
             <option value="en">English</option>
           </Select>
         </SettingRow>
-        <SettingRow label="Design" description="„System“ folgt dem hellen oder dunklen App-Modus von Windows.">
+        <SettingRow label={t.theme} description={t.themeDesc}>
           <RadioGroup
             layout="horizontal"
             value={settings.theme}
             onChange={(_, d) => updateSettings({ theme: d.value as AppSettings["theme"] })}
           >
-            <Radio value="light" label="Hell" />
-            <Radio value="dark" label="Dunkel" />
-            <Radio value="system" label="System" />
+            <Radio value="light" label={t.light} />
+            <Radio value="dark" label={t.dark} />
+            <Radio value="system" label={t.system} />
           </RadioGroup>
         </SettingRow>
       </SettingGroup>
 
-      <SettingGroup title="E-Mails lesen">
-        <SettingRow
-          label="E-Mail-Ansicht"
-          description="Im dunklen Design werden E-Mails abgedunkelt. In der Leseansicht lässt sich das pro E-Mail umschalten."
-        >
+      <SettingGroup title={t.readingGroup}>
+        <SettingRow label={t.mailView} description={t.mailViewDesc}>
           <Select
-            aria-label="E-Mail-Ansicht"
+            aria-label={t.mailView}
             value={mailCanvas}
             onChange={(_, d) => setPref("mailCanvas", d.value as MailCanvasMode)}
           >
-            <option value="auto">An Design anpassen</option>
-            <option value="original">Immer Original (hell)</option>
+            <option value="auto">{t.canvasAuto}</option>
+            <option value="original">{t.canvasOriginal}</option>
           </Select>
         </SettingRow>
-        <SettingRow
-          label="Als gelesen markieren"
-          description="Wann eine geöffnete Unterhaltung als gelesen gilt. Von Hand jederzeit mit U."
-        >
+        <SettingRow label={t.markRead} description={t.markReadDesc}>
           <Select
-            aria-label="Als gelesen markieren"
+            aria-label={t.markRead}
             value={markRead}
             onChange={(_, d) => setPref("markRead", d.value as MarkReadMode)}
           >
-            <option value="immediate">Sofort beim Öffnen</option>
-            <option value="delay">Nach 2,5 Sekunden</option>
-            <option value="manual">Nur von Hand</option>
+            <option value="immediate">{t.markImmediate}</option>
+            <option value="delay">{t.markDelay}</option>
+            <option value="manual">{t.markManual}</option>
           </Select>
         </SettingRow>
       </SettingGroup>
@@ -783,6 +761,7 @@ function AppearanceSection({ settings, updateSettings }: { settings: AppSettings
 // Verfassen
 
 function ComposeSection({ accounts }: { accounts: Account[] }) {
+  const t = settingsText.use();
   const composeFormat = usePref("composeFormat");
   usePref("signatures"); // re-render when a signature is saved
   const [surface, setSurface] = useState<ComposeSurfacePref>(getComposeSurfacePref);
@@ -790,22 +769,22 @@ function ComposeSection({ accounts }: { accounts: Account[] }) {
 
   return (
     <>
-      <SettingGroup title="Neue Nachrichten">
-        <SettingRow label="Format" description="Womit neue E-Mails beginnen. Im Entwurf lässt es sich jederzeit wechseln.">
+      <SettingGroup title={t.newMessages}>
+        <SettingRow label={t.format} description={t.formatDesc}>
           <Select
-            aria-label="Standardformat"
+            aria-label={t.formatAria}
             value={composeFormat}
             onChange={(_, d) => setPref("composeFormat", d.value as ComposeFormatPref)}
           >
-            <option value="last">Zuletzt verwendetes</option>
-            <option value="rich">Formatierter Text</option>
+            <option value="last">{t.formatLast}</option>
+            <option value="rich">{t.formatRich}</option>
             <option value="markdown">Markdown</option>
             <option value="html">HTML</option>
           </Select>
         </SettingRow>
-        <SettingRow label="Schreibfläche" description="Hell oder dunkel beim Schreiben, auch im Entwurf umschaltbar.">
+        <SettingRow label={t.surface} description={t.surfaceDesc}>
           <Select
-            aria-label="Schreibfläche"
+            aria-label={t.surface}
             value={surface}
             onChange={(_, d) => {
               const next = d.value as ComposeSurfacePref;
@@ -813,15 +792,15 @@ function ComposeSection({ accounts }: { accounts: Account[] }) {
               setComposeSurfacePref(next);
             }}
           >
-            <option value="auto">Wie App-Design</option>
-            <option value="light">Hell</option>
-            <option value="dark">Dunkel</option>
+            <option value="auto">{t.surfaceAuto}</option>
+            <option value="light">{t.light}</option>
+            <option value="dark">{t.dark}</option>
           </Select>
         </SettingRow>
       </SettingGroup>
 
-      <SettingGroup title="Signaturen">
-        {accounts.length === 0 && <SettingRow label="Kein Konto verbunden" description="Signaturen gelten pro Konto." />}
+      <SettingGroup title={t.signatures}>
+        {accounts.length === 0 && <SettingRow label={t.noAccountConnected} description={t.signaturesPerAccount} />}
         {accounts.map((acc) => {
           const saved = getSignature(acc.id);
           const value = drafts[acc.id] ?? saved;
@@ -830,13 +809,13 @@ function ComposeSection({ accounts }: { accounts: Account[] }) {
               key={acc.id}
               stacked
               label={acc.email}
-              description="Wird in neue E-Mails, Antworten und Weiterleitungen über dem zitierten Text eingefügt (nach „-- “)."
+              description={t.signatureDesc}
             >
               <Textarea
-                aria-label={`Signatur für ${acc.email}`}
+                aria-label={t.signatureAria(acc.email)}
                 resize="vertical"
                 rows={3}
-                placeholder="z. B. Viele Grüße&#10;Max Mustermann"
+                placeholder={t.signaturePlaceholder}
                 value={value}
                 onChange={(_, d) => setDrafts((prev) => ({ ...prev, [acc.id]: d.value }))}
                 onBlur={() => {
@@ -864,47 +843,37 @@ function NotificationsSection({
   updateSettings: UpdateSettings;
   notify: Notify;
 }) {
+  const t = settingsText.use();
   const test = () => {
     try {
       sendNotification(
-        settings.notificationPreview
-          ? { title: "XCMail", body: "Testnachricht — so sehen Benachrichtigungen für neue E-Mails aus." }
-          : { title: "XCMail", body: "Neue E-Mail" }
+        settings.notificationPreview ? { title: "XCMail", body: t.testBody } : { title: "XCMail", body: t.testBodyShort }
       );
     } catch (e) {
-      notify({ intent: "error", title: "Benachrichtigung fehlgeschlagen", body: errorText(e) });
+      notify({ intent: "error", title: t.notifyFailed, body: errorText(e) });
     }
   };
 
   return (
-    <SettingGroup title="Neue E-Mails">
-      <SettingRow
-        label="Desktop-Benachrichtigungen"
-        description="Hinweis von Windows, wenn ungelesene E-Mails im Posteingang ankommen."
-      >
+    <SettingGroup title={t.newEmails}>
+      <SettingRow label={t.desktopNotifications} description={t.desktopNotificationsDesc}>
         <Switch
-          aria-label="Desktop-Benachrichtigungen"
+          aria-label={t.desktopNotifications}
           checked={settings.notificationsEnabled}
           onChange={(_, d) => updateSettings({ notificationsEnabled: d.checked })}
         />
       </SettingRow>
-      <SettingRow
-        label="Betreff und Vorschau anzeigen"
-        description="Aus: nur der Absender wird gezeigt, z. B. wenn andere auf deinen Bildschirm sehen können."
-      >
+      <SettingRow label={t.showPreview} description={t.showPreviewDesc}>
         <Switch
-          aria-label="Betreff und Vorschau anzeigen"
+          aria-label={t.showPreview}
           checked={settings.notificationPreview}
           disabled={!settings.notificationsEnabled}
           onChange={(_, d) => updateSettings({ notificationPreview: d.checked })}
         />
       </SettingRow>
-      <SettingRow
-        label="Ausprobieren"
-        description="Ton, Banner und „Nicht stören“ stellst du in Windows ein: Einstellungen › System › Benachrichtigungen."
-      >
+      <SettingRow label={t.tryIt} description={t.tryItDesc}>
         <Button onClick={test} disabled={!settings.notificationsEnabled}>
-          Testbenachrichtigung
+          {t.testNotification}
         </Button>
       </SettingRow>
     </SettingGroup>
@@ -923,6 +892,7 @@ function PrivacySection({
   updateSettings: UpdateSettings;
   notify: Notify;
 }) {
+  const t = settingsText.use();
   const senderLogos = useSenderLogosEnabled();
   const [dataDir, setDataDir] = useState("");
   const [version, setVersion] = useState("");
@@ -939,35 +909,29 @@ function PrivacySection({
 
   return (
     <>
-      <SettingGroup title="Inhalte aus dem Internet">
-        <SettingRow
-          label="Externe Bilder automatisch laden"
-          description="Externe Bilder verraten Absendern oft, wann und wo du eine E-Mail geöffnet hast. Aus: pro E-Mail per Klick laden."
-        >
+      <SettingGroup title={t.internetContent}>
+        <SettingRow label={t.remoteImages} description={t.remoteImagesDesc}>
           <Switch
-            aria-label="Externe Bilder automatisch laden"
+            aria-label={t.remoteImages}
             checked={settings.autoLoadRemoteImages}
             onChange={(_, d) => updateSettings({ autoLoadRemoteImages: d.checked })}
           />
         </SettingRow>
-        <SettingRow
-          label="Absender-Logos anzeigen"
-          description="Lädt Firmenlogos über Google, dabei sieht Google die Domains deiner Absender. Aus: Initialen."
-        >
+        <SettingRow label={t.senderLogos} description={t.senderLogosDesc}>
           <Switch
-            aria-label="Absender-Logos anzeigen"
+            aria-label={t.senderLogos}
             checked={senderLogos}
             onChange={(_, d) => setSenderLogosEnabled(d.checked)}
           />
         </SettingRow>
       </SettingGroup>
 
-      <SettingGroup title="Lokale Daten">
+      <SettingGroup title={t.localData}>
         <SettingRow
-          label="Datenordner"
+          label={t.dataFolder}
           description={
             <>
-              E-Mail-Cache, Anmeldedaten (verschlüsselt) und Einstellungen.
+              {t.dataFolderDesc}
               {dataDir && (
                 <>
                   <br />
@@ -982,14 +946,14 @@ function PrivacySection({
             disabled={!dataDir}
             onClick={() =>
               revealItemInDir(dataDir).catch((e) =>
-                notify({ intent: "error", title: "Ordner konnte nicht geöffnet werden", body: errorText(e) })
+                notify({ intent: "error", title: t.openFolderFailed, body: errorText(e) })
               )
             }
           >
-            Im Explorer zeigen
+            {t.showInExplorer}
           </Button>
         </SettingRow>
-        <SettingRow label="Version" description="XCMail für Windows">
+        <SettingRow label={t.version} description={t.versionDesc}>
           <Text>{version || "–"}</Text>
         </SettingRow>
       </SettingGroup>

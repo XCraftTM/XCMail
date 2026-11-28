@@ -7,11 +7,15 @@ import markedFootnote from "marked-footnote";
 import hljs from "highlight.js/lib/common";
 import TurndownService from "turndown";
 import { getPref } from "../prefs";
+import { composeText } from "../i18n/messages/compose";
 
 export type ComposeFormat = "rich" | "markdown" | "html";
 
+/** Format names in the current UI language (the getter reads the language on each access). */
 export const COMPOSE_FORMAT_LABELS: Record<ComposeFormat, string> = {
-  rich: "Formatierter Text",
+  get rich() {
+    return composeText.get().formatRich;
+  },
   markdown: "Markdown",
   html: "HTML",
 };
@@ -38,18 +42,29 @@ export function setDefaultComposeFormat(format: ComposeFormat): void {
 // ---------------------------------------------------------------------------------------
 // Markdown → HTML
 
-const marked = new Marked(
-  { gfm: true, breaks: true },
-  markedHighlight({
-    emptyLangClass: "hljs",
-    langPrefix: "hljs language-",
-    highlight(code, lang) {
-      const language = lang && hljs.getLanguage(lang) ? lang : "plaintext";
-      return hljs.highlight(code, { language }).value;
-    },
-  }),
-  markedFootnote({ description: "Fußnoten" })
-);
+// One renderer per footnote heading, so the generated heading follows the UI language.
+const markedByFootnoteHeading = new Map<string, Marked>();
+
+function getMarked(): Marked {
+  const description = composeText.get().footnotesHeading;
+  let marked = markedByFootnoteHeading.get(description);
+  if (!marked) {
+    marked = new Marked(
+      { gfm: true, breaks: true },
+      markedHighlight({
+        emptyLangClass: "hljs",
+        langPrefix: "hljs language-",
+        highlight(code, lang) {
+          const language = lang && hljs.getLanguage(lang) ? lang : "plaintext";
+          return hljs.highlight(code, { language }).value;
+        },
+      }),
+      markedFootnote({ description })
+    );
+    markedByFootnoteHeading.set(description, marked);
+  }
+  return marked;
+}
 
 const FONT_STACK = "'Segoe UI', -apple-system, Roboto, Helvetica, Arial, sans-serif";
 const MONO_STACK = "Consolas, 'Cascadia Mono', 'SF Mono', Menlo, monospace";
@@ -109,7 +124,7 @@ function appendStyle(el: Element, style: string) {
  * inline-styled HTML fragment suitable for sending.
  */
 export function markdownToEmailHtml(markdown: string, options: { wrap?: boolean } = {}): string {
-  const rawHtml = marked.parse(markdown, { async: false }) as string;
+  const rawHtml = getMarked().parse(markdown, { async: false }) as string;
   const doc = new DOMParser().parseFromString(`<div id="xc-md">${rawHtml}</div>`, "text/html");
   const root = doc.getElementById("xc-md")!;
 
@@ -263,7 +278,7 @@ export function readFileAsDataUrl(file: Blob): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = () => resolve(String(reader.result));
-    reader.onerror = () => reject(reader.error ?? new Error("Datei konnte nicht gelesen werden"));
+    reader.onerror = () => reject(reader.error ?? new Error(composeText.get().fileReadFailed));
     reader.readAsDataURL(file);
   });
 }
@@ -286,7 +301,7 @@ export function extractDataImages(html: string, images: InlineImage[]): { html: 
     const src = img.getAttribute("src")!;
     let entry = next.find((x) => x.dataUrl === src);
     if (!entry) {
-      entry = { id: newInlineImageId(), name: img.getAttribute("alt") || "bild", dataUrl: src };
+      entry = { id: newInlineImageId(), name: img.getAttribute("alt") || composeText.get().imageFileBase, dataUrl: src };
       next.push(entry);
     }
     img.setAttribute("src", `cid:${entry.id}`);
@@ -324,7 +339,7 @@ export function buildComposeBodies(
       // The Markdown source itself is the best plain-text version: it is meant to be readable.
       return {
         bodyHtml: source.trim() ? resolveInlineImages(markdownToEmailHtml(source), images) : "",
-        bodyText: source.replace(/!\[([^\]]*)\]\(cid:[^)]+\)/g, "[Bild: $1]"),
+        bodyText: source.replace(/!\[([^\]]*)\]\(cid:[^)]+\)/g, `[${composeText.get().imagePlainText}: $1]`),
       };
     case "html":
       return { bodyHtml: resolveInlineImages(source, images), bodyText: htmlToPlainText(source) };

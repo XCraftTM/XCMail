@@ -1,5 +1,5 @@
 //! End-to-end tests against a real IMAP server: GreenMail standalone on localhost
-//! (`java -Dgreenmail.setup.test.imap -Dgreenmail.users=test:secret@localhost -jar greenmail.jar`).
+//! (`java -Dgreenmail.setup.test.imap -Dgreenmail.setup.test.smtp -Dgreenmail.auth.disabled -jar greenmail.jar`).
 //! Run with `cargo test greenmail -- --ignored --test-threads=1`.
 
 use super::connect::{open_plain, ImapSession};

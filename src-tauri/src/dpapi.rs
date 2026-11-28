@@ -109,7 +109,7 @@ pub fn protect(data: &[u8]) -> Result<Vec<u8>, String> {
         )
     };
     if ok == 0 {
-        return Err("DPAPI CryptProtectData fehlgeschlagen".to_string());
+        return Err(crate::i18n::tr("DPAPI CryptProtectData fehlgeschlagen", "DPAPI CryptProtectData failed"));
     }
 
     let result = unsafe { std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec() };
@@ -146,7 +146,7 @@ pub fn unprotect(data: &[u8]) -> Result<Vec<u8>, String> {
         )
     };
     if ok == 0 {
-        return Err("DPAPI CryptUnprotectData fehlgeschlagen".to_string());
+        return Err(crate::i18n::tr("DPAPI CryptUnprotectData fehlgeschlagen", "DPAPI CryptUnprotectData failed"));
     }
 
     let result = unsafe { std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec() };

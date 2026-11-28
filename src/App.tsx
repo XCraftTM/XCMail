@@ -45,6 +45,7 @@ import { AppToaster, errorText, useNotify } from "./components/Notifications";
 import { applyAutostartDefault } from "./autostart";
 import { getPref, getSignature } from "./prefs";
 import { setLanguagePref } from "./i18n";
+import { appText } from "./i18n/messages/app";
 import { checkForUpdate, installUpdate, UPDATE_CHECK_INTERVAL_MS, type Update } from "./updater";
 import { CalendarView } from "./views/CalendarView";
 import { ContactsView } from "./views/ContactsView";
@@ -174,6 +175,7 @@ export function App() {
     activeAccount && activeAccount.kind !== "imap" ? activeAccount : googleAccounts.find((a) => a.isDefault) ?? googleAccounts[0] ?? null;
 
   const notify = useNotify();
+  const t = appText.use();
   const searchInputRef = useRef<HTMLInputElement>(null);
   const composeTabsRef = useRef(composeTabs);
   composeTabsRef.current = composeTabs;
@@ -259,7 +261,7 @@ export function App() {
       await installUpdate(update, setUpdateProgress);
     } catch (e) {
       setUpdateProgress(undefined);
-      notify({ intent: "error", title: "Update fehlgeschlagen", body: errorText(e) });
+      notify({ intent: "error", title: t.updateFailed, body: errorText(e) });
     }
   };
 
@@ -285,10 +287,10 @@ export function App() {
       setRefreshTick((t) => t + 1);
       notify({
         intent: found > 0 ? "success" : "info",
-        title: found > 0 ? `${found} Treffer aus Gmail geladen` : "Keine weiteren Treffer in Gmail",
+        title: found > 0 ? t.gmailHits(found) : t.noMoreGmailHits,
       });
     } catch (e) {
-      notify({ intent: "error", title: "Gmail-Suche fehlgeschlagen", body: errorText(e) });
+      notify({ intent: "error", title: t.gmailSearchFailed, body: errorText(e) });
     } finally {
       setSyncing(false);
     }
@@ -391,9 +393,9 @@ export function App() {
       forceCloseComposeTab(tab.id);
       setPendingCloseTabId(null);
       setRefreshTick((t) => t + 1);
-      notify({ intent: "success", title: "Entwurf gespeichert" });
+      notify({ intent: "success", title: t.draftSaved });
     } catch (e) {
-      notify({ intent: "error", title: "Entwurf konnte nicht gespeichert werden", body: errorText(e) });
+      notify({ intent: "error", title: t.draftSaveFailed, body: errorText(e) });
     } finally {
       setSavingDraftOnClose(false);
     }
@@ -481,8 +483,8 @@ export function App() {
                   appearance="transparent"
                   size="small"
                   icon={<Dismiss16Regular />}
-                  aria-label="Suche löschen"
-                  title="Suche löschen (Esc)"
+                  aria-label={t.clearSearch}
+                  title={t.clearSearchTitle}
                   onClick={() => {
                     setSearchQuery("");
                     searchInputRef.current?.focus();
@@ -490,8 +492,8 @@ export function App() {
                 />
               ) : undefined
             }
-            aria-label="In E-Mails suchen"
-            placeholder="In E-Mails suchen (Strg+F · Enter für Gmail-Suche)..."
+            aria-label={t.searchAria}
+            placeholder={t.searchPlaceholder}
             value={searchQuery}
             onChange={(_, d) => setSearchQuery(d.value)}
             onKeyDown={handleRemoteSearch}
@@ -499,7 +501,7 @@ export function App() {
           />
 
           <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-            <Tooltip content="Synchronisieren (F5)" relationship="label">
+            <Tooltip content={t.syncTooltip} relationship="label">
               <Button
                 appearance="subtle"
                 icon={syncing ? <Spinner size="tiny" /> : <ArrowSync20Regular />}
@@ -521,12 +523,12 @@ export function App() {
         {update && !updateDismissed && (
           <MessageBar intent="info" layout="singleline" style={{ borderRadius: 0, flexShrink: 0 }}>
             <MessageBarBody>
-              <MessageBarTitle>XCMail {update.version} ist verfügbar</MessageBarTitle>
+              <MessageBarTitle>{t.updateAvailable(update.version)}</MessageBarTitle>
               {updateProgress === undefined
-                ? `Du nutzt ${update.currentVersion}. Das Update wird heruntergeladen, geprüft und installiert; XCMail startet danach neu.`
+                ? t.updateBody(update.currentVersion)
                 : updateProgress === null
-                  ? "Update wird heruntergeladen…"
-                  : `Update wird heruntergeladen… ${updateProgress} %`}
+                  ? t.downloading
+                  : t.downloadingPercent(updateProgress)}
             </MessageBarBody>
             <MessageBarActions
               containerAction={
@@ -534,14 +536,14 @@ export function App() {
                   appearance="transparent"
                   size="small"
                   icon={<Dismiss16Regular />}
-                  aria-label="Später"
+                  aria-label={t.later}
                   disabled={updateProgress !== undefined}
                   onClick={() => setUpdateDismissed(true)}
                 />
               }
             >
               <Button size="small" appearance="primary" onClick={startUpdate} disabled={updateProgress !== undefined}>
-                Jetzt aktualisieren
+                {t.updateNow}
               </Button>
             </MessageBarActions>
           </MessageBar>
@@ -550,10 +552,8 @@ export function App() {
         {(offline || syncProblem) && (
           <MessageBar intent={offline ? "warning" : "error"} layout="singleline" style={{ borderRadius: 0, flexShrink: 0 }}>
             <MessageBarBody>
-              <MessageBarTitle>{offline ? "Offline" : "Synchronisierung fehlgeschlagen"}</MessageBarTitle>
-              {offline
-                ? "Keine Internetverbindung. Gespeicherte E-Mails bleiben lesbar; Änderungen sind erst wieder online möglich."
-                : syncProblem}
+              <MessageBarTitle>{offline ? t.offline : t.syncFailed}</MessageBarTitle>
+              {offline ? t.offlineBody : syncProblem}
             </MessageBarBody>
             {!offline && (
               <MessageBarActions
@@ -562,13 +562,13 @@ export function App() {
                     appearance="transparent"
                     size="small"
                     icon={<Dismiss16Regular />}
-                    aria-label="Hinweis schließen"
+                    aria-label={t.dismiss}
                     onClick={() => setSyncProblem(null)}
                   />
                 }
               >
                 <Button size="small" onClick={triggerSync} disabled={syncing}>
-                  Erneut versuchen
+                  {t.retry}
                 </Button>
               </MessageBarActions>
             )}
@@ -578,7 +578,7 @@ export function App() {
         {/* Body: Compact Left Rail + Active View */}
         <div className="workspace">
           <nav className="nav-rail">
-            <Tooltip content="E-Mail (erneut klicken: Sidebar ein-/ausblenden)" relationship="label" positioning="after">
+            <Tooltip content={t.navMail} relationship="label" positioning="after">
               <button
                 className={`nav-rail-btn ${section === "mail" ? "active" : ""}`}
                 onClick={() => {
@@ -589,7 +589,7 @@ export function App() {
                 <Mail24Regular />
               </button>
             </Tooltip>
-            <Tooltip content="Kalender (erneut klicken: Sidebar ein-/ausblenden)" relationship="label" positioning="after">
+            <Tooltip content={t.navCalendar} relationship="label" positioning="after">
               <button
                 className={`nav-rail-btn ${section === "calendar" ? "active" : ""}`}
                 onClick={() => {
@@ -600,7 +600,7 @@ export function App() {
                 <CalendarLtr24Regular />
               </button>
             </Tooltip>
-            <Tooltip content="Kontakte" relationship="label" positioning="after">
+            <Tooltip content={t.navContacts} relationship="label" positioning="after">
               <button
                 className={`nav-rail-btn ${section === "contacts" ? "active" : ""}`}
                 onClick={() => setSection("contacts")}
@@ -610,7 +610,7 @@ export function App() {
             </Tooltip>
 
             <div style={{ marginTop: "auto" }}>
-              <Tooltip content="Konten &amp; Einstellungen" relationship="label" positioning="after">
+              <Tooltip content={t.navSettings} relationship="label" positioning="after">
                 <button
                   className={`nav-rail-btn ${section === "settings" ? "active" : ""}`}
                   onClick={() => setSection("settings")}
@@ -695,11 +695,9 @@ export function App() {
         >
           <DialogSurface style={{ maxWidth: 440 }}>
             <DialogBody>
-              <DialogTitle>Nachricht nicht gesendet</DialogTitle>
+              <DialogTitle>{t.unsentTitle}</DialogTitle>
               <DialogContent>
-                <Text>
-                  Diese Nachricht wurde noch nicht gesendet oder gespeichert. Möchtest du sie als Entwurf in Gmail speichern oder verwerfen?
-                </Text>
+                <Text>{t.unsentBody}</Text>
               </DialogContent>
               <DialogActions>
                 <Button
@@ -707,7 +705,7 @@ export function App() {
                   disabled={savingDraftOnClose}
                   onClick={() => setPendingCloseTabId(null)}
                 >
-                  Abbrechen
+                  {t.cancel}
                 </Button>
                 <Button
                   appearance="secondary"
@@ -718,7 +716,7 @@ export function App() {
                     setPendingCloseTabId(null);
                   }}
                 >
-                  Verwerfen
+                  {t.discard}
                 </Button>
                 <Button
                   appearance="primary"
@@ -726,7 +724,7 @@ export function App() {
                   disabled={savingDraftOnClose}
                   onClick={handleSaveDraftAndClose}
                 >
-                  {savingDraftOnClose ? "Speichere..." : "Als Entwurf speichern"}
+                  {savingDraftOnClose ? t.saving : t.saveAsDraft}
                 </Button>
               </DialogActions>
             </DialogBody>

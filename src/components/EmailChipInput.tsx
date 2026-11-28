@@ -2,6 +2,7 @@ import { useEffect, useId, useRef, useState } from "react";
 import { Text } from "@fluentui/react-components";
 import { Dismiss12Regular } from "@fluentui/react-icons";
 import { api, Contact } from "../api/tauri";
+import { composeText } from "../i18n/messages/compose";
 
 interface Props {
   accountId: string;
@@ -11,6 +12,7 @@ interface Props {
 }
 
 export function EmailChipInput({ accountId, values, onChange, placeholder }: Props) {
+  const t = composeText.use();
   const [draft, setDraft] = useState("");
   const [insertIndex, setInsertIndex] = useState(values.length);
   const [suggestions, setSuggestions] = useState<Contact[]>([]);
@@ -249,7 +251,7 @@ export function EmailChipInput({ accountId, values, onChange, placeholder }: Pro
         <span
           key={`${email}-${idx}`}
           className="email-chip"
-          title="Klicken zum Bearbeiten"
+          title={t.chipEdit}
           onMouseDown={(e) => e.preventDefault()}
           onClick={(e) => {
             e.stopPropagation();
@@ -260,7 +262,7 @@ export function EmailChipInput({ accountId, values, onChange, placeholder }: Pro
           <button
             type="button"
             className="email-chip-remove"
-            title="Entfernen"
+            title={t.chipRemove}
             onClick={(e) => {
               e.stopPropagation();
               removeChip(idx);

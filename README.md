@@ -1,55 +1,63 @@
 # XCMail
 
-Nativer Windows-Client für **Gmail, Google Kalender und Google Kontakte**, gebaut mit **Tauri v2, Rust, React, TypeScript und Microsoft Fluent UI 9**.
+Native Windows client for **Gmail, Google Calendar and Google Contacts** and for mail accounts of any other provider (IMAP/SMTP), built with **Tauri v2, Rust, React, TypeScript and Microsoft Fluent UI 9**. The app is available in English and German (switchable in Settings).
 
-**Website:** [xcmail.xcrafttm.dev](https://xcmail.xcrafttm.dev) · **Datenschutz:** [xcmail.xcrafttm.dev/datenschutz](https://xcmail.xcrafttm.dev/datenschutz)
+**Website:** [xcmail.xcrafttm.dev](https://xcmail.xcrafttm.dev) · **Privacy Policy:** [xcmail.xcrafttm.dev/datenschutz](https://xcmail.xcrafttm.dev/datenschutz)
 
-## Funktionen
+## Features
 
-- **E-Mail-Konten aller Anbieter** (IMAP/SMTP): GMX, WEB.DE, iCloud, Telekom, Yahoo, Posteo, eigene Server …, Server-Erkennung über DNS
-- Mehrere Konten (Google und andere gemischt) mit gemeinsamem Posteingang und Gmail-Kategorien (*Allgemein*, *Werbung*, *Soziale Netzwerke*, *Benachrichtigungen* …)
-- **Sofort-Zustellung** über IMAP IDLE: neue E-Mails erscheinen innerhalb von Sekunden, mit Windows-Benachrichtigung
-- Verfassen als formatierter Text, **Markdown** oder **HTML**, mit Anhängen (Drag & Drop), eingebetteten Bildern und Signatur pro Konto
-- Rückgängig für Archivieren, Löschen und Verschieben; Tastenkürzel; Original-Quelltext jeder E-Mail
-- Kalender und Kontakte lesen und bearbeiten
-- Start mit Windows (unsichtbar im Tray), Design Hell/Dunkel/System
-- **Kein eigener Server:** Die App spricht direkt mit Google, alle Daten werden nur lokal zwischengespeichert
+- **Mail accounts of any provider** (IMAP/SMTP): GMX, WEB.DE, iCloud, Telekom, Yahoo, Posteo, your own server …, with server discovery via DNS
+- Multiple accounts (Google and other providers mixed) with a unified inbox and Gmail categories (*Primary*, *Promotions*, *Social*, *Updates* …)
+- **Instant delivery** via IMAP IDLE: new mail shows up within seconds, with a Windows notification
+- Compose as rich text, **Markdown** or **HTML**, with attachments (drag & drop), inline images and a signature per account
+- Undo for archive, delete and move; keyboard shortcuts; raw source of every email
+- View and edit calendars and contacts (Google accounts)
+- Start with Windows (hidden in the tray), light/dark/system theme
+- User interface in English and German
+- **No XCMail server:** the app talks directly to Google and your mail provider; all data is cached only locally
 
-## Architektur
+## Architecture
 
-- **Frontend (`src/`)**: React 19 + TypeScript + Fluent UI 9 (`@fluentui/react-components`). E-Mails werden bereinigt in einem sandboxed `<iframe>` angezeigt.
-- **Backend (`src-tauri/src/`)**: Rust mit `rusqlite` (SQLite WAL + FTS5), Windows DPAPI für die Tokens, OAuth 2.0 mit PKCE, `lettre` (MIME), `reqwest`, IMAP IDLE über `tokio-rustls`, System-Tray und Windows-Benachrichtigungen.
-- **Website (`website/`)**: VitePress, veröffentlicht über GitHub Pages.
+- **Frontend (`src/`)**: React 19 + TypeScript + Fluent UI 9 (`@fluentui/react-components`). Emails are sanitized and displayed in a sandboxed `<iframe>`.
+- **Backend (`src-tauri/src/`)**: Rust with `rusqlite` (SQLite WAL + FTS5), Windows DPAPI for tokens and passwords, OAuth 2.0 with PKCE, `lettre` (MIME), `reqwest`, IMAP (sync and IDLE) over `tokio-rustls`, SMTP, system tray and Windows notifications.
+- **Website (`website/`)**: VitePress, published via GitHub Pages.
 
-## Google-OAuth-Client
+## Google OAuth client
 
-XCMail braucht einen Google-OAuth-Client vom Typ **Desktop-App** (Gmail API, Google Calendar API und People API aktiviert). Zwei Wege:
+XCMail needs a Google OAuth client of type **Desktop app** (with the Gmail API, Google Calendar API and People API enabled). There are two ways to provide it:
 
-- **Eingebaut (für Release-Builds):** Die JSON aus der Google Cloud Console als `src-tauri/google-client.embedded.json` ablegen oder die Umgebungsvariable `XCMAIL_GOOGLE_CLIENT_JSON` auf sie zeigen lassen. `build.rs` kompiliert sie in die App. Die Datei ist per `.gitignore` ausgeschlossen.
-- **Importiert:** Ohne eingebauten Client importiert man die JSON in der App unter *Einstellungen → Konten*.
+- **Embedded (for release builds):** Put the JSON from the Google Cloud Console at `src-tauri/google-client.embedded.json`, or point the environment variable `XCMAIL_GOOGLE_CLIENT_JSON` to it. `build.rs` compiles it into the app. The file is excluded via `.gitignore`.
+- **Imported:** Without an embedded client, import the JSON in the app under *Settings → Accounts*.
 
-Bei Desktop-Apps gilt das Client-Secret laut Google nicht als vertraulich, die Anmeldung ist durch PKCE geschützt.
+For desktop apps, Google does not consider the client secret confidential; sign-in is protected by PKCE.
 
-## Entwickeln, Testen & Bauen
+## Develop, test & build
 
 ```powershell
-# Abhängigkeiten
+# Dependencies
 npm install
 
-# Desktop-App im Dev-Modus
+# Desktop app in dev mode
 npm run tauri dev
 
-# Rust-Tests (DPAPI, MIME, HTML-Bereinigung, SQLite, IMAP-Parser …)
+# Rust tests (DPAPI, MIME, HTML sanitizing, SQLite, IMAP parser …)
 cargo test --manifest-path src-tauri/Cargo.toml
 
-# Release-Build mit MSI- und NSIS-Installer
+# IMAP/SMTP end-to-end tests against a local GreenMail server (ignored by default)
+# Start GreenMail first:
+#   java -Dgreenmail.setup.test.all -Dgreenmail.users=test:secret@localhost -jar greenmail.jar
+cargo test --manifest-path src-tauri/Cargo.toml greenmail -- --ignored --test-threads=1
+
+# Release build with MSI and NSIS installers
 npm run tauri build
 
-# Website lokal
+# Website locally
 npm --prefix website install
 npm --prefix website run dev
 ```
 
-## Lizenz
+The GreenMail tests are marked `#[ignore]` because they need a running GreenMail standalone server on localhost (IMAP on port 3143, SMTP on port 3025).
+
+## License
 
 [GNU General Public License v3.0](LICENSE). © 2026 Erik Selesnev (XCraftTM)

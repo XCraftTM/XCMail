@@ -3,73 +3,71 @@ layout: home
 
 hero:
   name: XCMail
-  text: E-Mail, Kalender und Kontakte für Windows
-  tagline: Ein kostenloser Desktop-Client für Gmail, Google Kalender und Google Kontakte und für E-Mail-Konten aller anderen Anbieter, in einer schnellen, nativen App mit mehreren Konten nebeneinander.
+  text: Mail, calendar and contacts for Windows
+  tagline: A free desktop client for Gmail, Google Calendar and Google Contacts and for mail accounts of every other provider, in one fast, native app with multiple accounts side by side. Available in English and German.
   actions:
     - theme: brand
-      text: Herunterladen
+      text: Download
       link: https://github.com/XCraftTM/XCMail/releases/latest
     - theme: alt
-      text: Wie XCMail deine Daten verwendet
-      link: "#google-daten"
+      text: How XCMail uses your data
+      link: "#google-data"
     - theme: alt
-      text: Datenschutzerklärung
+      text: Privacy Policy
       link: /datenschutz
     - theme: alt
-      text: Quellcode auf GitHub
+      text: Source code on GitHub
       link: https://github.com/XCraftTM/XCMail
 
 features:
-  - title: E-Mail
-    details: Lesen, schreiben, antworten, weiterleiten, archivieren und in Kategorien verschieben. Verfassen als formatierter Text, Markdown oder HTML, mit Anhängen und eingebetteten Bildern.
-  - title: Sofort-Zustellung
-    details: Neue E-Mails erscheinen innerhalb von Sekunden, mit Windows-Benachrichtigung, auch wenn XCMail im System-Tray läuft.
-  - title: Kalender
-    details: Termine aller Google Kalender ansehen, anlegen, ändern und löschen.
-  - title: Kontakte
-    details: Google Kontakte durchsuchen, bearbeiten und direkt anschreiben.
-  - title: Alle Anbieter
-    details: Neben Google auch GMX, WEB.DE, iCloud, Telekom, Yahoo, Posteo und jeder andere Anbieter mit IMAP. XCMail findet die Server deiner Domain selbst und erklärt, wo ein App-Passwort nötig ist.
-  - title: Mehrere Konten
-    details: Beliebig viele Konten mit gemeinsamem Posteingang, Google und andere Anbieter gemischt.
-  - title: Lokal und privat
-    details: Kein eigener Server, keine Werbung, keine Analyse. Deine Daten liegen nur bei Google und auf deinem PC.
-  - title: Open Source
-    details: Der komplette Quellcode ist unter der GPL-3.0 auf GitHub einsehbar. Jeder kann nachprüfen, was die App mit deinen Daten macht.
+  - title: Mail
+    details: Read, write, reply, forward, archive and move between categories. Compose as rich text, Markdown or HTML, with attachments and inline images.
+  - title: Instant delivery
+    details: New mail shows up within seconds, with a Windows notification, even while XCMail runs in the system tray.
+  - title: Calendar
+    details: View, create, edit and delete events in all your Google calendars.
+  - title: Contacts
+    details: Search and edit your Google contacts and write to them directly.
+  - title: All providers
+    details: Besides Google, also GMX, WEB.DE, iCloud, Telekom, Yahoo, Posteo and any other provider with IMAP. XCMail finds your domain's servers by itself and explains where an app password is needed.
+  - title: Multiple accounts
+    details: As many accounts as you like with a unified inbox, Google and other providers mixed.
+  - title: Local and private
+    details: No XCMail server, no advertising, no analytics. Your data lives only with your provider and on your computer.
+  - title: Open source
+    details: The complete source code is available on GitHub under the GPL-3.0. Anyone can verify what the app does with your data.
     link: https://github.com/XCraftTM/XCMail
-    linkText: Zum Quellcode
+    linkText: View source code
 ---
 
 <div class="vp-doc" style="max-width: 1152px; margin: 0 auto; padding: 48px 24px 0;">
 
-## Wie XCMail deine Google-Daten verwendet {#google-daten}
+## How XCMail uses your Google data {#google-data}
 
-XCMail meldet sich über die offizielle Google-Anmeldung (OAuth) an deinem Google-Konto an. Dein Passwort sieht XCMail nie. Die App greift nur auf das zu, was sie für ihre Funktionen braucht:
+<span id="google-daten"></span>
 
-| Berechtigung | Wofür XCMail sie braucht |
+XCMail signs in to your Google account through Google's official sign-in (OAuth). XCMail never sees your password. The app only accesses what it needs for its features:
+
+| Permission | What XCMail needs it for |
 | --- | --- |
-| Gmail (lesen, senden, ändern, löschen) | Dein Postfach anzeigen, E-Mails senden, Entwürfe speichern, E-Mails archivieren, verschieben, als gelesen markieren und in den Papierkorb legen. |
-| Vollzugriff auf Gmail (IMAP) | Nur für die Sofort-Zustellung: XCMail hält eine Verbindung zu `imap.gmail.com` offen, damit Gmail neue E-Mails sofort meldet. |
-| Google Kalender | Termine anzeigen, anlegen, ändern und löschen. |
-| Google Kontakte | Kontakte anzeigen, bearbeiten und beim Schreiben als Empfänger vorschlagen. |
-| Name, E-Mail-Adresse, Profilbild | Das verbundene Konto in der App anzeigen. |
+| Gmail (read, send, modify, delete) | Show your mailbox, send mail, save drafts, archive and move messages, mark them as read and move them to trash. |
+| Full Gmail access (IMAP) | Instant delivery only: XCMail keeps a connection to `imap.gmail.com` open so Gmail reports new mail immediately. |
+| Google Calendar | View, create, edit and delete events. |
+| Google Contacts | View and edit contacts and suggest them as recipients while writing. |
+| Name, email address, profile picture | Show the connected account in the app. |
 
-::: tip Deine Daten bleiben bei dir
-Die Daten werden direkt zwischen deinem PC und Google übertragen und nur lokal auf deinem PC zwischengespeichert. Der Entwickler von XCMail erhält keine deiner Daten. Sie werden nicht verkauft, nicht für Werbung und nicht zum Trainieren von KI-Modellen verwendet. Einzelheiten stehen in der [Datenschutzerklärung](/datenschutz).
+::: tip Your data stays with you
+Data is transferred directly between your computer and Google and cached only locally on your computer. The developer of XCMail never receives any of your data. It is not sold, not used for advertising and not used to train AI models. See the [Privacy Policy](/datenschutz) for details.
 :::
 
 ## Download
 
-XCMail läuft unter Windows 10 und 11 (64 Bit).
+XCMail runs on Windows 10 and 11 (64-bit). The app is available in English and German; you can switch the language in Settings.
 
-**[Neueste Version herunterladen](https://github.com/XCraftTM/XCMail/releases/latest)**: dort die Datei `XCMail_…_x64_en-US.msi` wählen. Installierte Versionen aktualisieren sich danach über die App selbst (Einstellungen → Allgemein → Updates).
+**[Download the latest version](https://github.com/XCraftTM/XCMail/releases/latest)** and pick the file `XCMail_…_x64_en-US.msi`. Installed versions then update themselves from within the app (Settings → General → Updates).
 
-::: info Hinweis zur Installation
-Der Installer ist noch nicht mit einem Code-Signing-Zertifikat signiert. Windows SmartScreen zeigt deshalb beim ersten Start „Der Computer wurde durch Windows geschützt“. Über „Weitere Informationen“ → „Trotzdem ausführen“ lässt sich XCMail installieren. Die Updates selbst sind kryptografisch signiert und werden vor der Installation geprüft.
+::: info Installation note
+The installer is not yet signed with a code signing certificate. Windows SmartScreen therefore shows “Windows protected your PC” on first launch. Click “More info” → “Run anyway” to install XCMail. The updates themselves are cryptographically signed and verified before installation.
 :::
-
-## In English {#english}
-
-XCMail is a free desktop client for Windows 10 and 11 for Gmail, Google Calendar and Google Contacts and for mail accounts of any other provider (IMAP/SMTP), with multiple accounts side by side. It signs in with Google OAuth and talks directly to Google's APIs. Mail, events and contacts are cached only on your own computer. There is no XCMail server: the developer never receives your data, and it is not sold, used for advertising or used to train AI models. See the [privacy policy](/datenschutz#english) for details.
 
 </div>

@@ -179,7 +179,7 @@ pub fn labels_for(folder_label: &str, flags: &[String]) -> Vec<String> {
 /// folder, levels joined with " / ".
 pub fn display_name(folder: &str, delimiter: Option<&str>) -> String {
     if folder.eq_ignore_ascii_case("INBOX") {
-        return "Posteingang".into();
+        return crate::i18n::tr("Posteingang", "Inbox");
     }
     let decoded = decode_utf7(folder);
     match delimiter.filter(|d| !d.is_empty()) {
