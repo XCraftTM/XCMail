@@ -1,6 +1,6 @@
 [package]
 name = "xcmail"
-version = "0.5.0"
+version = "0.5.1"
 description = "XCMail - Native Windows 11 Gmail, Calendar & Contacts Client"
 authors = ["Erik Selesnev (XCraftTM)"]
 license = "GPL-3.0-only"
