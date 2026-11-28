@@ -10,6 +10,97 @@ pub struct Account {
     pub granted_scopes: String,
     pub is_default: bool,
     pub unread_count: i64,
+    /// Google (OAuth + Gmail/Calendar/People APIs) or a plain mail account (IMAP + SMTP).
+    #[serde(default)]
+    pub kind: AccountKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AccountKind {
+    #[default]
+    Google,
+    Imap,
+}
+
+impl AccountKind {
+    pub fn as_db(self) -> &'static str {
+        match self {
+            AccountKind::Google => "google",
+            AccountKind::Imap => "imap",
+        }
+    }
+
+    pub fn from_db(value: &str) -> Self {
+        if value == "imap" {
+            AccountKind::Imap
+        } else {
+            AccountKind::Google
+        }
+    }
+}
+
+/// How the connection to a mail server is encrypted. Unencrypted connections are not offered:
+/// the password would travel in plain text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TlsMode {
+    /// TLS from the first byte (IMAP 993, SMTP 465).
+    Tls,
+    /// Plain connection upgraded with STARTTLS (IMAP 143, SMTP 587).
+    StartTls,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerConfig {
+    pub host: String,
+    pub port: u16,
+    pub security: TlsMode,
+}
+
+/// Which server folder plays which role. Filled from the folder list (SPECIAL-USE flags or
+/// well-known names) when the account is added; can be changed later.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FolderRoles {
+    pub sent: Option<String>,
+    pub drafts: Option<String>,
+    pub trash: Option<String>,
+    pub spam: Option<String>,
+    pub archive: Option<String>,
+}
+
+/// Connection settings of a plain mail account. The password is not part of it: it is stored
+/// DPAPI-encrypted next to the OAuth tokens (see `dpapi::TokenStore`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImapAccountConfig {
+    pub account_id: String,
+    /// Login name, usually the email address.
+    pub username: String,
+    pub imap: ServerConfig,
+    pub smtp: ServerConfig,
+    /// Preset the account was created from ("gmx", "gmail", ...), None for manual settings.
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub folders: FolderRoles,
+    /// The server files sent mail itself (Gmail does); otherwise XCMail appends a copy to
+    /// the Sent folder after sending.
+    #[serde(default)]
+    pub server_saves_sent: bool,
+}
+
+/// Sync position of one IMAP folder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImapFolderState {
+    pub name: String,
+    pub uid_validity: u32,
+    /// Highest UID already stored locally.
+    pub last_uid: u32,
+    /// CONDSTORE position (0 when the server doesn't support it).
+    pub highest_modseq: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

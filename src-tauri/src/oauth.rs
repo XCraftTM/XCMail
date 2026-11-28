@@ -1,6 +1,6 @@
 use crate::db::Database;
 use crate::dpapi::TokenStore;
-use crate::models::{Account, OAuthToken};
+use crate::models::{Account, AccountKind, OAuthToken};
 use crate::paths::AppPaths;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
@@ -256,6 +256,7 @@ impl GoogleAuth {
             granted_scopes,
             is_default,
             unread_count: 0,
+            kind: AccountKind::Google,
         };
         self.db.upsert_account(&account)?;
         Ok(account)

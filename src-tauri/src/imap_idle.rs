@@ -8,6 +8,7 @@
 //! before XCMail asked for it have to be connected again; until then they keep polling.
 
 use crate::db::Database;
+use crate::models::AccountKind;
 use crate::oauth::GoogleAuth;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
@@ -125,7 +126,9 @@ pub fn spawn_supervisor(
             if let Some(accounts) = accounts {
                 // Removed accounts, and accounts that lost the scope: stop their watcher.
                 tasks.retain(|id, task| {
-                    let keep = accounts.iter().any(|a| &a.id == id && has_full_scope(&a.granted_scopes));
+                    let keep = accounts
+                        .iter()
+                        .any(|a| &a.id == id && a.kind == AccountKind::Google && has_full_scope(&a.granted_scopes));
                     if !keep {
                         task.abort();
                         hub.remove(id);
@@ -133,6 +136,9 @@ pub fn spawn_supervisor(
                     keep
                 });
                 for acc in &accounts {
+                    if acc.kind != AccountKind::Google {
+                        continue;
+                    }
                     if !has_full_scope(&acc.granted_scopes) {
                         hub.set(&acc.id, IdleState::NeedsScope, None);
                         continue;

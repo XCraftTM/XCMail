@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 
 /// Schema version stored in `PRAGMA user_version`; see `migrate`.
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 
 /// Which messages belong to the "Primary" folder: in the inbox and not sorted into
 /// Promotions / Social / Updates. Shared by `list_threads` and `get_folder_counts`, so the
@@ -188,7 +188,7 @@ impl Database {
         let conn = self.reader()?;
         let mut stmt = conn
             .prepare(
-                "SELECT a.id, a.email, a.display_name, a.avatar_url, a.granted_scopes, a.is_default,
+                "SELECT a.id, a.email, a.display_name, a.avatar_url, a.granted_scopes, a.is_default, a.kind,
                         (SELECT COUNT(DISTINCT m.thread_id)
                          FROM messages m
                          INNER JOIN message_labels ml ON ml.account_id = m.account_id AND ml.message_id = m.id AND ml.label_id = 'INBOX'
@@ -207,7 +207,8 @@ impl Database {
                     avatar_url: r.get(3)?,
                     granted_scopes: r.get(4)?,
                     is_default: r.get::<_, i64>(5)? != 0,
-                    unread_count: r.get(6)?,
+                    kind: AccountKind::from_db(&r.get::<_, String>(6)?),
+                    unread_count: r.get(7)?,
                 })
             })
             .map_err(|e| e.to_string())?;
@@ -217,6 +218,17 @@ impl Database {
             list.push(row.map_err(|e| e.to_string())?);
         }
         Ok(list)
+    }
+
+    /// The account's type without the unread counting of `list_accounts`.
+    pub fn account_kind(&self, account_id: &str) -> Result<Option<AccountKind>, String> {
+        let conn = self.reader()?;
+        conn.query_row("SELECT kind FROM accounts WHERE id = ?1", params![account_id], |r| {
+            r.get::<_, String>(0)
+        })
+        .optional()
+        .map(|k| k.map(|k| AccountKind::from_db(&k)))
+        .map_err(|e| e.to_string())
     }
 
     pub fn get_account(&self, account_id: &str) -> Result<Option<Account>, String> {
@@ -233,21 +245,23 @@ impl Database {
                 .map_err(|e| e.to_string())?;
         }
         conn.execute(
-            "INSERT INTO accounts (id, email, display_name, avatar_url, granted_scopes, is_default)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            "INSERT INTO accounts (id, email, display_name, avatar_url, granted_scopes, is_default, kind)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
              ON CONFLICT(id) DO UPDATE SET
                 email = excluded.email,
                 display_name = excluded.display_name,
                 avatar_url = excluded.avatar_url,
                 granted_scopes = excluded.granted_scopes,
-                is_default = excluded.is_default",
+                is_default = excluded.is_default,
+                kind = excluded.kind",
             params![
                 account.id,
                 account.email,
                 account.display_name,
                 account.avatar_url,
                 account.granted_scopes,
-                if account.is_default { 1 } else { 0 }
+                if account.is_default { 1 } else { 0 },
+                account.kind.as_db()
             ],
         )
         .map_err(|e| e.to_string())?;
@@ -260,6 +274,73 @@ impl Database {
         // AFTER DELETE triggers (see `migrate`).
         conn.execute("DELETE FROM accounts WHERE id = ?1", params![account_id])
             .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    // ---- IMAP accounts ----
+
+    pub fn upsert_imap_config(&self, config: &ImapAccountConfig) -> Result<(), String> {
+        let json = serde_json::to_string(config).map_err(|e| e.to_string())?;
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "INSERT INTO imap_accounts (account_id, config_json) VALUES (?1, ?2)
+             ON CONFLICT(account_id) DO UPDATE SET config_json = excluded.config_json",
+            params![config.account_id, json],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn get_imap_config(&self, account_id: &str) -> Result<Option<ImapAccountConfig>, String> {
+        let conn = self.reader()?;
+        let json: Option<String> = conn
+            .query_row(
+                "SELECT config_json FROM imap_accounts WHERE account_id = ?1",
+                params![account_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        json.map(|j| serde_json::from_str(&j).map_err(|e| e.to_string())).transpose()
+    }
+
+    pub fn get_imap_folder_state(&self, account_id: &str, folder: &str) -> Result<Option<ImapFolderState>, String> {
+        let conn = self.reader()?;
+        conn.query_row(
+            "SELECT name, uid_validity, last_uid, highest_modseq FROM imap_folders
+             WHERE account_id = ?1 AND name = ?2",
+            params![account_id, folder],
+            |r| {
+                Ok(ImapFolderState {
+                    name: r.get(0)?,
+                    uid_validity: r.get::<_, i64>(1)? as u32,
+                    last_uid: r.get::<_, i64>(2)? as u32,
+                    highest_modseq: r.get::<_, i64>(3)? as u64,
+                })
+            },
+        )
+        .optional()
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn set_imap_folder_state(&self, account_id: &str, state: &ImapFolderState) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "INSERT INTO imap_folders (account_id, name, uid_validity, last_uid, highest_modseq)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(account_id, name) DO UPDATE SET
+                uid_validity = excluded.uid_validity,
+                last_uid = excluded.last_uid,
+                highest_modseq = excluded.highest_modseq",
+            params![
+                account_id,
+                state.name,
+                state.uid_validity as i64,
+                state.last_uid as i64,
+                state.highest_modseq as i64
+            ],
+        )
+        .map_err(|e| e.to_string())?;
         Ok(())
     }
 
@@ -1337,6 +1418,37 @@ fn migrate(conn: &Connection) -> Result<(), String> {
             .map_err(|e| e.to_string())
         })?;
     }
+
+    if version < 2 {
+        // v2: plain mail accounts (IMAP/SMTP) next to Google accounts. Existing accounts are
+        // Google accounts. Connection settings live in imap_accounts (as JSON; the password is
+        // not stored in the database), imap_folders keeps each folder's sync position.
+        run_in_transaction(conn, 2, |conn| {
+            if !has_column(conn, "accounts", "kind")? {
+                conn.execute("ALTER TABLE accounts ADD COLUMN kind TEXT NOT NULL DEFAULT 'google'", [])
+                    .map_err(|e| e.to_string())?;
+            }
+            conn.execute_batch(
+                "
+                CREATE TABLE IF NOT EXISTS imap_accounts (
+                    account_id TEXT PRIMARY KEY,
+                    config_json TEXT NOT NULL,
+                    FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE CASCADE
+                );
+                CREATE TABLE IF NOT EXISTS imap_folders (
+                    account_id TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    uid_validity INTEGER NOT NULL,
+                    last_uid INTEGER NOT NULL,
+                    highest_modseq INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (account_id, name),
+                    FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE CASCADE
+                );
+                ",
+            )
+            .map_err(|e| e.to_string())
+        })?;
+    }
     Ok(())
 }
 
@@ -1468,6 +1580,7 @@ mod tests {
             granted_scopes: "".into(),
             is_default: false,
             unread_count: 0,
+            kind: AccountKind::Google,
         }
     }
 
@@ -1587,6 +1700,45 @@ mod tests {
     /// UNINDEXED id columns, attachments without CID columns) is migrated once and stays
     /// searchable.
     #[test]
+    fn imap_account_config_and_folder_state_roundtrip_and_cascade() {
+        let (path, dir) = temp_db_path();
+        let db = Database::open(&path).unwrap();
+        let mut acc = account("imap:1");
+        acc.kind = AccountKind::Imap;
+        acc.email = "erika@gmx.de".into();
+        db.upsert_account(&acc).unwrap();
+        db.upsert_account(&account("g1")).unwrap();
+
+        let kinds: Vec<(String, AccountKind)> =
+            db.list_accounts().unwrap().into_iter().map(|a| (a.id, a.kind)).collect();
+        assert!(kinds.contains(&("imap:1".into(), AccountKind::Imap)));
+        assert!(kinds.contains(&("g1".into(), AccountKind::Google)));
+
+        let config = ImapAccountConfig {
+            account_id: "imap:1".into(),
+            username: "erika@gmx.de".into(),
+            imap: ServerConfig { host: "imap.gmx.net".into(), port: 993, security: TlsMode::Tls },
+            smtp: ServerConfig { host: "mail.gmx.net".into(), port: 587, security: TlsMode::StartTls },
+            provider: Some("gmx".into()),
+            folders: FolderRoles { sent: Some("Gesendet".into()), trash: Some("Papierkorb".into()), ..Default::default() },
+            server_saves_sent: false,
+        };
+        db.upsert_imap_config(&config).unwrap();
+        assert_eq!(db.get_imap_config("imap:1").unwrap(), Some(config));
+        assert_eq!(db.get_imap_config("g1").unwrap(), None);
+
+        let state = ImapFolderState { name: "INBOX".into(), uid_validity: 7, last_uid: 4711, highest_modseq: 99 };
+        db.set_imap_folder_state("imap:1", &state).unwrap();
+        assert_eq!(db.get_imap_folder_state("imap:1", "INBOX").unwrap(), Some(state));
+
+        // Removing the account removes its settings and sync state too.
+        db.delete_account("imap:1").unwrap();
+        assert_eq!(db.get_imap_config("imap:1").unwrap(), None);
+        assert_eq!(db.get_imap_folder_state("imap:1", "INBOX").unwrap(), None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn migrates_v0_database_and_keeps_search_working() {
         let (path, dir) = temp_db_path();
         {
@@ -1641,6 +1793,8 @@ mod tests {
         assert_eq!(search(&db, "u1", "Steuerunterlagen"), vec!["old1"]);
         assert_eq!(search(&db, "u1", "Urlaub"), vec!["old2"]);
         assert_eq!(db.search_contacts("u1", Some("Erika"), 10).unwrap().len(), 1);
+        // v2: accounts from before IMAP support are Google accounts.
+        assert_eq!(db.list_accounts().unwrap()[0].kind, AccountKind::Google);
 
         // Messages from before the migration update and delete cleanly afterwards.
         db.upsert_messages(&[msg("u1", "old1", "Altbestand", "Neue Steuererklaerung")]).unwrap();
@@ -1818,5 +1972,28 @@ mod tests {
 
         drop(db);
         let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[cfg(test)]
+mod real_db_check {
+    use super::*;
+
+    /// Migrates a copy of a real database (path in XCMAIL_TEST_DB) and checks it stays usable.
+    /// `XCMAIL_TEST_DB=… cargo test real_db -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn real_db_migrates_to_current_schema() {
+        let path = PathBuf::from(std::env::var("XCMAIL_TEST_DB").expect("XCMAIL_TEST_DB"));
+        let db = Database::open(&path).unwrap();
+        let accounts = db.list_accounts().unwrap();
+        let version: i64 = db.reader().unwrap().query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        println!("schema {version}, {} accounts", accounts.len());
+        assert_eq!(version, SCHEMA_VERSION);
+        assert!(accounts.iter().all(|a| a.kind == AccountKind::Google));
+        for a in &accounts {
+            let threads = db.list_threads(Some(&a.id), "PRIMARY", None, 5).unwrap();
+            println!("account …{}: {} unread, {} threads in Allgemein (first page)", &a.id[a.id.len().saturating_sub(4)..], a.unread_count, threads.len());
+        }
     }
 }

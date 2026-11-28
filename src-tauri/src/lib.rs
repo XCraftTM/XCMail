@@ -148,6 +148,7 @@ async fn search_gmail_remote(
     account_id: String,
     query: String,
 ) -> Result<usize, String> {
+    require_google(&state, &account_id).await?;
     let msgs = state.gmail.list_messages(&account_id, None, Some(&query), 30).await?;
     let count = msgs.len();
     db_call(&state.db, move |db| db.upsert_messages(&msgs)).await?;
@@ -344,6 +345,7 @@ async fn modify_message_labels(
     add_labels: Vec<String>,
     remove_labels: Vec<String>,
 ) -> Result<(), String> {
+    require_google(&state, &account_id).await?;
     let add_refs: Vec<&str> = add_labels.iter().map(|s| s.as_str()).collect();
     let rem_refs: Vec<&str> = remove_labels.iter().map(|s| s.as_str()).collect();
     state.gmail.modify_labels(&account_id, &message_id, &add_refs, &rem_refs).await?;
@@ -356,6 +358,7 @@ async fn modify_message_labels(
 
 #[tauri::command]
 async fn trash_message(state: State<'_, AppState>, account_id: String, message_id: String) -> Result<(), String> {
+    require_google(&state, &account_id).await?;
     state.gmail.trash_message(&account_id, &message_id).await?;
     db_call(&state.db, move |db| {
         db.apply_label_delta(
@@ -380,6 +383,7 @@ async fn modify_thread_labels(
     add_labels: Vec<String>,
     remove_labels: Vec<String>,
 ) -> Result<(), String> {
+    require_google(&state, &account_id).await?;
     let add_refs: Vec<&str> = add_labels.iter().map(|s| s.as_str()).collect();
     let rem_refs: Vec<&str> = remove_labels.iter().map(|s| s.as_str()).collect();
     state
@@ -402,6 +406,7 @@ async fn get_thread_labels(state: State<'_, AppState>, account_id: String, threa
 /// Moves a conversation to the trash. Returns whether it was in the inbox before, so an undo
 /// (`untrash_thread`) can put exactly those conversations back into the inbox.
 async fn trash_thread(state: State<'_, AppState>, account_id: String, thread_id: String) -> Result<bool, String> {
+    require_google(&state, &account_id).await?;
     let (acc, tid) = (account_id.clone(), thread_id.clone());
     let was_in_inbox = db_call(&state.db, move |db| db.thread_has_label(&acc, &tid, "INBOX")).await?;
     state.gmail.trash_thread(&account_id, &thread_id).await?;
@@ -428,6 +433,7 @@ async fn untrash_thread(
     thread_id: String,
     restore_inbox: bool,
 ) -> Result<(), String> {
+    require_google(&state, &account_id).await?;
     state.gmail.untrash_thread(&account_id, &thread_id).await?;
     let inbox = if restore_inbox {
         state
@@ -456,6 +462,7 @@ fn check_attachment_paths(state: &AppState, request: &ComposeRequest) -> Result<
 
 #[tauri::command]
 async fn send_mail(state: State<'_, AppState>, request: ComposeRequest) -> Result<String, String> {
+    require_google(&state, &request.account_id).await?;
     check_attachment_paths(&state, &request)?;
     let acc_id = request.account_id.clone();
     let account = db_call(&state.db, move |db| db.get_account(&acc_id))
@@ -531,6 +538,7 @@ fn remove_staged_attachments(state: &AppState, paths: &[String]) {
 
 #[tauri::command]
 async fn save_gmail_draft(state: State<'_, AppState>, request: ComposeRequest) -> Result<String, String> {
+    require_google(&state, &request.account_id).await?;
     check_attachment_paths(&state, &request)?;
     let acc_id = request.account_id.clone();
     let account = db_call(&state.db, move |db| db.get_account(&acc_id))
@@ -557,6 +565,7 @@ async fn download_and_open_attachment(
     file_name: String,
     allow_dangerous: Option<bool>,
 ) -> Result<String, String> {
+    require_google(&state, &account_id).await?;
     let safe_name = sanitize_file_name(&file_name);
     // Files that can run code are not opened without an explicit confirmation from the user.
     // The frontend recognises this error prefix and asks first.
@@ -726,6 +735,7 @@ async fn get_raw_message(
     account_id: String,
     message_id: String,
 ) -> Result<RawMessageResult, String> {
+    require_google(&state, &account_id).await?;
     let bytes = state.gmail.get_raw_message(&account_id, &message_id).await?;
     tauri::async_runtime::spawn_blocking(move || {
         let text = String::from_utf8_lossy(&bytes);
@@ -749,6 +759,7 @@ async fn save_raw_message(
     message_id: String,
     target_path: String,
 ) -> Result<(), String> {
+    require_google(&state, &account_id).await?;
     let target = state.paths.check_eml_save_path(&target_path)?;
     let bytes = state.gmail.get_raw_message(&account_id, &message_id).await?;
     tokio::fs::write(&target, bytes).await.map_err(|e| e.to_string())?;
@@ -778,10 +789,15 @@ async fn set_calendar_visibility(
 #[tauri::command]
 async fn sync_calendar_now(state: State<'_, AppState>, account_id: Option<String>) -> Result<usize, String> {
     let target_accounts: Vec<String> = match account_id {
-        Some(id) => vec![id],
+        Some(id) => {
+            require_google(&state, &id).await?;
+            vec![id]
+        }
+        // Calendars exist only for Google accounts.
         None => db_call(&state.db, |db| db.list_accounts())
             .await?
             .into_iter()
+            .filter(|a| a.kind == AccountKind::Google)
             .map(|a| a.id)
             .collect(),
     };
@@ -830,6 +846,7 @@ async fn upsert_calendar_event(
     state: State<'_, AppState>,
     request: UpsertEventRequest,
 ) -> Result<CalendarEvent, String> {
+    require_google(&state, &request.account_id).await?;
     let ev = state.calendar.upsert_event(&request).await?;
     let to_store = ev.clone();
     db_call(&state.db, move |db| db.upsert_events(&[to_store])).await?;
@@ -843,6 +860,7 @@ async fn delete_calendar_event(
     calendar_id: Option<String>,
     event_id: String,
 ) -> Result<(), String> {
+    require_google(&state, &account_id).await?;
     let cal = calendar_id.as_deref().filter(|s| !s.is_empty()).unwrap_or("primary");
     state.calendar.delete_event(&account_id, cal, &event_id).await?;
     db_call(&state.db, move |db| db.delete_events(&account_id, &[event_id])).await
@@ -863,6 +881,7 @@ async fn search_contacts(
 
 #[tauri::command]
 async fn upsert_contact(state: State<'_, AppState>, request: UpsertContactRequest) -> Result<Contact, String> {
+    require_google(&state, &request.account_id).await?;
     let c = state.contacts.upsert_contact(&request).await?;
     let to_store = c.clone();
     db_call(&state.db, move |db| db.upsert_contacts(&[to_store])).await?;
@@ -875,6 +894,7 @@ async fn delete_contact(
     account_id: String,
     resource_name: String,
 ) -> Result<(), String> {
+    require_google(&state, &account_id).await?;
     state.contacts.delete_contact(&account_id, &resource_name).await?;
     db_call(&state.db, move |db| db.delete_contacts(&account_id, &[resource_name])).await
 }
@@ -913,6 +933,18 @@ async fn sync_single_account(
     let mut updated_events = 0usize;
     let mut updated_contacts = 0usize;
     let mut latest_new: Option<MailMessage> = None;
+
+    if account.kind == AccountKind::Imap {
+        // Plain mail accounts don't use the Gmail/Calendar/People APIs; their IMAP sync
+        // follows in its own module.
+        return SyncResult {
+            account_id: account.id.clone(),
+            new_inbox_count: 0,
+            updated_events: 0,
+            updated_contacts: 0,
+            error: None,
+        };
+    }
 
     // 1. Mail sync
     let mail_res: Result<(), String> = async {
@@ -1160,6 +1192,17 @@ async fn full_initial_mail_sync(state: &AppState, account_id: &str) -> Result<()
         db.set_sync_cursor(&acc_id, "mail", &history_id)
     })
     .await
+}
+
+/// Commands that talk to Google's APIs (Gmail, Calendar, People) refuse plain mail accounts.
+/// IMAP/SMTP accounts get their own code path for mail; calendar and contacts stay
+/// Google-only.
+async fn require_google(state: &AppState, account_id: &str) -> Result<(), String> {
+    let id = account_id.to_string();
+    match db_call(&state.db, move |db| db.account_kind(&id)).await? {
+        Some(AccountKind::Imap) => Err("Diese Funktion gibt es nur für Google-Konten.".to_string()),
+        _ => Ok(()),
+    }
 }
 
 /// Command-line flag of the autostart launch: start in the tray without showing the window.
@@ -1462,6 +1505,7 @@ mod tests {
             granted_scopes: oauth::SCOPES.into(),
             is_default: true,
             unread_count: 0,
+            kind: AccountKind::Google,
         })
         .unwrap();
         (db, dir)
@@ -1644,6 +1688,7 @@ mod tests {
             granted_scopes: oauth::SCOPES.into(),
             is_default: true,
             unread_count: 0,
+            kind: AccountKind::Google,
         })
         .unwrap();
 
@@ -1655,6 +1700,7 @@ mod tests {
             granted_scopes: oauth::SCOPES.into(),
             is_default: false,
             unread_count: 0,
+            kind: AccountKind::Google,
         })
         .unwrap();
 

@@ -8,6 +8,8 @@ export interface Account {
   avatarUrl: string | null;
   grantedScopes: string;
   isDefault: boolean;
+  /** "google": OAuth + Gmail/Calendar/People APIs; "imap": plain mail account (IMAP/SMTP). */
+  kind: "google" | "imap";
   unreadCount: number;
 }
 
