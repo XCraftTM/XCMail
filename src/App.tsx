@@ -42,6 +42,7 @@ import {
   quoteAsMarkdown,
 } from "./compose/composeFormat";
 import { AppToaster, errorText, useNotify } from "./components/Notifications";
+import { applyAutostartDefault } from "./autostart";
 import { CalendarView } from "./views/CalendarView";
 import { ContactsView } from "./views/ContactsView";
 import { MailView } from "./views/MailView";
@@ -154,6 +155,8 @@ export function App() {
     (async () => {
       const s = await api.getSettings();
       setSettings(s);
+      // First run of the installed app: "Mit Windows starten" on (can be turned off in the settings).
+      applyAutostartDefault();
       const list = await loadAccounts();
       if (list.length > 0) {
         triggerSync();

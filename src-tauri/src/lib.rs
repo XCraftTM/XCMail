@@ -1132,6 +1132,9 @@ async fn full_initial_mail_sync(state: &AppState, account_id: &str) -> Result<()
     .await
 }
 
+/// Command-line flag of the autostart launch: start in the tray without showing the window.
+const START_MINIMIZED_ARG: &str = "--minimized";
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let paths = AppPaths::new(None).expect("AppPaths konnte nicht initialisiert werden");
@@ -1168,7 +1171,11 @@ pub fn run() {
         // own tray icon and background sync on the same database; with "minimize to tray" these
         // piled up hidden in the background. Now the second process exits right away and the
         // running instance brings its window back (also out of the tray).
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            // The autostart launch while XCMail already runs: nothing to show.
+            if args.iter().any(|a| a == START_MINIMIZED_ARG) {
+                return;
+            }
             if let Some(window) = app.get_webview_window("main") {
                 let _ = window.unminimize();
                 let _ = window.show();
@@ -1181,8 +1188,26 @@ pub fn run() {
         // Clipboard access for the editor's context menu ("Einfügen"): the browser API needs a
         // permission WebView2 doesn't reliably grant.
         .plugin(tauri_plugin_clipboard_manager::init())
+        // "Mit Windows starten": registers XCMail under HKCU\...\Run (the normal per-user
+        // autostart, listed in Task Manager). The autostart launch passes --minimized.
+        .plugin(tauri_plugin_autostart::init(
+            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
+            Some(vec![START_MINIMIZED_ARG]),
+        ))
         .manage(app_state)
         .setup(|app| {
+            // The main window is created hidden (tauri.conf.json "visible": false). A normal
+            // start shows it; the autostart launch at Windows login stays in the tray, so sync
+            // and notifications run without a window popping up. Opening XCMail again shows
+            // the window (single-instance callback above).
+            let start_minimized = std::env::args().any(|a| a == START_MINIMIZED_ARG);
+            if !start_minimized {
+                if let Some(window) = app.get_webview_window("main") {
+                    let _ = window.show();
+                    let _ = window.set_focus();
+                }
+            }
+
             // System Tray
             let open_i = MenuItem::with_id(app, "open", "XCMail öffnen", true, None::<&str>)?;
             let quit_i = MenuItem::with_id(app, "quit", "Beenden", true, None::<&str>)?;

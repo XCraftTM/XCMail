@@ -12,6 +12,7 @@
     "@fluentui/react-components": "^9.58.0",
     "@fluentui/react-icons": "^2.0.270",
     "@tauri-apps/api": "^2.3.0",
+    "@tauri-apps/plugin-autostart": "^2.7.0",
     "@tauri-apps/plugin-clipboard-manager": "^2.5.0",
     "@tauri-apps/plugin-dialog": "^2.2.0",
     "@tauri-apps/plugin-notification": "^2.2.0",

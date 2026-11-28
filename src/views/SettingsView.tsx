@@ -16,6 +16,8 @@ import { FolderOpen20Regular, PersonAdd20Regular, SignOut20Regular } from "@flue
 import { ask, open } from "@tauri-apps/plugin-dialog";
 import { Account, api, AppSettings, ConfigStatus } from "../api/tauri";
 import { setSenderLogosEnabled, useSenderLogosEnabled } from "../components/SenderAvatar";
+import { errorText, useNotify } from "../components/Notifications";
+import { getAutostartEnabled, setAutostartEnabled } from "../autostart";
 
 interface Props {
   accounts: Account[];
@@ -32,6 +34,15 @@ type StatusKind = "info" | "error";
 export function SettingsView({ accounts, settings, onSettingsChanged, onAccountsChanged }: Props) {
   const [config, setConfig] = useState<ConfigStatus | null>(null);
   const senderLogos = useSenderLogosEnabled();
+  const notify = useNotify();
+  // null until the real state is read from Windows (the Run registry entry).
+  const [autostart, setAutostart] = useState<boolean | null>(null);
+  const [autostartBusy, setAutostartBusy] = useState(false);
+  useEffect(() => {
+    getAutostartEnabled()
+      .then(setAutostart)
+      .catch(() => setAutostart(false));
+  }, []);
   const [configError, setConfigError] = useState("");
   const [connecting, setConnecting] = useState(false);
   const [disconnectingId, setDisconnectingId] = useState<string | null>(null);
@@ -278,6 +289,24 @@ export function SettingsView({ accounts, settings, onSettingsChanged, onAccounts
             label="Absender-Logos anzeigen (lädt Firmenlogos über Google; Google sieht dabei die Domains deiner Absender)"
             checked={senderLogos}
             onChange={(_, d) => setSenderLogosEnabled(Boolean(d.checked))}
+          />
+
+          <Checkbox
+            label="Mit Windows starten (unsichtbar im System-Tray, Sync &amp; Benachrichtigungen laufen sofort)"
+            checked={autostart ?? false}
+            disabled={autostart === null || autostartBusy}
+            onChange={async (_, d) => {
+              const on = Boolean(d.checked);
+              setAutostartBusy(true);
+              try {
+                await setAutostartEnabled(on);
+                setAutostart(await getAutostartEnabled());
+              } catch (e) {
+                notify({ intent: "error", title: "Autostart konnte nicht geändert werden", body: errorText(e) });
+              } finally {
+                setAutostartBusy(false);
+              }
+            }}
           />
 
           <Checkbox
