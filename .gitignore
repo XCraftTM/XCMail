@@ -13,5 +13,5 @@ google-client.json
 # The app's own OAuth client, compiled into release builds (see src-tauri/build.rs)
 src-tauri/google-client.embedded.json
 
-# The website is its own repo (github.com/XCraftTM/xcmail-website)
-website/
+# Local Claude Code state
+.claude/
