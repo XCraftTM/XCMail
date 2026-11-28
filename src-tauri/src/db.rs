@@ -12,6 +12,30 @@ const SCHEMA_VERSION: i64 = 2;
 const PRIMARY_FILTER_SQL: &str = "INNER JOIN message_labels ml ON ml.account_id = m.account_id AND ml.message_id = m.id AND ml.label_id = 'INBOX'
      AND NOT EXISTS (SELECT 1 FROM message_labels mlc WHERE mlc.account_id = m.account_id AND mlc.message_id = m.id AND mlc.label_id IN ('CATEGORY_PROMOTIONS','CATEGORY_SOCIAL','CATEGORY_UPDATES'))";
 
+/// Gmail's category tabs (Werbung, Soziale Netzwerke, …) show only conversations that are
+/// still in the inbox: archived or trashed mail keeps its CATEGORY_* label but leaves the tab.
+const IN_INBOX_SQL: &str = "AND EXISTS (SELECT 1 FROM message_labels mi WHERE mi.account_id = m.account_id AND mi.message_id = m.id AND mi.label_id = 'INBOX')";
+
+/// Starred, Important and "Alle E-Mails" leave out mail in the trash and in spam.
+const NOT_TRASH_SPAM_SQL: &str = "AND NOT EXISTS (SELECT 1 FROM message_labels ml2 WHERE ml2.account_id = m.account_id AND ml2.message_id = m.id AND ml2.label_id IN ('TRASH','SPAM'))";
+
+const LABEL_JOIN_SQL: &str = "INNER JOIN message_labels ml ON ml.account_id = m.account_id AND ml.message_id = m.id AND ml.label_id = :label";
+
+fn is_category_tab(folder: &str) -> bool {
+    matches!(folder, "CATEGORY_PROMOTIONS" | "CATEGORY_SOCIAL" | "CATEGORY_UPDATES" | "CATEGORY_FORUMS")
+}
+
+/// Extra condition a folder view puts on its label (same in list and counts).
+fn folder_extra_sql(folder: &str) -> &'static str {
+    if is_category_tab(folder) {
+        IN_INBOX_SQL
+    } else if matches!(folder, "STARRED" | "IMPORTANT") {
+        NOT_TRASH_SPAM_SQL
+    } else {
+        ""
+    }
+}
+
 pub struct Database {
     /// Connection for all writes (and the few reads that must happen inside a write).
     conn: Mutex<Connection>,
@@ -703,12 +727,13 @@ impl Database {
 
         let count_for = |label: &str, acc: Option<&str>, unread_only: bool| -> Result<i64, String> {
             let unread_clause = if unread_only { "AND m.is_unread = 1" } else { "" };
+            let extra = folder_extra_sql(label);
             if let Some(a) = acc {
                 let sql = format!(
                     "SELECT COUNT(DISTINCT m.thread_id)
                      FROM messages m
                      INNER JOIN message_labels ml ON ml.account_id = m.account_id AND ml.message_id = m.id AND ml.label_id = ?1
-                     WHERE m.account_id = ?2 {unread_clause}"
+                     WHERE m.account_id = ?2 {unread_clause} {extra}"
                 );
                 conn.query_row(&sql, params![label, a], |r| r.get(0))
                     .map_err(|e| e.to_string())
@@ -717,7 +742,7 @@ impl Database {
                     "SELECT COUNT(DISTINCT m.account_id || ':' || m.thread_id)
                      FROM messages m
                      INNER JOIN message_labels ml ON ml.account_id = m.account_id AND ml.message_id = m.id AND ml.label_id = ?1
-                     WHERE 1=1 {unread_clause}"
+                     WHERE 1=1 {unread_clause} {extra}"
                 );
                 conn.query_row(&sql, params![label], |r| r.get(0))
                     .map_err(|e| e.to_string())
@@ -767,25 +792,16 @@ impl Database {
         let conn = self.reader()?;
         let is_unified = folder == "ALL_INBOXES" || account_id.is_none();
 
-        let (label_filter_sql, label_param): (&str, Option<&str>) = match folder {
+        let (join_label, where_extra, label_param): (&str, &str, Option<&str>) = match folder {
             "ALL_INBOXES" => (
                 "INNER JOIN message_labels ml ON ml.account_id = m.account_id AND ml.message_id = m.id AND ml.label_id = 'INBOX'",
+                "",
                 None,
             ),
-            "PRIMARY" => (PRIMARY_FILTER_SQL, None),
-            "ALL" => (
-                "AND NOT EXISTS (SELECT 1 FROM message_labels ml2 WHERE ml2.account_id = m.account_id AND ml2.message_id = m.id AND ml2.label_id IN ('TRASH','SPAM'))",
-                None,
-            ),
-            other => (
-                "INNER JOIN message_labels ml ON ml.account_id = m.account_id AND ml.message_id = m.id AND ml.label_id = :label",
-                Some(other),
-            ),
+            "PRIMARY" => (PRIMARY_FILTER_SQL, "", None),
+            "ALL" => ("", NOT_TRASH_SPAM_SQL, None),
+            other => (LABEL_JOIN_SQL, folder_extra_sql(other), Some(other)),
         };
-
-        let is_join_label = !label_filter_sql.starts_with("AND ");
-        let join_label = if is_join_label { label_filter_sql } else { "" };
-        let where_extra = if !is_join_label { label_filter_sql } else { "" };
 
         let fts_query = search_query
             .map(build_fts_query)
@@ -1738,6 +1754,35 @@ mod tests {
     /// A database as written by XCMail <= 0.3.0 (user_version 0, FTS rows keyed only by the
     /// UNINDEXED id columns, attachments without CID columns) is migrated once and stays
     /// searchable.
+    #[test]
+    fn category_tabs_and_starred_hide_trashed_and_archived_mail() {
+        let (path, dir) = temp_db_path();
+        let db = Database::open(&path).unwrap();
+        db.upsert_account(&account("u1")).unwrap();
+        let mut promo = msg("u1", "p1", "Angebot", "Rabatt");
+        promo.label_ids = vec!["INBOX".into(), "CATEGORY_PROMOTIONS".into(), "UNREAD".into(), "STARRED".into()];
+        promo.is_unread = true;
+        promo.is_starred = true;
+        db.upsert_messages(&[promo]).unwrap();
+        let shown = |folder: &str| db.list_threads(Some("u1"), folder, None, 50).unwrap().len();
+        assert_eq!(shown("CATEGORY_PROMOTIONS"), 1);
+        assert_eq!(db.get_folder_counts(Some("u1")).unwrap().promotions, 1);
+
+        // Deleting moves it to the trash; it keeps CATEGORY_PROMOTIONS but leaves the tab.
+        db.apply_label_delta("u1", None, Some("p1"), &["TRASH".into()], &["INBOX".into()]).unwrap();
+        assert_eq!(shown("CATEGORY_PROMOTIONS"), 0);
+        assert_eq!(shown("STARRED"), 0);
+        assert_eq!(shown("TRASH"), 1);
+        let counts = db.get_folder_counts(Some("u1")).unwrap();
+        assert_eq!((counts.promotions, counts.starred), (0, 0));
+
+        // Archived (out of the inbox, not in trash): gone from the tab, still starred.
+        db.apply_label_delta("u1", None, Some("p1"), &[], &["TRASH".into()]).unwrap();
+        assert_eq!(shown("CATEGORY_PROMOTIONS"), 0);
+        assert_eq!(shown("STARRED"), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn imap_account_config_and_folder_state_roundtrip_and_cascade() {
         let (path, dir) = temp_db_path();
