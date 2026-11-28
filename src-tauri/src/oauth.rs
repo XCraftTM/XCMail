@@ -67,6 +67,15 @@ impl GoogleAuth {
         self.client_source() != ClientSource::None
     }
 
+    /// Password of a plain mail account (DPAPI-encrypted next to the OAuth tokens).
+    pub fn load_password(&self, account_id: &str) -> Result<Option<String>, String> {
+        self.token_store.load_password(account_id)
+    }
+
+    pub fn save_password(&self, account_id: &str, password: &str) -> Result<(), String> {
+        self.token_store.save_password(account_id, password)
+    }
+
     pub fn has_embedded_client(&self) -> bool {
         EMBEDDED_CLIENT.is_some()
     }

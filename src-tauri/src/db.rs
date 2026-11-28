@@ -511,6 +511,45 @@ impl Database {
         Ok(())
     }
 
+    /// Deletes several messages in one transaction (labels, attachments and FTS rows follow by
+    /// cascade and trigger).
+    pub fn delete_messages(&self, account_id: &str, message_ids: &[String]) -> Result<(), String> {
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        {
+            let mut stmt = tx
+                .prepare("DELETE FROM messages WHERE account_id = ?1 AND id = ?2")
+                .map_err(|e| e.to_string())?;
+            for id in message_ids {
+                stmt.execute(params![account_id, id]).map_err(|e| e.to_string())?;
+            }
+        }
+        tx.commit().map_err(|e| e.to_string())
+    }
+
+    /// Locally stored messages of one IMAP folder as (id, uid_validity, uid). Message ids are
+    /// `<folder>/<uidvalidity>/<uid>` (see `imap::folders::message_id`).
+    pub fn imap_message_ids_in_folder(&self, account_id: &str, folder: &str) -> Result<Vec<(String, u32, u32)>, String> {
+        let escaped = folder.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
+        let conn = self.reader()?;
+        let mut stmt = conn
+            .prepare("SELECT id FROM messages WHERE account_id = ?1 AND id LIKE ?2 ESCAPE '\\'")
+            .map_err(|e| e.to_string())?;
+        let ids = stmt
+            .query_map(params![account_id, format!("{escaped}/%")], |r| r.get::<_, String>(0))
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        // The LIKE prefix also matches subfolders ("Projekte" vs "Projekte/2026/…"): keep exact ones.
+        Ok(ids
+            .into_iter()
+            .filter_map(|id| {
+                let (f, validity, uid) = crate::imap::folders::split_message_id(&id)?;
+                (f == folder).then(|| (id.clone(), validity, uid))
+            })
+            .collect())
+    }
+
     /// Whether any message of the conversation carries `label` locally.
     pub fn thread_has_label(&self, account_id: &str, thread_id: &str, label: &str) -> Result<bool, String> {
         let conn = self.reader()?;

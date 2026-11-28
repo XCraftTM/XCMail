@@ -6,6 +6,9 @@
 //!
 //! IMAP with OAuth (XOAUTH2) needs the scope https://mail.google.com/. Accounts connected
 //! before XCMail asked for it have to be connected again; until then they keep polling.
+//!
+//! Plain mail accounts (IMAP/SMTP with password) get the same: an IDLE session on their own
+//! server through async-imap (`watch_password_account`).
 
 use crate::db::Database;
 use crate::models::AccountKind;
@@ -124,11 +127,13 @@ pub fn spawn_supervisor(
                     .and_then(Result::ok)
             };
             if let Some(accounts) = accounts {
-                // Removed accounts, and accounts that lost the scope: stop their watcher.
+                // Removed accounts, and Google accounts that lost the scope: stop their watcher.
                 tasks.retain(|id, task| {
-                    let keep = accounts
-                        .iter()
-                        .any(|a| &a.id == id && a.kind == AccountKind::Google && has_full_scope(&a.granted_scopes));
+                    let keep = accounts.iter().any(|a| {
+                        &a.id == id
+                            && (a.kind == AccountKind::Imap
+                                || (a.kind == AccountKind::Google && has_full_scope(&a.granted_scopes)))
+                    });
                     if !keep {
                         task.abort();
                         hub.remove(id);
@@ -136,7 +141,18 @@ pub fn spawn_supervisor(
                     keep
                 });
                 for acc in &accounts {
-                    if acc.kind != AccountKind::Google {
+                    if acc.kind == AccountKind::Imap {
+                        let alive = tasks.get(&acc.id).is_some_and(|t| !t.is_finished());
+                        if !alive {
+                            let task = tokio::spawn(watch_password_account(
+                                acc.id.clone(),
+                                db.clone(),
+                                auth.clone(),
+                                hub.clone(),
+                                changed.clone(),
+                            ));
+                            tasks.insert(acc.id.clone(), task);
+                        }
                         continue;
                     }
                     if !has_full_scope(&acc.granted_scopes) {
@@ -165,7 +181,7 @@ pub fn spawn_supervisor(
     });
 }
 
-fn tls_connector() -> Result<TlsConnector, String> {
+pub(crate) fn tls_connector() -> Result<TlsConnector, String> {
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     let config = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
@@ -216,12 +232,124 @@ struct SessionError {
     auth_failed: bool,
     /// The session reached IDLE before it failed (so changes may have been missed).
     was_live: bool,
+    /// The server doesn't support IDLE: no point retrying soon.
+    unsupported: bool,
 }
 
 impl SessionError {
     fn new(message: impl Into<String>) -> Self {
-        Self { message: message.into(), auth_failed: false, was_live: false }
+        Self { message: message.into(), auth_failed: false, was_live: false, unsupported: false }
     }
+}
+
+/// How long to wait before asking a server without IDLE support again (it may get it, or
+/// the account settings may change).
+const UNSUPPORTED_RETRY: Duration = Duration::from_secs(60 * 60);
+
+/// IDLE watcher for a plain mail account (password login on its own IMAP server).
+async fn watch_password_account(
+    account_id: String,
+    db: Arc<Database>,
+    auth: Arc<GoogleAuth>,
+    hub: Arc<IdleHub>,
+    changed: UnboundedSender<String>,
+) {
+    let mut backoff = BACKOFF_MIN_SECS;
+    let mut had_session = false;
+    loop {
+        hub.set(&account_id, IdleState::Connecting, None);
+        let started = Instant::now();
+        let err = match run_password_session(&account_id, &db, &auth, &hub, &changed, had_session).await {
+            Ok(()) => continue,
+            Err(e) => e,
+        };
+        if started.elapsed() > Duration::from_secs(120) {
+            backoff = BACKOFF_MIN_SECS;
+        }
+        had_session |= err.was_live;
+        if err.unsupported {
+            hub.set(&account_id, IdleState::Error, Some(err.message));
+            tokio::time::sleep(UNSUPPORTED_RETRY).await;
+            continue;
+        }
+        if err.auth_failed {
+            // Wrong or changed password: the settings show "Neu verbinden".
+            hub.set(&account_id, IdleState::NeedsScope, Some(err.message));
+            backoff = BACKOFF_MAX_SECS;
+        } else {
+            hub.set(&account_id, IdleState::Error, Some(err.message));
+        }
+        tokio::time::sleep(Duration::from_secs(backoff)).await;
+        backoff = (backoff * 2).min(BACKOFF_MAX_SECS);
+    }
+}
+
+async fn run_password_session(
+    account_id: &str,
+    db: &Arc<Database>,
+    auth: &GoogleAuth,
+    hub: &IdleHub,
+    changed: &UnboundedSender<String>,
+    catch_up: bool,
+) -> Result<(), SessionError> {
+    let config = {
+        let (db, id) = (db.clone(), account_id.to_string());
+        tokio::task::spawn_blocking(move || db.get_imap_config(&id))
+            .await
+            .map_err(|e| SessionError::new(e.to_string()))??
+            .ok_or_else(|| SessionError::new("Server-Einstellungen fehlen"))?
+    };
+    let password = auth
+        .load_password(account_id)?
+        .ok_or_else(|| SessionError { auth_failed: true, ..SessionError::new("Passwort fehlt") })?;
+
+    let mut session = crate::imap::connect::open(&config.imap, &config.username, &password)
+        .await
+        .map_err(|e| SessionError {
+            auth_failed: matches!(e, crate::imap::connect::ConnectError::Auth(_)),
+            ..SessionError::new(e.to_string())
+        })?;
+    let supports_idle = session
+        .capabilities()
+        .await
+        .map(|c| c.has_str("IDLE"))
+        .unwrap_or(false);
+    if !supports_idle {
+        let _ = session.logout().await;
+        return Err(SessionError {
+            unsupported: true,
+            ..SessionError::new("Der Server unterstützt keine Sofort-Zustellung (IDLE); es wird regelmäßig abgefragt.")
+        });
+    }
+    session.select("INBOX").await.map_err(|e| SessionError::new(format!("Posteingang: {e}")))?;
+
+    hub.set(account_id, IdleState::Live, None);
+    if catch_up {
+        let _ = changed.send(account_id.to_string());
+    }
+
+    let live = |e: async_imap::error::Error| SessionError { was_live: true, ..SessionError::new(e.to_string()) };
+    loop {
+        let mut idle = session.idle();
+        idle.init().await.map_err(live)?;
+        let (wait, _stop) = idle.wait_with_timeout(IDLE_RENEW);
+        let response = wait.await.map_err(live)?;
+        session = idle.done().await.map_err(live)?;
+        if let async_imap::extensions::idle::IdleResponse::NewData(data) = response {
+            if is_change_response(data.parsed()) {
+                let _ = changed.send(account_id.to_string());
+            }
+        }
+    }
+}
+
+/// New, removed or re-flagged messages (not keepalives like "* OK Still here").
+pub(crate) fn is_change_response(response: &async_imap::imap_proto::Response<'_>) -> bool {
+    use async_imap::imap_proto::{MailboxDatum, Response};
+    matches!(
+        response,
+        Response::Expunge(_) | Response::Fetch(..) | Response::MailboxData(MailboxDatum::Exists(_))
+    )
 }
 
 impl From<String> for SessionError {

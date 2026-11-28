@@ -4,6 +4,7 @@ pub mod db;
 pub mod dpapi;
 pub mod gmail;
 pub mod html_sanitize;
+pub mod imap;
 pub mod imap_idle;
 pub mod img_bg;
 pub mod inline_images;
@@ -44,6 +45,8 @@ pub struct AppState {
     pub last_secondary_sync: std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
     /// IMAP IDLE watchers (instant delivery) and their status per account.
     pub idle: Arc<imap_idle::IdleHub>,
+    /// Last background poll of each IMAP account (see `imap_poll_due`).
+    pub last_imap_poll: std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
 }
 
 /// Runs blocking database work on Tokio's blocking pool, so neither the main thread
@@ -935,14 +938,31 @@ async fn sync_single_account(
     let mut latest_new: Option<MailMessage> = None;
 
     if account.kind == AccountKind::Imap {
-        // Plain mail accounts don't use the Gmail/Calendar/People APIs; their IMAP sync
-        // follows in its own module.
+        // Plain mail accounts: IMAP instead of the Gmail API; no calendar or contacts.
+        let (count, latest, error) = match state.auth.load_password(&account.id) {
+            Ok(Some(password)) => match imap::sync::sync_account(&state.db, account, &password).await {
+                Ok(report) => {
+                    let errors = (!report.folder_errors.is_empty()).then(|| report.folder_errors.join(" · "));
+                    let count = report.new_inbox.len();
+                    let latest = report.new_inbox.into_iter().max_by_key(|m| m.date_unix_ms);
+                    (count, latest, errors)
+                }
+                Err(e) => (0, None, Some(format!("{}: {e}", account.email))),
+            },
+            Ok(None) => (
+                0,
+                None,
+                Some(format!("{}: Passwort fehlt, bitte das Konto in den Einstellungen neu verbinden.", account.email)),
+            ),
+            Err(e) => (0, None, Some(e)),
+        };
+        notify_new_mail(app, state, count, latest);
         return SyncResult {
             account_id: account.id.clone(),
-            new_inbox_count: 0,
+            new_inbox_count: count,
             updated_events: 0,
             updated_contacts: 0,
-            error: None,
+            error,
         };
     }
 
@@ -1098,24 +1118,7 @@ async fn sync_single_account(
         }
     }
 
-    let notify_settings = state.load_settings();
-    if new_inbox_count > 0 && notify_settings.notifications_enabled {
-        if let Some(msg) = latest_new {
-            let title = if new_inbox_count == 1 {
-                msg.from_name
-            } else {
-                format!("{} (+{} weitere)", msg.from_name, new_inbox_count - 1)
-            };
-            let body = if notify_settings.notification_preview {
-                format!("{} — {}", msg.subject, msg.snippet)
-            } else if new_inbox_count == 1 {
-                "Neue E-Mail".to_string()
-            } else {
-                format!("{new_inbox_count} neue E-Mails")
-            };
-            let _ = app.notification().builder().title(title).body(body).show();
-        }
-    }
+    notify_new_mail(app, state, new_inbox_count, latest_new);
 
     SyncResult {
         account_id: account.id.clone(),
@@ -1124,6 +1127,45 @@ async fn sync_single_account(
         updated_contacts,
         error: mail_error,
     }
+}
+
+/// While IDLE reports an IMAP account's inbox live, background polling only needs to catch
+/// the rest (other folders, flags from other devices): every few minutes instead of every
+/// interval, so the server doesn't see a login every 30 seconds.
+const IMAP_POLL_WITH_IDLE: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+
+fn imap_poll_due(state: &AppState, account: &Account) -> bool {
+    if account.kind != AccountKind::Imap || !state.idle.is_live(&account.id) {
+        return true;
+    }
+    let mut last = state.last_imap_poll.lock().unwrap_or_else(|e| e.into_inner());
+    let due = last.get(&account.id).is_none_or(|t| t.elapsed() >= IMAP_POLL_WITH_IDLE);
+    if due {
+        last.insert(account.id.clone(), std::time::Instant::now());
+    }
+    due
+}
+
+/// Windows notification for new inbox mail (respecting Einstellungen → Benachrichtigungen).
+fn notify_new_mail(app: &AppHandle, state: &AppState, count: usize, latest: Option<MailMessage>) {
+    let settings = state.load_settings();
+    if count == 0 || !settings.notifications_enabled {
+        return;
+    }
+    let Some(msg) = latest else { return };
+    let title = if count == 1 {
+        msg.from_name
+    } else {
+        format!("{} (+{} weitere)", msg.from_name, count - 1)
+    };
+    let body = if settings.notification_preview {
+        format!("{} — {}", msg.subject, msg.snippet)
+    } else if count == 1 {
+        "Neue E-Mail".to_string()
+    } else {
+        format!("{count} neue E-Mails")
+    };
+    let _ = app.notification().builder().title(title).body(body).show();
 }
 
 const SECONDARY_SYNC_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5 * 60);
@@ -1237,6 +1279,7 @@ pub fn run() {
         sync_lock: Arc::new(tokio::sync::Mutex::new(())),
         last_secondary_sync: std::sync::Mutex::new(std::collections::HashMap::new()),
         idle: Arc::new(imap_idle::IdleHub::default()),
+        last_imap_poll: std::sync::Mutex::new(std::collections::HashMap::new()),
     };
 
     tauri::Builder::default()
@@ -1363,6 +1406,9 @@ pub fn run() {
                             let _guard = st.sync_lock.lock().await;
                             let mut results = Vec::new();
                             for acc in accounts {
+                                if !imap_poll_due(&st, &acc) {
+                                    continue;
+                                }
                                 results.push(sync_single_account(&handle, &st, &acc, false).await);
                             }
                             let _ = handle.emit("sync-completed", &results);
