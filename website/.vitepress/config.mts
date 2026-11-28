@@ -16,6 +16,7 @@ export default defineConfig({
       { text: "Impressum", link: "/impressum" },
       { text: "English", link: "/datenschutz#english" },
     ],
+    socialLinks: [{ icon: "github", link: "https://github.com/XCraftTM/XCMail" }],
     outline: { level: [2, 2], label: "Auf dieser Seite" },
     docFooter: { prev: false, next: false },
     darkModeSwitchLabel: "Design",

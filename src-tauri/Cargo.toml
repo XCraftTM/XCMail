@@ -2,7 +2,9 @@
 name = "xcmail"
 version = "0.4.0"
 description = "XCMail - Native Windows 11 Gmail, Calendar & Contacts Client"
-authors = ["XCMail"]
+authors = ["Erik Selesnev (XCraftTM)"]
+license = "GPL-3.0-only"
+repository = "https://github.com/XCraftTM/XCMail"
 edition = "2021"
 
 [lib]

@@ -12,6 +12,9 @@ hero:
     - theme: alt
       text: Datenschutzerklärung
       link: /datenschutz
+    - theme: alt
+      text: Quellcode auf GitHub
+      link: https://github.com/XCraftTM/XCMail
 
 features:
   - title: E-Mail
@@ -26,6 +29,10 @@ features:
     details: Beliebig viele Google-Konten mit gemeinsamem Posteingang.
   - title: Lokal und privat
     details: Kein eigener Server, keine Werbung, keine Analyse. Deine Daten liegen nur bei Google und auf deinem PC.
+  - title: Open Source
+    details: Der komplette Quellcode ist unter der GPL-3.0 auf GitHub einsehbar. Jeder kann nachprüfen, was die App mit deinen Daten macht.
+    link: https://github.com/XCraftTM/XCMail
+    linkText: Zum Quellcode
 ---
 
 <div class="vp-doc" style="max-width: 1152px; margin: 0 auto; padding: 48px 24px 0;">

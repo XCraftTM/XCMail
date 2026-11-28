@@ -13,6 +13,7 @@ Für die Windows-App „XCMail“ · Stand: 28. November 2026 · [English versio
 - Es gibt **keinen XCMail-Server**. Deine E-Mails, Termine und Kontakte gehen nur zwischen deinem PC und Google hin und her und werden nur auf deinem PC zwischengespeichert.
 - Der Entwickler erhält, sieht und speichert **keine** deiner Daten. Es gibt keine Werbung, kein Tracking und keine Nutzungsstatistik.
 - Daten aus Google-Diensten werden nicht verkauft, nicht weitergegeben, nicht für Werbung und nicht zum Trainieren von KI-Modellen verwendet.
+- Der Quellcode ist [öffentlich auf GitHub](https://github.com/XCraftTM/XCMail), alle Angaben hier lassen sich dort nachprüfen.
 
 ## 2. Verantwortlicher {#kontakt}
 
@@ -90,6 +91,7 @@ For the Windows app “XCMail” · Last updated: November 28, 2026
 - There is **no XCMail server**. Your mail, events and contacts travel only between your computer and Google and are cached only on your computer.
 - The developer does **not** receive, see or store any of your data. There is no advertising, no tracking and no analytics.
 - Google user data is never sold, shared, used for advertising or used to train AI models.
+- The source code is [public on GitHub](https://github.com/XCraftTM/XCMail), so everything stated here can be verified.
 
 ## Controller {#en-controller}
 
