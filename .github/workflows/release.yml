@@ -1,0 +1,63 @@
+# Builds the Windows installers for a version tag (v0.4.1, …) and publishes them as a GitHub
+# Release, together with the signed updater files and latest.json that the in-app updater reads.
+#
+# Repository secrets:
+#   TAURI_SIGNING_PRIVATE_KEY   private updater key (pubkey is in src-tauri/tauri.conf.json)
+#   XCMAIL_GOOGLE_CLIENT_JSON   Google OAuth desktop client JSON, compiled in by build.rs
+#
+# Release: bump the version in package.json, src-tauri/Cargo.toml and tauri.conf.json, commit,
+# then `git tag v<version> && git push --tags`.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - run: npm ci
+
+      - name: Run Rust tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml
+
+      - name: Embed the Google OAuth client
+        shell: pwsh
+        env:
+          CLIENT_JSON: ${{ secrets.XCMAIL_GOOGLE_CLIENT_JSON }}
+        run: |
+          if (-not $env:CLIENT_JSON) { throw "Secret XCMAIL_GOOGLE_CLIENT_JSON fehlt" }
+          [IO.File]::WriteAllText("$PWD/src-tauri/google-client.embedded.json", $env:CLIENT_JSON)
+
+      - uses: tauri-apps/tauri-action@v1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
+        with:
+          tagName: v__VERSION__
+          releaseName: XCMail __VERSION__
+          releaseBody: |
+            **Download:** `XCMail_*_x64_en-US.msi` (empfohlen) oder `XCMail_*_x64-setup.exe`.
+            Bereits installierte Versionen aktualisieren sich über die App selbst.
+          generateReleaseNotes: true
+          releaseDraft: false
+          prerelease: false

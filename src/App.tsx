@@ -43,7 +43,8 @@ import {
 } from "./compose/composeFormat";
 import { AppToaster, errorText, useNotify } from "./components/Notifications";
 import { applyAutostartDefault } from "./autostart";
-import { getSignature } from "./prefs";
+import { getPref, getSignature } from "./prefs";
+import { checkForUpdate, installUpdate, UPDATE_CHECK_INTERVAL_MS, type Update } from "./updater";
 import { CalendarView } from "./views/CalendarView";
 import { ContactsView } from "./views/ContactsView";
 import { MailView } from "./views/MailView";
@@ -160,6 +161,11 @@ export function App() {
   // folder, selection and scroll position and the calendar doesn't re-sync on every visit.
   const [visitedSections, setVisitedSections] = useState<Set<Section>>(() => new Set(["mail"]));
 
+  // A newer version found on GitHub Releases (banner under the top bar).
+  const [update, setUpdate] = useState<Update | null>(null);
+  const [updateDismissed, setUpdateDismissed] = useState(false);
+  const [updateProgress, setUpdateProgress] = useState<number | null | undefined>(undefined);
+
   const notify = useNotify();
   const searchInputRef = useRef<HTMLInputElement>(null);
   const composeTabsRef = useRef(composeTabs);
@@ -218,6 +224,36 @@ export function App() {
       unlistenPromise.then((fn) => fn());
     };
   }, []);
+
+  // Update check: shortly after start (not competing with the first sync) and every few
+  // hours, unless turned off in Einstellungen → Allgemein. Failures (offline …) stay silent.
+  useEffect(() => {
+    const run = () => {
+      if (!getPref("autoUpdateCheck")) return;
+      checkForUpdate()
+        .then((u) => {
+          if (u) setUpdate(u);
+        })
+        .catch(() => {});
+    };
+    const first = window.setTimeout(run, 15_000);
+    const timer = window.setInterval(run, UPDATE_CHECK_INTERVAL_MS);
+    return () => {
+      window.clearTimeout(first);
+      window.clearInterval(timer);
+    };
+  }, []);
+
+  const startUpdate = async () => {
+    if (!update) return;
+    setUpdateProgress(null);
+    try {
+      await installUpdate(update, setUpdateProgress);
+    } catch (e) {
+      setUpdateProgress(undefined);
+      notify({ intent: "error", title: "Update fehlgeschlagen", body: errorText(e) });
+    }
+  };
 
   const triggerSync = async () => {
     setSyncing(true);
@@ -486,6 +522,35 @@ export function App() {
             />
           </div>
         </header>
+
+        {update && !updateDismissed && (
+          <MessageBar intent="info" layout="singleline" style={{ borderRadius: 0, flexShrink: 0 }}>
+            <MessageBarBody>
+              <MessageBarTitle>XCMail {update.version} ist verfügbar</MessageBarTitle>
+              {updateProgress === undefined
+                ? `Du nutzt ${update.currentVersion}. Das Update wird heruntergeladen, geprüft und installiert; XCMail startet danach neu.`
+                : updateProgress === null
+                  ? "Update wird heruntergeladen…"
+                  : `Update wird heruntergeladen… ${updateProgress} %`}
+            </MessageBarBody>
+            <MessageBarActions
+              containerAction={
+                <Button
+                  appearance="transparent"
+                  size="small"
+                  icon={<Dismiss16Regular />}
+                  aria-label="Später"
+                  disabled={updateProgress !== undefined}
+                  onClick={() => setUpdateDismissed(true)}
+                />
+              }
+            >
+              <Button size="small" appearance="primary" onClick={startUpdate} disabled={updateProgress !== undefined}>
+                Jetzt aktualisieren
+              </Button>
+            </MessageBarActions>
+          </MessageBar>
+        )}
 
         {(offline || syncProblem) && (
           <MessageBar intent={offline ? "warning" : "error"} layout="singleline" style={{ borderRadius: 0, flexShrink: 0 }}>

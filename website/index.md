@@ -7,6 +7,9 @@ hero:
   tagline: Ein kostenloser Desktop-Client, der Gmail, Google Kalender und Google Kontakte in einer schnellen, nativen App zusammenführt, mit mehreren Konten nebeneinander.
   actions:
     - theme: brand
+      text: Herunterladen
+      link: https://github.com/XCraftTM/XCMail/releases/latest
+    - theme: alt
       text: Wie XCMail deine Daten verwendet
       link: "#google-daten"
     - theme: alt
@@ -55,9 +58,13 @@ Die Daten werden direkt zwischen deinem PC und Google übertragen und nur lokal 
 
 ## Download
 
-XCMail läuft unter Windows 10 und 11 (64 Bit). Der Download-Link folgt.
+XCMail läuft unter Windows 10 und 11 (64 Bit).
 
-<!-- TODO: Download-Link (z. B. GitHub Release) eintragen -->
+**[Neueste Version herunterladen](https://github.com/XCraftTM/XCMail/releases/latest)**: dort die Datei `XCMail_…_x64_en-US.msi` wählen. Installierte Versionen aktualisieren sich danach über die App selbst (Einstellungen → Allgemein → Updates).
+
+::: info Hinweis zur Installation
+Der Installer ist noch nicht mit einem Code-Signing-Zertifikat signiert. Windows SmartScreen zeigt deshalb beim ersten Start „Der Computer wurde durch Windows geschützt“. Über „Weitere Informationen“ → „Trotzdem ausführen“ lässt sich XCMail installieren. Die Updates selbst sind kryptografisch signiert und werden vor der Installation geprüft.
+:::
 
 ## In English {#english}
 

@@ -17,6 +17,8 @@ interface Prefs {
   composeFormat: ComposeFormatPref;
   /** Plain-text signature per account id. */
   signatures: Record<string, string>;
+  /** Look for new versions on GitHub Releases (after start and every few hours). */
+  autoUpdateCheck: boolean;
 }
 
 const KEY = "xcmail.prefs.v1";
@@ -25,6 +27,7 @@ const DEFAULTS: Prefs = {
   mailCanvas: "auto",
   composeFormat: "last",
   signatures: {},
+  autoUpdateCheck: true,
 };
 
 /** How long a conversation has to stay open before it counts as read ("delay" mode). */

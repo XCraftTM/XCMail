@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "XCMail",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "identifier": "com.xcmail.desktop",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -37,6 +37,18 @@
     "windows": {
       "nsis": {
         "installMode": "perMachine"
+      }
+    },
+    "createUpdaterArtifacts": true
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDhDNUQ5Mzc4OEZBNzJCMUEKUldRYUs2ZVBlSk5kakhYdjJKbmdpdm11V29QZitZM2dCZEJ4MGE4VThuRXozT003RXNUclo1cVYK",
+      "endpoints": [
+        "https://github.com/XCraftTM/XCMail/releases/latest/download/latest.json"
+      ],
+      "windows": {
+        "installMode": "passive"
       }
     }
   }

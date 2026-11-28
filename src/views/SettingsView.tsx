@@ -35,6 +35,7 @@ import { setSenderLogosEnabled, useSenderLogosEnabled } from "../components/Send
 import { errorText, useNotify } from "../components/Notifications";
 import { getComposeSurfacePref, setComposeSurfacePref, type ComposeSurfacePref } from "../components/ComposePane";
 import { getAutostartEnabled, setAutostartEnabled } from "../autostart";
+import { checkForUpdate, installUpdate, type Update } from "../updater";
 import {
   type ComposeFormatPref,
   getSignature,
@@ -516,6 +517,51 @@ function GeneralSection({
     }
   };
 
+  const autoUpdateCheck = usePref("autoUpdateCheck");
+  const [version, setVersion] = useState("");
+  useEffect(() => {
+    getVersion()
+      .then(setVersion)
+      .catch(() => {});
+  }, []);
+  // undefined: not checked yet; null: up to date.
+  const [found, setFound] = useState<Update | null | undefined>(undefined);
+  const [checking, setChecking] = useState(false);
+  const [installing, setInstalling] = useState<number | null | undefined>(undefined);
+
+  const checkNow = async () => {
+    setChecking(true);
+    try {
+      setFound(await checkForUpdate());
+    } catch (e) {
+      notify({ intent: "error", title: "Suche nach Updates fehlgeschlagen", body: errorText(e) });
+    } finally {
+      setChecking(false);
+    }
+  };
+
+  const installNow = async () => {
+    if (!found) return;
+    setInstalling(null);
+    try {
+      await installUpdate(found, setInstalling);
+    } catch (e) {
+      setInstalling(undefined);
+      notify({ intent: "error", title: "Update fehlgeschlagen", body: errorText(e) });
+    }
+  };
+
+  const updateDescription =
+    installing !== undefined
+      ? installing === null
+        ? "Update wird heruntergeladen…"
+        : `Update wird heruntergeladen… ${installing} %`
+      : found
+        ? `Version ${found.version} ist verfügbar. XCMail startet nach der Installation neu.`
+        : found === null
+          ? "XCMail ist auf dem neuesten Stand."
+          : "Updates kommen von den GitHub Releases und werden vor der Installation auf ihre Signatur geprüft.";
+
   const interval = settings.syncIntervalSeconds;
   const isPreset = SYNC_PRESETS.some((p) => p.seconds === interval);
 
@@ -562,6 +608,30 @@ function GeneralSection({
               </option>
             ))}
           </Select>
+        </SettingRow>
+      </SettingGroup>
+
+      <SettingGroup title="Updates">
+        <SettingRow label={version ? `XCMail ${version}` : "XCMail"} description={updateDescription}>
+          {found ? (
+            <Button appearance="primary" disabled={installing !== undefined} onClick={installNow}>
+              Jetzt aktualisieren
+            </Button>
+          ) : (
+            <Button disabled={checking} onClick={checkNow}>
+              {checking ? "Suche…" : "Nach Updates suchen"}
+            </Button>
+          )}
+        </SettingRow>
+        <SettingRow
+          label="Automatisch nach Updates suchen"
+          description="Kurz nach dem Start und alle 6 Stunden. Installiert wird erst, wenn du zustimmst."
+        >
+          <Switch
+            aria-label="Automatisch nach Updates suchen"
+            checked={autoUpdateCheck}
+            onChange={(_, d) => setPref("autoUpdateCheck", d.checked)}
+          />
         </SettingRow>
       </SettingGroup>
     </>

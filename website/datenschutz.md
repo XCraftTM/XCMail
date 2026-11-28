@@ -43,7 +43,11 @@ Die Daten bleiben gespeichert, solange das Konto in XCMail verbunden ist. **Tren
 
 ## 5. Weitergabe von Daten
 
-XCMail gibt keine Daten an den Entwickler oder an Dritte weiter. Die App kommuniziert ausschließlich mit Google: Gmail API, Google Calendar API, Google People API, Google-Anmeldung und `imap.gmail.com`. Zwei Funktionen laden auf deinen Wunsch Inhalte aus dem Internet. Beide lassen sich unter Einstellungen → Datenschutz & Daten abschalten:
+XCMail gibt keine Daten an den Entwickler oder an Dritte weiter. Deine Google-Daten tauscht die App ausschließlich mit Google aus: Gmail API, Google Calendar API, Google People API, Google-Anmeldung und `imap.gmail.com`.
+
+**Updates:** Um nach neuen Versionen zu suchen, ruft XCMail kurz nach dem Start und alle 6 Stunden eine Versionsdatei von GitHub (`github.com`, GitHub Inc.) ab; dabei sieht GitHub deine IP-Adresse. Es werden keine Daten aus deinem Google-Konto übertragen. Ein Update wird nur heruntergeladen, wenn du zustimmst, und vor der Installation auf seine Signatur geprüft. Die automatische Suche lässt sich unter Einstellungen → Allgemein abschalten.
+
+Zwei Funktionen laden auf deinen Wunsch Inhalte aus dem Internet. Beide lassen sich unter Einstellungen → Datenschutz & Daten abschalten:
 
 - **Absender-Logos** (standardmäßig an): Für das Logo eines Absenders fragt XCMail den Favicon-Dienst von Google (`www.google.com`) mit der Domain des Absenders an, zum Beispiel `example.com`. Dabei werden keine E-Mail-Inhalte und keine E-Mail-Adressen übertragen. Abgeschaltet zeigt XCMail Initialen.
 - **Externe Bilder in E-Mails** (standardmäßig aus): Lädst du Bilder einer E-Mail nach, ruft XCMail sie von den Servern ab, die der Absender angegeben hat. Diese Server können dabei deine IP-Adresse und den Zeitpunkt sehen. Ohne dein Zutun werden externe Bilder nicht geladen.
@@ -115,7 +119,11 @@ XCMail keeps a local copy of your mail, events and contacts in `%LOCALAPPDATA%\X
 
 ## Sharing {#en-sharing}
 
-XCMail does not share data with the developer or any third party. It only communicates with Google (Gmail API, Google Calendar API, Google People API, Google Sign-In and `imap.gmail.com`). Two optional features fetch content from the internet and can be turned off in Settings → Privacy & data:
+XCMail does not share data with the developer or any third party. Your Google data is exchanged only with Google (Gmail API, Google Calendar API, Google People API, Google Sign-In and `imap.gmail.com`).
+
+**Updates:** To look for new versions, XCMail fetches a version file from GitHub (`github.com`, GitHub Inc.) shortly after start and every 6 hours; GitHub sees your IP address. No Google account data is sent. Updates are only downloaded with your consent and their signature is verified before installation. Automatic checks can be turned off in Settings → General.
+
+Two optional features fetch content from the internet and can be turned off in Settings → Privacy & data:
 
 - **Sender logos** (on by default) send the sender's domain name (e.g. `example.com`) to Google's favicon service. No message content or email addresses are sent.
 - **Remote images in emails** (off by default) are loaded from the sender's servers only when you choose to; those servers can see your IP address.

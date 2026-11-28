@@ -1225,6 +1225,10 @@ pub fn run() {
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
             Some(vec![START_MINIMIZED_ARG]),
         ))
+        // Updates from GitHub Releases (latest.json, signature checked against the pubkey in
+        // tauri.conf.json); the frontend decides when to check and asks before installing.
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_process::init())
         .manage(app_state)
         .setup(|app| {
             // The main window is created hidden (tauri.conf.json "visible": false). A normal
