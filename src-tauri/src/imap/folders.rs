@@ -60,11 +60,85 @@ pub fn is_virtual(folder: &ServerFolder) -> bool {
     folder.has("\\All") || folder.has("\\Flagged") || folder.has("\\Important")
 }
 
-fn leaf_name<'a>(name: &'a str, delimiter: Option<&str>) -> &'a str {
-    match delimiter.filter(|d| !d.is_empty()) {
+/// Last path segment of a folder name, decoded for display and name matching.
+fn leaf_name(name: &str, delimiter: Option<&str>) -> String {
+    let leaf = match delimiter.filter(|d| !d.is_empty()) {
         Some(d) => name.rsplit(d).next().unwrap_or(name),
         None => name,
+    };
+    decode_utf7(leaf)
+}
+
+/// Folder names on the wire use IMAP's "modified UTF-7" (RFC 3501 5.1.3): printable ASCII as
+/// is, "&" as "&-", everything else as "&" + base64 (with "," for "/") of UTF-16BE + "-".
+/// "Entwürfe" is "Entw&APw-rfe". Names are kept encoded for commands and decoded for display.
+pub fn decode_utf7(name: &str) -> String {
+    let mut out = String::new();
+    let mut rest = name;
+    while let Some(start) = rest.find('&') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        let Some(end) = after.find('-') else {
+            out.push_str(&rest[start..]);
+            return out;
+        };
+        let chunk = &after[..end];
+        if chunk.is_empty() {
+            out.push('&');
+        } else {
+            match decode_utf16_b64(chunk) {
+                Some(text) => out.push_str(&text),
+                None => out.push_str(&rest[start..start + 2 + end]),
+            }
+        }
+        rest = &after[end + 1..];
     }
+    out.push_str(rest);
+    out
+}
+
+fn decode_utf16_b64(chunk: &str) -> Option<String> {
+    use base64::Engine;
+    let b64: String = chunk.replace(',', "/");
+    let bytes = base64::engine::general_purpose::STANDARD_NO_PAD.decode(b64.trim_end_matches('=')).ok()?;
+    if bytes.len() % 2 != 0 {
+        return None;
+    }
+    let units: Vec<u16> = bytes.chunks(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
+    String::from_utf16(&units).ok()
+}
+
+/// Inverse of `decode_utf7`, for folders XCMail creates itself.
+pub fn encode_utf7(name: &str) -> String {
+    use base64::Engine;
+    let mut out = String::new();
+    let mut pending: Vec<u16> = Vec::new();
+    let flush = |pending: &mut Vec<u16>, out: &mut String| {
+        if pending.is_empty() {
+            return;
+        }
+        let bytes: Vec<u8> = pending.iter().flat_map(|u| u.to_be_bytes()).collect();
+        let b64 = base64::engine::general_purpose::STANDARD_NO_PAD.encode(bytes).replace('/', ",");
+        out.push('&');
+        out.push_str(&b64);
+        out.push('-');
+        pending.clear();
+    };
+    for ch in name.chars() {
+        if (' '..='~').contains(&ch) {
+            flush(&mut pending, &mut out);
+            if ch == '&' {
+                out.push_str("&-");
+            } else {
+                out.push(ch);
+            }
+        } else {
+            let mut buf = [0u16; 2];
+            pending.extend_from_slice(ch.encode_utf16(&mut buf));
+        }
+    }
+    flush(&mut pending, &mut out);
+    out
 }
 
 /// The local label for messages in `folder`: the same ids the Gmail path uses for the
@@ -158,6 +232,23 @@ mod tests {
         assert_eq!(r.trash.as_deref(), Some("INBOX.Gelöscht"));
         assert_eq!(r.spam.as_deref(), Some("INBOX.Spamverdacht"));
         assert_eq!(r.archive.as_deref(), Some("INBOX.Archiv"));
+    }
+
+    #[test]
+    fn modified_utf7_names() {
+        assert_eq!(decode_utf7("Entw&APw-rfe"), "Entwürfe");
+        assert_eq!(decode_utf7("INBOX.Gel&APY-scht"), "INBOX.Gelöscht");
+        assert_eq!(decode_utf7("Tom &- Jerry"), "Tom & Jerry");
+        assert_eq!(decode_utf7("&ZeVnLIqe-"), "日本語");
+        for name in ["Entwürfe", "Tom & Jerry", "日本語 Ordner", "Plain", "Ünïcödé/Sub"] {
+            assert_eq!(decode_utf7(&encode_utf7(name)), name);
+        }
+        assert_eq!(encode_utf7("Entwürfe"), "Entw&APw-rfe");
+        // Role detection works on encoded names from the server.
+        let folders = vec![f("Entw&APw-rfe", &[]), f("Gel&APY-scht", &[])];
+        let r = detect_roles(&folders, Some("/"));
+        assert_eq!(r.drafts.as_deref(), Some("Entw&APw-rfe"));
+        assert_eq!(r.trash.as_deref(), Some("Gel&APY-scht"));
     }
 
     #[test]

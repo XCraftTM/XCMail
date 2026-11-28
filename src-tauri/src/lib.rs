@@ -47,6 +47,8 @@ pub struct AppState {
     pub idle: Arc<imap_idle::IdleHub>,
     /// Last background poll of each IMAP account (see `imap_poll_due`).
     pub last_imap_poll: std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
+    /// Asks for a (debounced) sync of an account; set up in `run` together with IDLE.
+    pub imap_resync: std::sync::OnceLock<tokio::sync::mpsc::UnboundedSender<String>>,
 }
 
 /// Runs blocking database work on Tokio's blocking pool, so neither the main thread
@@ -151,7 +153,10 @@ async fn search_gmail_remote(
     account_id: String,
     query: String,
 ) -> Result<usize, String> {
-    require_google(&state, &account_id).await?;
+    if imap_context(&state, &account_id).await?.is_some() {
+        // The local search already covers the synced mail of IMAP accounts.
+        return Ok(0);
+    }
     let msgs = state.gmail.list_messages(&account_id, None, Some(&query), 30).await?;
     let count = msgs.len();
     db_call(&state.db, move |db| db.upsert_messages(&msgs)).await?;
@@ -189,7 +194,8 @@ async fn render_mail_html(
 
     // If HTML references cid: inline images but our cached DB row predates Content-ID extraction,
     // re-fetch once from Gmail to populate content_id & is_inline cleanly.
-    if html.contains("cid:") && !msg.attachments.iter().any(|a| a.content_id.is_some()) {
+    let is_google = imap_context(&state, &account_id).await?.is_none();
+    if is_google && html.contains("cid:") && !msg.attachments.iter().any(|a| a.content_id.is_some()) {
         if let Ok(Some(fresh)) = state.gmail.get_message(&account_id, &message_id).await {
             let to_store = fresh.clone();
             let _ = db_call(&state.db, move |db| db.upsert_messages(&[to_store])).await;
@@ -200,6 +206,8 @@ async fn render_mail_html(
 
     if html.contains("cid:") {
         use base64::Engine;
+        // IMAP: the raw message is fetched once for all inline images.
+        let mut raw_cache: Option<Vec<u8>> = None;
         for att in &msg.attachments {
             let Some(ref cid) = att.content_id else { continue };
             let needle = format!("cid:{cid}");
@@ -213,7 +221,7 @@ async fn render_mail_html(
             let cache_path = state.paths.attachments_dir.join(cache_key);
             let bytes = match tokio::fs::read(&cache_path).await {
                 Ok(b) => Some(b),
-                Err(_) => match state.gmail.download_attachment(&account_id, &message_id, &att.id).await {
+                Err(_) => match attachment_bytes(&state, &account_id, &message_id, &att.id, &mut raw_cache).await {
                     Ok(b) => {
                         let _ = tokio::fs::write(&cache_path, &b).await;
                         Some(b)
@@ -348,7 +356,10 @@ async fn modify_message_labels(
     add_labels: Vec<String>,
     remove_labels: Vec<String>,
 ) -> Result<(), String> {
-    require_google(&state, &account_id).await?;
+    if let Some((config, password)) = imap_context(&state, &account_id).await? {
+        let messages = imap_message(&state, &account_id, &message_id).await?;
+        return imap_label_change(&state, &account_id, config, password, messages, add_labels, remove_labels).await;
+    }
     let add_refs: Vec<&str> = add_labels.iter().map(|s| s.as_str()).collect();
     let rem_refs: Vec<&str> = remove_labels.iter().map(|s| s.as_str()).collect();
     state.gmail.modify_labels(&account_id, &message_id, &add_refs, &rem_refs).await?;
@@ -361,7 +372,10 @@ async fn modify_message_labels(
 
 #[tauri::command]
 async fn trash_message(state: State<'_, AppState>, account_id: String, message_id: String) -> Result<(), String> {
-    require_google(&state, &account_id).await?;
+    if let Some((config, password)) = imap_context(&state, &account_id).await? {
+        let messages = imap_message(&state, &account_id, &message_id).await?;
+        return imap_label_change(&state, &account_id, config, password, messages, vec!["TRASH".into()], vec!["INBOX".into()]).await;
+    }
     state.gmail.trash_message(&account_id, &message_id).await?;
     db_call(&state.db, move |db| {
         db.apply_label_delta(
@@ -386,7 +400,10 @@ async fn modify_thread_labels(
     add_labels: Vec<String>,
     remove_labels: Vec<String>,
 ) -> Result<(), String> {
-    require_google(&state, &account_id).await?;
+    if let Some((config, password)) = imap_context(&state, &account_id).await? {
+        let messages = imap_thread_messages(&state, &account_id, &thread_id).await?;
+        return imap_label_change(&state, &account_id, config, password, messages, add_labels, remove_labels).await;
+    }
     let add_refs: Vec<&str> = add_labels.iter().map(|s| s.as_str()).collect();
     let rem_refs: Vec<&str> = remove_labels.iter().map(|s| s.as_str()).collect();
     state
@@ -409,9 +426,13 @@ async fn get_thread_labels(state: State<'_, AppState>, account_id: String, threa
 /// Moves a conversation to the trash. Returns whether it was in the inbox before, so an undo
 /// (`untrash_thread`) can put exactly those conversations back into the inbox.
 async fn trash_thread(state: State<'_, AppState>, account_id: String, thread_id: String) -> Result<bool, String> {
-    require_google(&state, &account_id).await?;
     let (acc, tid) = (account_id.clone(), thread_id.clone());
     let was_in_inbox = db_call(&state.db, move |db| db.thread_has_label(&acc, &tid, "INBOX")).await?;
+    if let Some((config, password)) = imap_context(&state, &account_id).await? {
+        let messages = imap_thread_messages(&state, &account_id, &thread_id).await?;
+        imap_label_change(&state, &account_id, config, password, messages, vec!["TRASH".into()], vec!["INBOX".into()]).await?;
+        return Ok(was_in_inbox);
+    }
     state.gmail.trash_thread(&account_id, &thread_id).await?;
     db_call(&state.db, move |db| {
         db.apply_label_delta(
@@ -436,7 +457,19 @@ async fn untrash_thread(
     thread_id: String,
     restore_inbox: bool,
 ) -> Result<(), String> {
-    require_google(&state, &account_id).await?;
+    if let Some((config, password)) = imap_context(&state, &account_id).await? {
+        let messages: Vec<MailMessage> = imap_thread_messages(&state, &account_id, &thread_id)
+            .await?
+            .into_iter()
+            .filter(|m| m.label_ids.iter().any(|l| l == "TRASH"))
+            .collect();
+        // Back to the inbox, or to the archive for conversations that weren't in the inbox.
+        let add = match (&config.folders.archive, restore_inbox) {
+            (Some(archive), false) => vec![imap::folders::label_for_folder(archive, &config.folders)],
+            _ => vec!["INBOX".to_string()],
+        };
+        return imap_label_change(&state, &account_id, config, password, messages, add, vec!["TRASH".into()]).await;
+    }
     state.gmail.untrash_thread(&account_id, &thread_id).await?;
     let inbox = if restore_inbox {
         state
@@ -465,12 +498,16 @@ fn check_attachment_paths(state: &AppState, request: &ComposeRequest) -> Result<
 
 #[tauri::command]
 async fn send_mail(state: State<'_, AppState>, request: ComposeRequest) -> Result<String, String> {
-    require_google(&state, &request.account_id).await?;
     check_attachment_paths(&state, &request)?;
     let acc_id = request.account_id.clone();
     let account = db_call(&state.db, move |db| db.get_account(&acc_id))
         .await?
         .ok_or_else(|| "Account nicht gefunden".to_string())?;
+    if let Some((config, password)) = imap_context(&state, &account.id).await? {
+        imap_send(&state, &account, config, password, &request).await?;
+        remove_staged_attachments(&state, &request.attachment_paths);
+        return Ok(String::new());
+    }
     let id = state
         .gmail
         .send_message(&account.email, &account.display_name, &request)
@@ -541,12 +578,37 @@ fn remove_staged_attachments(state: &AppState, paths: &[String]) {
 
 #[tauri::command]
 async fn save_gmail_draft(state: State<'_, AppState>, request: ComposeRequest) -> Result<String, String> {
-    require_google(&state, &request.account_id).await?;
     check_attachment_paths(&state, &request)?;
     let acc_id = request.account_id.clone();
     let account = db_call(&state.db, move |db| db.get_account(&acc_id))
         .await?
         .ok_or_else(|| "Account nicht gefunden".to_string())?;
+    if let Some((mut config, password)) = imap_context(&state, &account.id).await? {
+        let mut draft = request.clone();
+        let no_recipient = draft.to.trim().is_empty()
+            && draft.cc.as_deref().unwrap_or("").trim().is_empty()
+            && draft.bcc.as_deref().unwrap_or("").trim().is_empty();
+        if no_recipient {
+            // A draft may not have recipients yet; the MIME builder needs one.
+            draft.to = account.email.clone();
+        }
+        let raw = build_raw(&account.email, &account.display_name, &draft).await?;
+        let mut session = imap_open(&config, &password).await?;
+        let result = async {
+            let (drafts, changed) =
+                imap::actions::ensure_role_folder(&mut session, &mut config, imap::actions::Role::Drafts).await?;
+            imap::actions::append(&mut session, &drafts, "(\\Draft \\Seen)", &raw).await?;
+            Ok::<bool, String>(changed)
+        }
+        .await;
+        let _ = session.logout().await;
+        if result? {
+            let to_save = config.clone();
+            db_call(&state.db, move |db| db.upsert_imap_config(&to_save)).await?;
+        }
+        request_imap_resync(&state, &account.id);
+        return Ok(String::new());
+    }
     let msg_id = state
         .gmail
         .create_draft(&account.email, &account.display_name, &request)
@@ -568,7 +630,6 @@ async fn download_and_open_attachment(
     file_name: String,
     allow_dangerous: Option<bool>,
 ) -> Result<String, String> {
-    require_google(&state, &account_id).await?;
     let safe_name = sanitize_file_name(&file_name);
     // Files that can run code are not opened without an explicit confirmation from the user.
     // The frontend recognises this error prefix and asks first.
@@ -576,10 +637,7 @@ async fn download_and_open_attachment(
         return Err(format!("{DANGEROUS_ATTACHMENT_PREFIX}{safe_name}"));
     }
 
-    let bytes = state
-        .gmail
-        .download_attachment(&account_id, &message_id, &attachment_id)
-        .await?;
+    let bytes = attachment_bytes(&state, &account_id, &message_id, &attachment_id, &mut None).await?;
     let safe_id: String = message_id.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
     let target = state.paths.attachments_dir.join(format!("{safe_id}_{safe_name}"));
     fs::write(&target, bytes).map_err(|e| e.to_string())?;
@@ -738,8 +796,7 @@ async fn get_raw_message(
     account_id: String,
     message_id: String,
 ) -> Result<RawMessageResult, String> {
-    require_google(&state, &account_id).await?;
-    let bytes = state.gmail.get_raw_message(&account_id, &message_id).await?;
+    let bytes = raw_message(&state, &account_id, &message_id).await?;
     tauri::async_runtime::spawn_blocking(move || {
         let text = String::from_utf8_lossy(&bytes);
         let shown = truncate_at_line(&text, MAX_RAW_SOURCE_DISPLAY_BYTES);
@@ -762,9 +819,8 @@ async fn save_raw_message(
     message_id: String,
     target_path: String,
 ) -> Result<(), String> {
-    require_google(&state, &account_id).await?;
     let target = state.paths.check_eml_save_path(&target_path)?;
-    let bytes = state.gmail.get_raw_message(&account_id, &message_id).await?;
+    let bytes = raw_message(&state, &account_id, &message_id).await?;
     tokio::fs::write(&target, bytes).await.map_err(|e| e.to_string())?;
     // Opening the .eml in a mail program shows its attachments: treat them as downloaded.
     mark_as_downloaded_from_internet(&target);
@@ -1236,6 +1292,153 @@ async fn full_initial_mail_sync(state: &AppState, account_id: &str) -> Result<()
     .await
 }
 
+/// Connection settings and password of a plain mail account; None for Google accounts.
+async fn imap_context(state: &AppState, account_id: &str) -> Result<Option<(ImapAccountConfig, String)>, String> {
+    let id = account_id.to_string();
+    if db_call(&state.db, move |db| db.account_kind(&id)).await? != Some(AccountKind::Imap) {
+        return Ok(None);
+    }
+    let id = account_id.to_string();
+    let config = db_call(&state.db, move |db| db.get_imap_config(&id))
+        .await?
+        .ok_or_else(|| "Für dieses Konto fehlen die Server-Einstellungen.".to_string())?;
+    let password = state
+        .auth
+        .load_password(account_id)?
+        .ok_or_else(|| "Passwort fehlt: bitte das Konto in den Einstellungen neu verbinden.".to_string())?;
+    Ok(Some((config, password)))
+}
+
+async fn imap_open(config: &ImapAccountConfig, password: &str) -> Result<imap::connect::ImapSession, String> {
+    imap::connect::open(&config.imap, &config.username, password)
+        .await
+        .map_err(String::from)
+}
+
+/// After a change on an IMAP server: sync that account soon (debounced with IDLE reports),
+/// so moved messages get their new ids and appear in their new folder.
+fn request_imap_resync(state: &AppState, account_id: &str) {
+    if let Some(tx) = state.imap_resync.get() {
+        let _ = tx.send(account_id.to_string());
+    }
+}
+
+/// Runs a Gmail-style label change (archive, trash, read, star, move) on an IMAP server and
+/// mirrors it locally.
+async fn imap_label_change(
+    state: &AppState,
+    account_id: &str,
+    mut config: ImapAccountConfig,
+    password: String,
+    messages: Vec<MailMessage>,
+    add: Vec<String>,
+    remove: Vec<String>,
+) -> Result<(), String> {
+    if messages.is_empty() {
+        return Ok(());
+    }
+    let mut session = imap_open(&config, &password).await?;
+    let result = imap::actions::apply_label_change(&mut session, &mut config, &messages, &add, &remove).await;
+    let _ = session.logout().await;
+    let (local, config_changed) = result?;
+    if config_changed {
+        let to_save = config.clone();
+        db_call(&state.db, move |db| db.upsert_imap_config(&to_save)).await?;
+    }
+    let acc = account_id.to_string();
+    db_call(&state.db, move |db| {
+        for (id, add, remove) in &local {
+            db.apply_label_delta(&acc, None, Some(id), add, remove)?;
+        }
+        Ok(())
+    })
+    .await?;
+    request_imap_resync(state, account_id);
+    Ok(())
+}
+
+async fn imap_thread_messages(state: &AppState, account_id: &str, thread_id: &str) -> Result<Vec<MailMessage>, String> {
+    let (acc, tid) = (account_id.to_string(), thread_id.to_string());
+    db_call(&state.db, move |db| db.get_thread_messages(&acc, &tid)).await
+}
+
+async fn imap_message(state: &AppState, account_id: &str, message_id: &str) -> Result<Vec<MailMessage>, String> {
+    let (acc, mid) = (account_id.to_string(), message_id.to_string());
+    Ok(db_call(&state.db, move |db| db.get_message(&acc, &mid)).await?.into_iter().collect())
+}
+
+/// The raw message: from the IMAP server or from Gmail.
+async fn raw_message(state: &AppState, account_id: &str, message_id: &str) -> Result<Vec<u8>, String> {
+    if let Some((config, password)) = imap_context(state, account_id).await? {
+        let mut session = imap_open(&config, &password).await?;
+        let raw = imap::actions::fetch_raw(&mut session, message_id).await;
+        let _ = session.logout().await;
+        return raw;
+    }
+    state.gmail.get_raw_message(account_id, message_id).await
+}
+
+/// Bytes of one attachment. IMAP attachments come out of the raw message, which is fetched at
+/// most once per `raw_cache`.
+async fn attachment_bytes(
+    state: &AppState,
+    account_id: &str,
+    message_id: &str,
+    attachment_id: &str,
+    raw_cache: &mut Option<Vec<u8>>,
+) -> Result<Vec<u8>, String> {
+    let id = account_id.to_string();
+    if db_call(&state.db, move |db| db.account_kind(&id)).await? == Some(AccountKind::Imap) {
+        if raw_cache.is_none() {
+            *raw_cache = Some(raw_message(state, account_id, message_id).await?);
+        }
+        let index: usize = attachment_id.parse().map_err(|_| "Unbekannter Anhang".to_string())?;
+        return imap::actions::attachment_bytes(raw_cache.as_deref().unwrap_or_default(), index);
+    }
+    state.gmail.download_attachment(account_id, message_id, attachment_id).await
+}
+
+/// Builds the message off the async workers (it reads attachment files).
+async fn build_raw(email: &str, name: &str, request: &ComposeRequest) -> Result<Vec<u8>, String> {
+    let (email, name, request) = (email.to_string(), name.to_string(), request.clone());
+    tauri::async_runtime::spawn_blocking(move || gmail::build_mime_raw(&email, &name, &request))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// Sends over SMTP and files a copy in Sent (unless the server does that itself).
+async fn imap_send(state: &AppState, account: &Account, mut config: ImapAccountConfig, password: String, request: &ComposeRequest) -> Result<(), String> {
+    let raw = build_raw(&account.email, &account.display_name, request).await?;
+    let envelope = gmail::smtp_envelope(&account.email, request)?;
+    imap::smtp::send(&config.smtp, &config.username, &password, &envelope, &gmail::strip_bcc_header(&raw)).await?;
+    if !config.server_saves_sent {
+        // The mail is out; a failed Sent copy must not make the user send it again.
+        let copy = async {
+            let mut session = imap_open(&config, &password).await?;
+            let result = async {
+                let (sent, changed) =
+                    imap::actions::ensure_role_folder(&mut session, &mut config, imap::actions::Role::Sent).await?;
+                imap::actions::append(&mut session, &sent, "(\\Seen)", &raw).await?;
+                Ok::<bool, String>(changed)
+            }
+            .await;
+            let _ = session.logout().await;
+            result
+        }
+        .await;
+        match copy {
+            Ok(true) => {
+                let to_save = config.clone();
+                let _ = db_call(&state.db, move |db| db.upsert_imap_config(&to_save)).await;
+            }
+            Ok(false) => {}
+            Err(e) => eprintln!("Kopie in Gesendet fehlgeschlagen: {e}"),
+        }
+    }
+    request_imap_resync(state, &account.id);
+    Ok(())
+}
+
 /// Commands that talk to Google's APIs (Gmail, Calendar, People) refuse plain mail accounts.
 /// IMAP/SMTP accounts get their own code path for mail; calendar and contacts stay
 /// Google-only.
@@ -1280,6 +1483,7 @@ pub fn run() {
         last_secondary_sync: std::sync::Mutex::new(std::collections::HashMap::new()),
         idle: Arc::new(imap_idle::IdleHub::default()),
         last_imap_poll: std::sync::Mutex::new(std::collections::HashMap::new()),
+        imap_resync: std::sync::OnceLock::new(),
     };
 
     tauri::Builder::default()
@@ -1368,6 +1572,7 @@ pub fn run() {
             let (changed_tx, mut changed_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
             {
                 let st = app.state::<AppState>();
+                let _ = st.imap_resync.set(changed_tx.clone());
                 imap_idle::spawn_supervisor(st.db.clone(), st.auth.clone(), st.idle.clone(), changed_tx);
             }
             let idle_handle = app.handle().clone();

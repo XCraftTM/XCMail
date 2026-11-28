@@ -515,7 +515,10 @@ pub fn build_mime_raw(from_email: &str, from_name: &str, req: &ComposeRequest) -
             .map_err(|e| format!("Ungültiger Absender: {e}"))?
     };
 
-    let mut builder = Message::builder().from(from_mb).subject(req.subject.trim());
+    // keep_bcc: lettre drops the Bcc header by default (it only goes into the SMTP envelope).
+    // The Gmail API takes no envelope and reads the recipients from the headers, so without it
+    // Bcc recipients got nothing. For SMTP, `strip_bcc_header` removes it before sending.
+    let mut builder = Message::builder().keep_bcc().from(from_mb).subject(req.subject.trim());
 
     let mut has_recipient = false;
     for mb in parse_address_list(&req.to, "Ungültige Empfängeradresse")? {
@@ -605,6 +608,52 @@ pub fn build_mime_raw(from_email: &str, from_name: &str, req: &ComposeRequest) -
     };
 
     Ok(email.formatted())
+}
+
+/// SMTP envelope of a message: the sender and every To, Cc and Bcc recipient.
+pub fn smtp_envelope(from_email: &str, req: &ComposeRequest) -> Result<lettre::address::Envelope, String> {
+    let from: lettre::Address = from_email.parse().map_err(|e| format!("Ungültiger Absender: {e}"))?;
+    let mut to = Vec::new();
+    for (field, label) in [
+        (req.to.as_str(), "Ungültige Empfängeradresse"),
+        (req.cc.as_deref().unwrap_or(""), "Ungültige CC-Adresse"),
+        (req.bcc.as_deref().unwrap_or(""), "Ungültige BCC-Adresse"),
+    ] {
+        for mb in parse_address_list(field, label)? {
+            if !to.contains(&mb.email) {
+                to.push(mb.email);
+            }
+        }
+    }
+    lettre::address::Envelope::new(Some(from), to).map_err(|e| format!("Empfänger: {e}"))
+}
+
+/// The message as recipients get it over SMTP: without the Bcc header (including folded
+/// continuation lines). Only the header block is touched.
+pub fn strip_bcc_header(raw: &[u8]) -> Vec<u8> {
+    let header_end = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|p| p + 2)
+        .unwrap_or(raw.len());
+    let (head, body) = raw.split_at(header_end);
+    let mut out = Vec::with_capacity(raw.len());
+    let mut skipping = false;
+    for line in head.split_inclusive(|b| *b == b'\n') {
+        let continuation = line.first().is_some_and(|b| *b == b' ' || *b == b'\t');
+        if continuation {
+            if !skipping {
+                out.extend_from_slice(line);
+            }
+            continue;
+        }
+        skipping = line.len() >= 4 && line[..4].eq_ignore_ascii_case(b"bcc:");
+        if !skipping {
+            out.extend_from_slice(line);
+        }
+    }
+    out.extend_from_slice(body);
+    out
 }
 
 /// Parses a recipient field (`a@x.de, "Doe, John" <john@x.de>; b@y.de`) into mailboxes.
@@ -876,6 +925,22 @@ pub fn decode_text_bytes(bytes: &[u8], charset: Option<&str>) -> String {
 #[cfg(test)]
 mod mime_tests {
     use super::*;
+
+    #[test]
+    fn bcc_header_kept_for_gmail_and_stripped_for_smtp() {
+        let raw = build_mime_raw("me@x.de", "Ich", &req("a@x.de", Some("c@x.de"), Some("Geheim <b@y.de>, d@y.de"))).unwrap();
+        let text = String::from_utf8_lossy(&raw).to_string();
+        assert!(text.contains("Bcc: "), "Gmail needs the Bcc header: {text}");
+        let smtp = strip_bcc_header(&raw);
+        let smtp_text = String::from_utf8_lossy(&smtp).to_string();
+        assert!(!smtp_text.to_ascii_lowercase().contains("bcc:"), "{smtp_text}");
+        assert!(!smtp_text.contains("b@y.de") && !smtp_text.contains("d@y.de"));
+        assert!(smtp_text.contains("To: a@x.de") && smtp_text.contains("Hallo"));
+
+        let env = smtp_envelope("me@x.de", &req("a@x.de", Some("c@x.de"), Some("Geheim <b@y.de>, d@y.de"))).unwrap();
+        let rcpt: Vec<String> = env.to().iter().map(|a| a.to_string()).collect();
+        assert_eq!(rcpt, vec!["a@x.de", "c@x.de", "b@y.de", "d@y.de"]);
+    }
 
     fn req(to: &str, cc: Option<&str>, bcc: Option<&str>) -> ComposeRequest {
         ComposeRequest {

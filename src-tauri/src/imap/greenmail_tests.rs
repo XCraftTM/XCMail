@@ -173,3 +173,151 @@ async fn greenmail_idle_reports_new_mail() {
     sender.await.unwrap();
     let _ = watcher.logout().await;
 }
+
+
+fn find<'a>(msgs: &'a [MailMessage], subject: &str) -> &'a MailMessage {
+    msgs.iter().find(|m| m.subject == subject).unwrap_or_else(|| panic!("{subject} fehlt"))
+}
+
+fn all_messages(db: &Database, account_id: &str) -> Vec<MailMessage> {
+    let mut out = Vec::new();
+    for t in db.list_threads(Some(account_id), "ALL", None, 100).unwrap() {
+        out.extend(db.get_thread_messages(account_id, &t.thread_id).unwrap());
+    }
+    // Trash and spam are not part of "ALL".
+    for folder in ["TRASH", "SPAM"] {
+        for t in db.list_threads(Some(account_id), folder, None, 100).unwrap() {
+            for m in db.get_thread_messages(account_id, &t.thread_id).unwrap() {
+                if !out.iter().any(|x: &MailMessage| x.id == m.id) {
+                    out.push(m);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Runs a label change like the app's commands do: on the server, then mirrored locally.
+async fn change(
+    s: &mut ImapSession,
+    db: &Arc<Database>,
+    config: &mut ImapAccountConfig,
+    account_id: &str,
+    msgs: &[MailMessage],
+    add: &[&str],
+    remove: &[&str],
+) {
+    let add: Vec<String> = add.iter().map(|x| x.to_string()).collect();
+    let remove: Vec<String> = remove.iter().map(|x| x.to_string()).collect();
+    let (local, _) = super::actions::apply_label_change(s, config, msgs, &add, &remove).await.unwrap();
+    for (id, a, r) in &local {
+        db.apply_label_delta(account_id, None, Some(id), a, r).unwrap();
+    }
+}
+
+#[tokio::test]
+#[ignore]
+async fn greenmail_actions_send_and_drafts() {
+    let user = format!("u{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+    let other = format!("o{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+    let mut admin = session(&user).await;
+    let with_attachment = "From: Shop <shop@example.org>\r\nTo: test@localhost\r\nSubject: Rechnung\r\n\
+Message-ID: <inv@example.org>\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"B\"\r\n\r\n\
+--B\r\nContent-Type: text/plain\r\n\r\nAnbei\r\n--B\r\nContent-Type: application/pdf; name=\"r.pdf\"\r\n\
+Content-Disposition: attachment; filename=\"r.pdf\"\r\nContent-Transfer-Encoding: base64\r\n\r\nJVBERi0xLjQK\r\n--B--\r\n";
+    admin.append("INBOX", None, None, with_attachment).await.unwrap();
+    admin.append("INBOX", None, None, mail("a1", "Archivieren", "", "weg damit")).await.unwrap();
+    admin.append("INBOX", None, None, mail("t1", "Löschen", "", "in den Papierkorb")).await.unwrap();
+
+    let (db, mut config, dir) = test_db(&user);
+    let mut s = session(&user).await;
+    sync_with_session(&mut s, &db, &user, &mut config).await.unwrap();
+    assert_eq!(config.folders.archive, None, "no archive folder yet");
+
+    // Read + star: flags on the server.
+    let msgs = all_messages(&db, &user);
+    let invoice = find(&msgs, "Rechnung").clone();
+    change(&mut s, &db, &mut config, &user, &[invoice.clone()], &["STARRED"], &["UNREAD"]).await;
+    sync_with_session(&mut s, &db, &user, &mut config).await.unwrap();
+    let invoice_now = find(&all_messages(&db, &user), "Rechnung").clone();
+    assert!(invoice_now.is_starred && !invoice_now.is_unread, "flags survive a sync, so they are on the server");
+
+    // Attachment straight from the server.
+    let raw = super::actions::fetch_raw(&mut s, &invoice_now.id).await.unwrap();
+    let pdf = invoice_now.attachments.iter().find(|a| a.file_name == "r.pdf").unwrap();
+    let bytes = super::actions::attachment_bytes(&raw, pdf.id.parse().unwrap()).unwrap();
+    assert_eq!(bytes, b"%PDF-1.4\n");
+
+    // Archive: XCMail creates "Archiv", the message moves there; undo brings it back.
+    let archive_me = find(&msgs, "Archivieren").clone();
+    change(&mut s, &db, &mut config, &user, &[archive_me], &[], &["INBOX"]).await;
+    assert_eq!(config.folders.archive.as_deref(), Some("Archiv"));
+    sync_with_session(&mut s, &db, &user, &mut config).await.unwrap();
+    let archived = find(&all_messages(&db, &user), "Archivieren").clone();
+    assert!(archived.id.starts_with("Archiv/"), "{}", archived.id);
+    assert!(archived.label_ids.contains(&"FOLDER:Archiv".to_string()));
+    assert_eq!(db.imap_message_ids_in_folder(&user, "INBOX").unwrap().len(), 2);
+    change(&mut s, &db, &mut config, &user, &[archived], &["INBOX"], &[]).await;
+    sync_with_session(&mut s, &db, &user, &mut config).await.unwrap();
+    assert!(find(&all_messages(&db, &user), "Archivieren").id.starts_with("INBOX/"));
+
+    // Trash ("Papierkorb" is created) and back.
+    let trash_me = find(&all_messages(&db, &user), "Löschen").clone();
+    change(&mut s, &db, &mut config, &user, &[trash_me], &["TRASH"], &["INBOX"]).await;
+    assert_eq!(config.folders.trash.as_deref(), Some("Papierkorb"));
+    sync_with_session(&mut s, &db, &user, &mut config).await.unwrap();
+    let trashed = find(&all_messages(&db, &user), "Löschen").clone();
+    assert!(trashed.label_ids.contains(&"TRASH".to_string()), "{:?}", trashed.label_ids);
+    change(&mut s, &db, &mut config, &user, &[trashed], &["INBOX"], &["TRASH"]).await;
+    sync_with_session(&mut s, &db, &user, &mut config).await.unwrap();
+    assert!(find(&all_messages(&db, &user), "Löschen").id.starts_with("INBOX/"));
+
+    // Draft: "Entwürfe" is created (UTF-7 encoded on the server) and the draft synced back.
+    let (drafts, _) = super::actions::ensure_role_folder(&mut s, &mut config, super::actions::Role::Drafts).await.unwrap();
+    assert_eq!(drafts, "Entw&APw-rfe");
+    super::actions::append(&mut s, &drafts, "(\\Draft \\Seen)", mail("d1", "Entwurf", "", "noch nicht fertig").as_bytes())
+        .await
+        .unwrap();
+    sync_with_session(&mut s, &db, &user, &mut config).await.unwrap();
+    let draft = find(&all_messages(&db, &user), "Entwurf").clone();
+    assert!(draft.label_ids.contains(&"DRAFT".to_string()));
+
+    // SMTP: To = this user, Bcc = another user. Both get it; nobody sees the Bcc header.
+    let request = ComposeRequest {
+        account_id: user.clone(),
+        to: format!("{user}@localhost"),
+        cc: None,
+        bcc: Some(format!("{other}@localhost")),
+        subject: "Per SMTP".into(),
+        body_text: "Hallo über SMTP".into(),
+        body_html: String::new(),
+        attachment_paths: vec![],
+        in_reply_to: None,
+        references: None,
+        thread_id: None,
+    };
+    let raw = crate::gmail::build_mime_raw(&format!("{user}@localhost"), "Test", &request).unwrap();
+    let envelope = crate::gmail::smtp_envelope(&format!("{user}@localhost"), &request).unwrap();
+    super::smtp::send_plain(HOST, 3025, &envelope, &crate::gmail::strip_bcc_header(&raw)).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    // GreenMail delivers SMTP mail for "x@localhost" to the login "x@localhost".
+    let inbox_text = |login: String| async move {
+        let mut r = session(&login).await;
+        let mailbox = r.select("INBOX").await.unwrap();
+        let fetches: Vec<_> = r.fetch("1:*", "BODY.PEEK[]").await.unwrap().try_collect().await.unwrap();
+        let texts: Vec<String> = fetches.iter().filter_map(|f| f.body()).map(|b| String::from_utf8_lossy(b).to_string()).collect();
+        let _ = r.logout().await;
+        (mailbox.exists, texts)
+    };
+    let (count, texts) = inbox_text(format!("{user}@localhost")).await;
+    assert_eq!(count, 1, "To recipient got the mail");
+    assert!(texts[0].contains("Subject: Per SMTP"));
+    assert!(!texts[0].to_ascii_lowercase().contains("bcc:"), "Bcc header leaked: {}", texts[0]);
+    let (count, texts) = inbox_text(format!("{other}@localhost")).await;
+    assert_eq!(count, 1, "Bcc recipient got the mail");
+    assert!(!texts[0].contains(&other), "Bcc recipient is not named in the mail");
+
+    let _ = s.logout().await;
+    let _ = admin.logout().await;
+    let _ = std::fs::remove_dir_all(dir);
+}
