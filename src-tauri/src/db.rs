@@ -446,6 +446,22 @@ impl Database {
         .map_err(|e| e.to_string())
     }
 
+    /// All labels any message of the conversation carries locally (for undoing a move).
+    pub fn thread_labels(&self, account_id: &str, thread_id: &str) -> Result<Vec<String>, String> {
+        let conn = self.reader()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT DISTINCT ml.label_id FROM messages m
+                 INNER JOIN message_labels ml ON ml.account_id = m.account_id AND ml.message_id = m.id
+                 WHERE m.account_id = ?1 AND m.thread_id = ?2",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![account_id, thread_id], |r| r.get::<_, String>(0))
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+    }
+
     pub fn message_exists(&self, account_id: &str, message_id: &str) -> Result<bool, String> {
         let conn = self.reader()?;
         conn.query_row(

@@ -15,7 +15,26 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::Mutex;
 
-pub const SCOPES: &str = "openid email profile https://www.googleapis.com/auth/gmail.modify https://www.googleapis.com/auth/calendar https://www.googleapis.com/auth/contacts";
+/// https://mail.google.com/ is what IMAP (XOAUTH2) requires: XCMail uses it only for IDLE,
+/// i.e. to be told about new mail instantly. Everything else goes through the Gmail API.
+pub const SCOPES: &str = "openid email profile https://www.googleapis.com/auth/gmail.modify https://mail.google.com/ https://www.googleapis.com/auth/calendar https://www.googleapis.com/auth/contacts";
+
+/// The app's own OAuth client, compiled in by build.rs when available.
+#[cfg(embedded_client)]
+const EMBEDDED_CLIENT: Option<&str> = Some(include_str!(concat!(env!("OUT_DIR"), "/google-client.embedded.json")));
+#[cfg(not(embedded_client))]
+const EMBEDDED_CLIENT: Option<&str> = None;
+
+/// Where the OAuth client used for sign-in comes from.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ClientSource {
+    /// Built into XCMail (also when an imported file is the same client).
+    Embedded,
+    /// The user's own client (google-client.json in the data folder).
+    Imported,
+    None,
+}
 
 pub struct GoogleAuth {
     http: Client,
@@ -45,7 +64,52 @@ impl GoogleAuth {
     }
 
     pub fn has_client_config(&self) -> bool {
-        self.paths.google_client_config.exists()
+        self.client_source() != ClientSource::None
+    }
+
+    pub fn has_embedded_client(&self) -> bool {
+        EMBEDDED_CLIENT.is_some()
+    }
+
+    pub fn client_source(&self) -> ClientSource {
+        let embedded_id = EMBEDDED_CLIENT.and_then(|j| parse_client_json(j.as_bytes()).ok()).map(|(id, _)| id);
+        if self.paths.google_client_config.exists() {
+            let imported_id = parse_client_config(&self.paths.google_client_config).ok().map(|(id, _)| id);
+            if imported_id.is_some() && imported_id == embedded_id {
+                return ClientSource::Embedded;
+            }
+            return ClientSource::Imported;
+        }
+        if embedded_id.is_some() {
+            ClientSource::Embedded
+        } else {
+            ClientSource::None
+        }
+    }
+
+    /// Back to the built-in client: removes the imported google-client.json. Accounts that
+    /// were connected through the imported client need to be connected again afterwards
+    /// (a refresh token only works with the client that issued it).
+    pub fn remove_imported_client(&self) -> Result<(), String> {
+        if EMBEDDED_CLIENT.is_none() {
+            return Err("Diese XCMail-Version hat keinen eingebauten Google-Zugang.".to_string());
+        }
+        if self.paths.google_client_config.exists() {
+            fs::remove_file(&self.paths.google_client_config).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    /// Client id and secret for sign-in and token refresh: an imported client wins (tokens
+    /// it issued only refresh with it), otherwise the built-in one.
+    fn client_credentials(&self) -> Result<(String, Option<String>), String> {
+        if self.paths.google_client_config.exists() {
+            return parse_client_config(&self.paths.google_client_config);
+        }
+        match EMBEDDED_CLIENT {
+            Some(json) => parse_client_json(json.as_bytes()),
+            None => Err("Kein Google-OAuth-Client eingerichtet: bitte in den Einstellungen eine google-client.json importieren.".to_string()),
+        }
     }
 
     pub fn client_config_path(&self) -> String {
@@ -61,8 +125,9 @@ impl GoogleAuth {
         Ok(())
     }
 
-    pub async fn connect_account(&self) -> Result<Account, String> {
-        let (client_id, client_secret) = parse_client_config(&self.paths.google_client_config)?;
+    /// `login_hint`: the email to preselect in Google's sign-in (reconnecting an account).
+    pub async fn connect_account(&self, login_hint: Option<&str>) -> Result<Account, String> {
+        let (client_id, client_secret) = self.client_credentials()?;
 
         let mut verifier_bytes = [0u8; 48];
         let mut state_bytes = [0u8; 32];
@@ -93,6 +158,9 @@ impl GoogleAuth {
             .append_pair("access_type", "offline")
             .append_pair("prompt", "select_account consent")
             .append_pair("include_granted_scopes", "true");
+        if let Some(hint) = login_hint.filter(|h| !h.is_empty()) {
+            auth_url.query_pairs_mut().append_pair("login_hint", hint);
+        }
 
         tauri_plugin_opener::open_url(auth_url.as_str(), None::<&str>)
             .map_err(|e| format!("Browser konnte nicht geöffnet werden: {e}"))?;
@@ -226,7 +294,7 @@ impl GoogleAuth {
             return Ok(stored.access_token);
         }
 
-        let (client_id, client_secret) = parse_client_config(&self.paths.google_client_config)?;
+        let (client_id, client_secret) = self.client_credentials()?;
         let mut form = HashMap::new();
         form.insert("client_id", client_id.as_str());
         form.insert("grant_type", "refresh_token");
@@ -346,7 +414,11 @@ fn parse_client_config(path: &std::path::Path) -> Result<(String, Option<String>
         ));
     }
     let bytes = fs::read(path).map_err(|e| e.to_string())?;
-    let json: Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    parse_client_json(&bytes)
+}
+
+fn parse_client_json(bytes: &[u8]) -> Result<(String, Option<String>), String> {
+    let json: Value = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
     let installed = json
         .get("installed")
         .ok_or_else(|| "google-client.json muss ein Google Desktop-App OAuth-Client ('installed') sein.".to_string())?;
@@ -359,4 +431,17 @@ fn parse_client_config(path: &std::path::Path) -> Result<(String, Option<String>
         .filter(|s| !s.is_empty())
         .map(|s| s.to_string());
     Ok((client_id, client_secret))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn embedded_client_parses_when_built_in() {
+        if let Some(json) = EMBEDDED_CLIENT {
+            let (id, _) = parse_client_json(json.as_bytes()).expect("embedded client JSON");
+            assert!(id.ends_with(".apps.googleusercontent.com"), "unexpected client id format");
+        }
+    }
 }

@@ -156,14 +156,28 @@ export interface UpsertContactRequest {
 }
 
 export interface AppSettings {
-  theme: "dark" | "light";
+  theme: "dark" | "light" | "system";
   minimizeToTray: boolean;
   syncIntervalSeconds: number;
   autoLoadRemoteImages: boolean;
+  /** Desktop notification for new mail in the inbox. */
+  notificationsEnabled: boolean;
+  /** Show subject and preview text in the notification (off: only the sender). */
+  notificationPreview: boolean;
+}
+
+/** Instant delivery (IMAP IDLE) per account. */
+export interface IdleStatus {
+  accountId: string;
+  state: "connecting" | "live" | "needsScope" | "error";
+  message: string | null;
 }
 
 export interface ConfigStatus {
   hasClientConfig: boolean;
+  /** "embedded": XCMail's built-in Google client; "imported": the user's own google-client.json. */
+  clientSource: "embedded" | "imported" | "none";
+  hasEmbeddedClient: boolean;
   clientConfigPath: string;
   dataDir: string;
 }
@@ -194,7 +208,12 @@ export const api = {
   getConfigStatus: () => invoke<ConfigStatus>("get_config_status"),
   importClientConfig: (path: string) => invoke<void>("import_client_config", { path }),
   listAccounts: () => invoke<Account[]>("list_accounts"),
-  connectGoogleAccount: () => invoke<Account>("connect_google_account"),
+  /** loginHint preselects the account in Google's sign-in (reconnecting). */
+  connectGoogleAccount: (loginHint?: string) => invoke<Account>("connect_google_account", { loginHint: loginHint ?? null }),
+  removeImportedClientConfig: () => invoke<void>("remove_imported_client_config"),
+  getThreadLabels: (accountId: string, threadId: string) =>
+    invoke<string[]>("get_thread_labels", { accountId, threadId }),
+  getIdleStatus: () => invoke<IdleStatus[]>("get_idle_status"),
   disconnectGoogleAccount: (accountId: string) => invoke<void>("disconnect_google_account", { accountId }),
   getFolderCounts: (accountId: string | null) => invoke<FolderCounts>("get_folder_counts", { accountId }),
   listThreads: (accountId: string | null, folder: string, searchQuery?: string | null, limit = 100) =>

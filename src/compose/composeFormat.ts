@@ -6,6 +6,7 @@ import { markedHighlight } from "marked-highlight";
 import markedFootnote from "marked-footnote";
 import hljs from "highlight.js/lib/common";
 import TurndownService from "turndown";
+import { getPref } from "../prefs";
 
 export type ComposeFormat = "rich" | "markdown" | "html";
 
@@ -17,8 +18,10 @@ export const COMPOSE_FORMAT_LABELS: Record<ComposeFormat, string> = {
 
 const FORMAT_KEY = "xcmail.composeFormat.v1";
 
-/** The format new messages start in: the one used last. */
+/** The format new messages start in: the one chosen in the settings, else the one used last. */
 export function getDefaultComposeFormat(): ComposeFormat {
+  const fixed = getPref("composeFormat");
+  if (fixed !== "last") return fixed;
   try {
     const v = localStorage.getItem(FORMAT_KEY);
     if (v === "rich" || v === "markdown" || v === "html") return v;

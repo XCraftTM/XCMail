@@ -115,6 +115,8 @@ export interface ComposeDraftTab {
   source?: string;
   /** Images embedded in the text (referenced as cid:<id> in Markdown/HTML source). */
   inlineImages?: InlineImage[];
+  /** Body as the draft started (signature, quote): unchanged, it doesn't count as edited. */
+  baseline?: { bodyText: string; source: string };
 }
 
 type SourceView = "edit" | "preview" | "split";
@@ -122,6 +124,24 @@ type SourceView = "edit" | "preview" | "split";
 // Dark or white writing surface; remembered across drafts. Without a stored choice it
 // follows the app theme.
 const SURFACE_KEY = "xcmail.composeSurface.v1";
+
+export type ComposeSurfacePref = "auto" | "dark" | "light";
+
+/** The writing surface new drafts start with (Einstellungen → Verfassen). */
+export function getComposeSurfacePref(): ComposeSurfacePref {
+  try {
+    const v = localStorage.getItem(SURFACE_KEY);
+    if (v === "dark" || v === "light") return v;
+  } catch {}
+  return "auto";
+}
+
+export function setComposeSurfacePref(pref: ComposeSurfacePref): void {
+  try {
+    if (pref === "auto") localStorage.removeItem(SURFACE_KEY);
+    else localStorage.setItem(SURFACE_KEY, pref);
+  } catch {}
+}
 
 function loadSurfaceDark(appTheme: "dark" | "light"): boolean {
   try {

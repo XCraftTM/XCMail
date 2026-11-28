@@ -192,11 +192,21 @@ pub struct UpsertContactRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
-    pub theme: String, // "dark" | "light"
+    pub theme: String, // "dark" | "light" | "system"
     pub minimize_to_tray: bool,
     pub sync_interval_seconds: u64,
     #[serde(default)]
     pub auto_load_remote_images: bool,
+    /// Desktop notification for new inbox mail.
+    #[serde(default = "default_true")]
+    pub notifications_enabled: bool,
+    /// Subject and snippet in the notification; off shows only the sender.
+    #[serde(default = "default_true")]
+    pub notification_preview: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for AppSettings {
@@ -206,6 +216,8 @@ impl Default for AppSettings {
             minimize_to_tray: true,
             sync_interval_seconds: 30,
             auto_load_remote_images: false,
+            notifications_enabled: true,
+            notification_preview: true,
         }
     }
 }

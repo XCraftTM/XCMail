@@ -1296,3 +1296,103 @@ body,
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+
+/* ---------- Settings ---------- */
+.xc-settings {
+  flex: 1;
+  display: flex;
+  min-width: 0;
+  min-height: 0;
+}
+.xc-settings-nav {
+  width: 232px;
+  flex-shrink: 0;
+  padding: 20px 8px 20px 12px;
+  border-right: 1px solid var(--colorNeutralStroke2);
+  overflow-y: auto;
+}
+.xc-settings-title {
+  padding: 0 10px 12px;
+}
+.xc-settings-content {
+  flex: 1;
+  min-width: 0;
+  overflow-y: auto;
+  padding: 24px 28px 40px;
+}
+.xc-settings-inner {
+  max-width: 780px;
+}
+.xc-setting-group {
+  margin-bottom: 24px;
+}
+.xc-setting-group-title {
+  margin-bottom: 8px;
+}
+.xc-setting-tiles {
+  display: flex;
+  flex-direction: column;
+  /* The 1px gaps show the border colour: thin dividers between the rows. */
+  gap: 1px;
+  border: 1px solid var(--colorNeutralStroke2);
+  background: var(--colorNeutralStroke2);
+  border-radius: 8px;
+  overflow: hidden;
+}
+.xc-setting-row {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  padding: 14px 16px;
+  min-height: 64px;
+  box-sizing: border-box;
+  background: var(--colorNeutralBackground2);
+}
+.xc-setting-row.stacked {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 10px;
+}
+.xc-setting-text {
+  flex: 1;
+  min-width: 0;
+}
+.xc-setting-desc {
+  color: var(--colorNeutralForeground3);
+  margin-top: 2px;
+}
+.xc-setting-control {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+}
+.xc-setting-row.stacked .xc-setting-control {
+  flex-shrink: 1;
+}
+.xc-setting-control select {
+  min-width: 200px;
+}
+/* Narrow window: navigation becomes a top strip, controls go under their text. */
+@media (max-width: 760px) {
+  .xc-settings {
+    flex-direction: column;
+  }
+  .xc-settings-nav {
+    width: auto;
+    border-right: none;
+    border-bottom: 1px solid var(--colorNeutralStroke2);
+    padding: 12px 8px 4px;
+    overflow-x: auto;
+    overflow-y: hidden;
+  }
+  .xc-settings-nav [role="tablist"] {
+    flex-direction: row;
+  }
+  .xc-settings-title {
+    display: none;
+  }
+  .xc-setting-row {
+    flex-wrap: wrap;
+  }
+}

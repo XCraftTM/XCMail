@@ -43,6 +43,7 @@ import {
 } from "./compose/composeFormat";
 import { AppToaster, errorText, useNotify } from "./components/Notifications";
 import { applyAutostartDefault } from "./autostart";
+import { getSignature } from "./prefs";
 import { CalendarView } from "./views/CalendarView";
 import { ContactsView } from "./views/ContactsView";
 import { MailView } from "./views/MailView";
@@ -58,14 +59,17 @@ function splitAddresses(raw?: string | null): string[] {
     .filter(Boolean);
 }
 
+const normalizeBody = (s: string) => s.replace(/\s+/g, " ").trim();
+
 function isDraftDirty(tab: ComposeDraftTab): boolean {
+  const base = tab.baseline ?? { bodyText: "", source: "" };
   return (
     tab.to.length > 0 ||
     tab.cc.length > 0 ||
     tab.bcc.length > 0 ||
     tab.subject.trim().length > 0 ||
-    tab.bodyText.trim().length > 0 ||
-    (tab.source ?? "").trim().length > 0 ||
+    normalizeBody(tab.bodyText) !== normalizeBody(base.bodyText) ||
+    normalizeBody(tab.source ?? "") !== normalizeBody(base.source) ||
     (tab.inlineImages ?? []).length > 0 ||
     tab.attachments.length > 0
   );
@@ -80,13 +84,48 @@ function escapeHtml(text: string): string {
  * text ("\n\n--- Ursprüngliche Nachricht ... ---\n<text>"): in Markdown the original is quoted
  * with ">", in HTML it becomes a <blockquote>.
  */
-function initialSource(format: ComposeFormat, text: string): string {
-  if (!text.trim()) return "";
-  if (format === "markdown") return `\n\n${quoteAsMarkdown(text.trim())}\n`;
+function initialSource(format: ComposeFormat, text: string, signature: string): string {
+  const sig = signature.trim();
+  const sigLines = sig ? sig.split(/\r?\n/) : [];
+  if (format === "markdown") {
+    // Two trailing spaces = line break; the blank line before "-- " keeps it from becoming a heading.
+    const sigBlock = sig ? `\n\n-- ${"  \n"}${sigLines.join("  \n")}\n` : "";
+    const quote = text.trim() ? `\n\n${quoteAsMarkdown(text.trim())}\n` : "";
+    return sigBlock || quote ? `${sigBlock}${quote}` : "";
+  }
   if (format === "html") {
-    return `<p><br></p>\n<blockquote style="margin:0;padding-left:12px;border-left:3px solid #d1d9e0;color:#59636e;">\n${escapeHtml(text.trim()).replace(/\n/g, "<br>\n")}\n</blockquote>\n`;
+    const sigBlock = sig ? `<p><br></p>\n<p>-- <br>\n${sigLines.map(escapeHtml).join("<br>\n")}</p>\n` : "";
+    const quote = text.trim()
+      ? `<p><br></p>\n<blockquote style="margin:0;padding-left:12px;border-left:3px solid #d1d9e0;color:#59636e;">\n${escapeHtml(text.trim()).replace(/\n/g, "<br>\n")}\n</blockquote>\n`
+      : "";
+    return `${sigBlock}${quote}`;
   }
   return "";
+}
+
+/** Rich-text start content: the signature goes above the quoted original ("\n\n--- ..."). */
+function withSignature(bodyText: string, bodyHtml: string, signature: string): { text: string; html: string } {
+  const sig = signature.trim();
+  if (!sig) return { text: bodyText, html: bodyHtml };
+  return {
+    text: `\n\n-- \n${sig}${bodyText}`,
+    html: bodyHtml
+      ? `<div><br></div><div>-- <br>${sig.split(/\r?\n/).map(escapeHtml).join("<br>")}</div>${bodyHtml}`
+      : "",
+  };
+}
+
+/** "system" follows Windows' light/dark app mode (and switches live when it changes). */
+function useResolvedTheme(theme: AppSettings["theme"]): "dark" | "light" {
+  const [systemDark, setSystemDark] = useState(() => window.matchMedia("(prefers-color-scheme: dark)").matches);
+  useEffect(() => {
+    const mq = window.matchMedia("(prefers-color-scheme: dark)");
+    const onChange = () => setSystemDark(mq.matches);
+    mq.addEventListener("change", onChange);
+    return () => mq.removeEventListener("change", onChange);
+  }, []);
+  if (theme === "system") return systemDark ? "dark" : "light";
+  return theme;
 }
 
 export function App() {
@@ -95,7 +134,10 @@ export function App() {
     minimizeToTray: true,
     syncIntervalSeconds: 30,
     autoLoadRemoteImages: false,
+    notificationsEnabled: true,
+    notificationPreview: true,
   });
+  const resolvedTheme = useResolvedTheme(settings.theme);
   const [accounts, setAccounts] = useState<Account[]>([]);
   const [activeAccount, setActiveAccount] = useState<Account | null>(null);
   const [section, setSection] = useState<Section>("mail");
@@ -224,9 +266,13 @@ export function App() {
     }
     const id = `compose-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     const format = getDefaultComposeFormat();
+    const signature = getSignature(accId);
+    const rich = withSignature(template?.bodyText ?? "", template?.bodyHtml ?? "", signature);
+    const source = initialSource(format, template?.bodyText ?? "", signature);
     const newTab: ComposeDraftTab = {
       format,
-      source: initialSource(format, template?.bodyText ?? ""),
+      source,
+      baseline: { bodyText: rich.text, source },
       inlineImages: [],
       id,
       accountId: accId,
@@ -234,8 +280,8 @@ export function App() {
       cc: splitAddresses(template?.cc),
       bcc: splitAddresses(template?.bcc),
       subject: template?.subject ?? "",
-      bodyText: template?.bodyText ?? "",
-      bodyHtml: template?.bodyHtml ?? "",
+      bodyText: rich.text,
+      bodyHtml: rich.html,
       attachments: template?.attachmentPaths ?? [],
       inReplyTo: template?.inReplyTo ?? null,
       references: template?.references ?? null,
@@ -378,7 +424,7 @@ export function App() {
   };
 
   return (
-    <FluentProvider theme={settings.theme === "light" ? webLightTheme : webDarkTheme}>
+    <FluentProvider theme={resolvedTheme === "light" ? webLightTheme : webDarkTheme}>
       <div
         className="app-shell"
         onContextMenu={(e) => {
@@ -523,7 +569,7 @@ export function App() {
               accounts={accounts}
               activeAccount={activeAccount}
               onSelectAccount={(acc) => setActiveAccount(acc)}
-              appTheme={settings.theme}
+              appTheme={resolvedTheme}
               autoLoadRemoteImages={settings.autoLoadRemoteImages}
               sidebarOpen={mailSidebarOpen}
               onToggleSidebar={() => setMailSidebarOpen((v) => !v)}

@@ -4,6 +4,7 @@ pub mod db;
 pub mod dpapi;
 pub mod gmail;
 pub mod html_sanitize;
+pub mod imap_idle;
 pub mod img_bg;
 pub mod inline_images;
 pub mod models;
@@ -41,6 +42,8 @@ pub struct AppState {
     pub sync_lock: Arc<tokio::sync::Mutex<()>>,
     /// When calendar + contacts were last synced, per account (see SECONDARY_SYNC_INTERVAL).
     pub last_secondary_sync: std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
+    /// IMAP IDLE watchers (instant delivery) and their status per account.
+    pub idle: Arc<imap_idle::IdleHub>,
 }
 
 /// Runs blocking database work on Tokio's blocking pool, so neither the main thread
@@ -74,9 +77,16 @@ impl AppState {
 fn get_config_status(state: State<'_, AppState>) -> serde_json::Value {
     serde_json::json!({
         "hasClientConfig": state.auth.has_client_config(),
+        "clientSource": state.auth.client_source(),
+        "hasEmbeddedClient": state.auth.has_embedded_client(),
         "clientConfigPath": state.auth.client_config_path(),
         "dataDir": state.paths.root.to_string_lossy().to_string()
     })
+}
+
+#[tauri::command]
+fn remove_imported_client_config(state: State<'_, AppState>) -> Result<(), String> {
+    state.auth.remove_imported_client()
 }
 
 #[tauri::command]
@@ -90,16 +100,27 @@ async fn list_accounts(state: State<'_, AppState>) -> Result<Vec<Account>, Strin
 }
 
 #[tauri::command]
-async fn connect_google_account(state: State<'_, AppState>) -> Result<Account, String> {
-    state.auth.connect_account().await
+async fn connect_google_account(state: State<'_, AppState>, login_hint: Option<String>) -> Result<Account, String> {
+    let account = state.auth.connect_account(login_hint.as_deref()).await?;
+    // Start (or restart) instant delivery for this account right away.
+    state.idle.kick();
+    Ok(account)
+}
+
+/// Instant-delivery (IMAP IDLE) state of each account, for the settings page.
+#[tauri::command]
+fn get_idle_status(state: State<'_, AppState>) -> Vec<imap_idle::IdleStatus> {
+    state.idle.statuses()
 }
 
 #[tauri::command]
 async fn disconnect_google_account(state: State<'_, AppState>, account_id: String) -> Result<(), String> {
     let auth = state.auth.clone();
-    tauri::async_runtime::spawn_blocking(move || auth.disconnect_account(&account_id))
+    let result = tauri::async_runtime::spawn_blocking(move || auth.disconnect_account(&account_id))
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+    state.idle.kick();
+    result
 }
 
 #[tauri::command]
@@ -369,6 +390,12 @@ async fn modify_thread_labels(
         db.apply_label_delta(&account_id, Some(&thread_id), None, &add_labels, &remove_labels)
     })
     .await
+}
+
+/// The conversation's current labels (local), so a move can be undone exactly.
+#[tauri::command]
+async fn get_thread_labels(state: State<'_, AppState>, account_id: String, thread_id: String) -> Result<Vec<String>, String> {
+    db_call(&state.db, move |db| db.thread_labels(&account_id, &thread_id)).await
 }
 
 #[tauri::command]
@@ -1039,19 +1066,22 @@ async fn sync_single_account(
         }
     }
 
-    if new_inbox_count > 0 {
+    let notify_settings = state.load_settings();
+    if new_inbox_count > 0 && notify_settings.notifications_enabled {
         if let Some(msg) = latest_new {
             let title = if new_inbox_count == 1 {
                 msg.from_name
             } else {
                 format!("{} (+{} weitere)", msg.from_name, new_inbox_count - 1)
             };
-            let _ = app
-                .notification()
-                .builder()
-                .title(title)
-                .body(format!("{} — {}", msg.subject, msg.snippet))
-                .show();
+            let body = if notify_settings.notification_preview {
+                format!("{} — {}", msg.subject, msg.snippet)
+            } else if new_inbox_count == 1 {
+                "Neue E-Mail".to_string()
+            } else {
+                format!("{new_inbox_count} neue E-Mails")
+            };
+            let _ = app.notification().builder().title(title).body(body).show();
         }
     }
 
@@ -1163,6 +1193,7 @@ pub fn run() {
         image_http,
         sync_lock: Arc::new(tokio::sync::Mutex::new(())),
         last_secondary_sync: std::sync::Mutex::new(std::collections::HashMap::new()),
+        idle: Arc::new(imap_idle::IdleHub::default()),
     };
 
     tauri::Builder::default()
@@ -1242,7 +1273,35 @@ pub fn run() {
                 })
                 .build(app)?;
 
-            // Background sync loop
+            // Instant delivery: IMAP IDLE reports inbox changes; each report runs the normal
+            // API sync for that account (a burst of reports becomes one sync).
+            let (changed_tx, mut changed_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+            {
+                let st = app.state::<AppState>();
+                imap_idle::spawn_supervisor(st.db.clone(), st.auth.clone(), st.idle.clone(), changed_tx);
+            }
+            let idle_handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                while let Some(first) = changed_rx.recv().await {
+                    let mut ids = std::collections::HashSet::from([first]);
+                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                    while let Ok(id) = changed_rx.try_recv() {
+                        ids.insert(id);
+                    }
+                    let st = idle_handle.state::<AppState>();
+                    let Ok(accounts) = db_call(&st.db, |db| db.list_accounts()).await else { continue };
+                    let _guard = st.sync_lock.lock().await;
+                    let mut results = Vec::new();
+                    for acc in accounts.iter().filter(|a| ids.contains(&a.id)) {
+                        results.push(sync_single_account(&idle_handle, &st, acc, false).await);
+                    }
+                    if !results.is_empty() {
+                        let _ = idle_handle.emit("sync-completed", &results);
+                    }
+                }
+            });
+
+            // Background sync loop (polling: the safety net next to IDLE)
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 loop {
@@ -1282,6 +1341,9 @@ pub fn run() {
             list_accounts,
             connect_google_account,
             disconnect_google_account,
+            get_idle_status,
+            get_thread_labels,
+            remove_imported_client_config,
             get_folder_counts,
             list_threads,
             search_gmail_remote,

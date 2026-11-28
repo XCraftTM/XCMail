@@ -90,6 +90,7 @@ import {
 } from "../api/tauri";
 import { ToolbarButton, useFitLevel } from "../components/ToolbarButton";
 import { errorText, useNotify } from "../components/Notifications";
+import { getPref, MARK_READ_DELAY_MS, usePref } from "../prefs";
 
 /** Email addresses in a raw header value like `"Doe, J." <j@x.de>, k@y.de`. */
 function extractAddresses(raw: string): string[] {
@@ -114,6 +115,8 @@ const THREAD_PAGE_SIZE = 100;
 
 /** Folders that only show mail with the INBOX label (archiving removes a thread from them). */
 const INBOX_FOLDERS = new Set(["ALL_INBOXES", "PRIMARY", "CATEGORY_PROMOTIONS", "CATEGORY_SOCIAL", "CATEGORY_UPDATES"]);
+/** Inbox tabs a conversation can be moved between (drag onto a folder, "Verschieben nach"). */
+const CATEGORY_FOLDERS = new Set(["PRIMARY", "CATEGORY_PROMOTIONS", "CATEGORY_SOCIAL", "CATEGORY_UPDATES"]);
 
 const SHORTCUTS: [string, string][] = [
   ["J / ↓", "Nächste E-Mail"],
@@ -761,7 +764,8 @@ export function MailView({
   const notify = useNotify();
   const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
   const [showMiddleMessages, setShowMiddleMessages] = useState(false);
-  const [darkCanvas, setDarkCanvas] = useState(appTheme === "dark");
+  const mailCanvas = usePref("mailCanvas");
+  const [darkCanvas, setDarkCanvas] = useState(appTheme === "dark" && mailCanvas === "auto");
   const [dragOverFolderKey, setDragOverFolderKey] = useState<string | null>(null);
   // Row currently hovered while reordering, and on which side the dragged folder would land.
   const [reorderOver, setReorderOver] = useState<{ key: string; position: DropPosition } | null>(null);
@@ -899,25 +903,66 @@ export function MailView({
   const moveToCategory = async (accountId: string, threadId: string, targetFolderId: string) => {
     const targetCategory = targetFolderId === "PRIMARY" ? "CATEGORY_PERSONAL" : targetFolderId;
     if (!ALL_CATEGORIES.includes(targetCategory)) return;
-    const removeLabels = ALL_CATEGORIES.filter((c) => c !== targetCategory);
-    const addLabels = ["INBOX", targetCategory];
+    const target = folderLabelOf(targetFolderId);
+
+    // The labels before the move: the undo puts back exactly these.
+    let before: string[];
     try {
-      await api.modifyThreadLabels(accountId, threadId, addLabels, removeLabels);
-    } catch (e) {
-      notify({ intent: "error", title: "Verschieben fehlgeschlagen", body: errorText(e) });
+      before = await api.getThreadLabels(accountId, threadId);
+    } catch {
+      before = [];
+    }
+    const otherTabs = ["CATEGORY_PROMOTIONS", "CATEGORY_SOCIAL", "CATEGORY_UPDATES"].filter((c) => c !== targetCategory);
+    const alreadyThere =
+      before.includes("INBOX") &&
+      !otherTabs.some((c) => before.includes(c)) &&
+      (targetCategory === "CATEGORY_PERSONAL" || before.includes(targetCategory));
+    if (alreadyThere) {
+      notify({ intent: "info", title: `Schon in „${target}“`, body: subjectOf(accountId, threadId) });
       return;
     }
-    if (selectedThread?.threadId === threadId && folder !== targetFolderId && folder !== "ALL_INBOXES" && folder !== "ALL") {
-      setSelectedThread(neighbourOf(accountId, threadId));
+
+    // Out of the trash or spam too, so the conversation really ends up in that tab.
+    const removeLabels = [
+      ...ALL_CATEGORIES.filter((c) => c !== targetCategory),
+      ...["TRASH", "SPAM"].filter((l) => before.includes(l)),
+    ];
+    const addLabels = ["INBOX", targetCategory];
+    // Undo: re-add what the move removed, remove what it added that wasn't there before.
+    const undoAdd = removeLabels.filter((l) => before.includes(l));
+    const undoRemove = addLabels.filter((l) => !before.includes(l));
+    const from = sourceFolderLabel(before);
+
+    await removeThreadWithUndo(accountId, threadId, {
+      // It leaves the list when an inbox tab other than the target is shown.
+      removesFromList: (CATEGORY_FOLDERS.has(folder) || folder === "TRASH" || folder === "SPAM") && folder !== targetFolderId,
+      run: () => api.modifyThreadLabels(accountId, threadId, addLabels, removeLabels),
+      undo: () => api.modifyThreadLabels(accountId, threadId, undoAdd, undoRemove),
+      doneTitle: from ? `Von „${from}“ nach „${target}“ verschoben` : `Nach „${target}“ verschoben`,
+      errorTitle: "Verschieben fehlgeschlagen",
+    });
+  };
+
+  /** Short description of a conversation for toasts: its subject. */
+  const subjectOf = (accountId: string, threadId: string): string | undefined => {
+    const t = threads.find((x) => x.accountId === accountId && x.threadId === threadId);
+    if (!t) return undefined;
+    const subject = t.subject.trim() || "(Kein Betreff)";
+    return subject.length > 80 ? `${subject.slice(0, 79)}…` : subject;
+  };
+
+  /** Which inbox tab a conversation with these labels is in (empty when not in the inbox). */
+  const sourceFolderLabel = (labels: string[]): string => {
+    if (!labels.includes("INBOX")) return labels.includes("TRASH") ? folderLabelOf("TRASH") : "";
+    for (const c of ["CATEGORY_PROMOTIONS", "CATEGORY_SOCIAL", "CATEGORY_UPDATES"]) {
+      if (labels.includes(c)) return folderLabelOf(c);
     }
-    notify({ intent: "success", title: `Nach „${folderLabelOf(targetFolderId)}“ verschoben` });
-    await loadData();
-    onAccountsUpdated();
+    return folderLabelOf("PRIMARY");
   };
 
   useEffect(() => {
-    setDarkCanvas(appTheme === "dark");
-  }, [appTheme]);
+    setDarkCanvas(appTheme === "dark" && mailCanvas === "auto");
+  }, [appTheme, mailCanvas]);
 
   // Typing in the search box shouldn't run a query per keystroke; clearing it applies at once.
   const [debouncedSearch, setDebouncedSearch] = useState(searchQuery);
@@ -1016,6 +1061,7 @@ export function MailView({
     }
     setMessagesLoading(true);
     let cancelled = false;
+    let markReadTimer: number | undefined;
     (async () => {
       let msgs: MailMessage[];
       try {
@@ -1034,16 +1080,24 @@ export function MailView({
       setExpandedIds(latest ? { [latest.id]: true } : {});
       setShowMiddleMessages(false);
 
-      if (msgs.some((m) => m.isUnread)) {
-        await api
-          .modifyThreadLabels(selectedThread.accountId, selectedThread.threadId, [], ["UNREAD"])
-          .catch(() => {});
-        loadData();
-        onAccountsUpdated();
+      // Einstellungen → Lesen: right away, after the conversation stayed open a moment, or
+      // only by hand (U / toolbar).
+      const markRead = getPref("markRead");
+      if (msgs.some((m) => m.isUnread) && markRead !== "manual") {
+        const { accountId, threadId } = selectedThread;
+        const apply = async () => {
+          if (cancelled) return;
+          await api.modifyThreadLabels(accountId, threadId, [], ["UNREAD"]).catch(() => {});
+          loadData();
+          onAccountsUpdated();
+        };
+        if (markRead === "delay") markReadTimer = window.setTimeout(apply, MARK_READ_DELAY_MS);
+        else await apply();
       }
     })();
     return () => {
       cancelled = true;
+      if (markReadTimer !== undefined) window.clearTimeout(markReadTimer);
     };
   }, [selectedThread?.threadId, selectedThread?.accountId, messagesReload]);
 
@@ -1134,6 +1188,8 @@ export function MailView({
       }
       setThreads((prev) => prev.filter((x) => !(x.accountId === accountId && x.threadId === threadId)));
     }
+    // Read before the row leaves the list.
+    const subject = subjectOf(accountId, threadId);
     try {
       await options.run();
     } catch (e) {
@@ -1144,11 +1200,13 @@ export function MailView({
     notify({
       intent: "success",
       title: options.doneTitle,
+      body: subject,
       action: {
         label: "Rückgängig",
         onClick: async () => {
           try {
             await options.undo();
+            notify({ intent: "info", title: "Rückgängig gemacht", body: subject });
           } catch (e) {
             notify({ intent: "error", title: "Rückgängig fehlgeschlagen", body: errorText(e) });
           }
