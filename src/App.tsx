@@ -438,26 +438,13 @@ export function App() {
     return () => window.removeEventListener("keydown", onKeyDown, true);
   }, [section, activeRightTabId, composeTabs, syncing, accounts, activeAccount]);
 
-  const handleAddAccountFromSwitcher = async () => {
-    const cfg = await api.getConfigStatus();
-    if (!cfg.hasClientConfig) {
-      setSection("settings");
-      return;
-    }
-    setSyncing(true);
-    try {
-      const acc = await api.connectGoogleAccount();
-      await loadAccounts();
-      setActiveAccount(acc);
-      // Accounts and views are refreshed by the "sync-completed" listener.
-      await api.syncAllAccounts();
-      setSection("mail");
-    } catch (e) {
-      notify({ intent: "error", title: "Konto konnte nicht verbunden werden", body: errorText(e) });
-    } finally {
-      setSyncing(false);
-    }
+  // "Konto hinzufügen" in the account switcher opens the dialog in Einstellungen → Konten.
+  const [addAccountRequest, setAddAccountRequest] = useState(0);
+  const handleAddAccountFromSwitcher = () => {
+    setSection("settings");
+    setAddAccountRequest((n) => n + 1);
   };
+
 
   return (
     <FluentProvider theme={resolvedTheme === "light" ? webLightTheme : webDarkTheme}>
@@ -681,6 +668,7 @@ export function App() {
             <SettingsView
               accounts={accounts}
               settings={settings}
+              addAccountRequest={addAccountRequest}
               onSettingsChanged={setSettings}
               onAccountsChanged={() => {
                 loadAccounts();

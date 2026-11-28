@@ -168,6 +168,49 @@ export interface AppSettings {
   notificationPreview: boolean;
 }
 
+/** Server of a plain mail account. "tls": encrypted from the start (993/465); "startTls": upgraded (143/587). */
+export interface ServerConfig {
+  host: string;
+  port: number;
+  security: "tls" | "startTls";
+}
+
+export interface FolderRoles {
+  sent: string | null;
+  drafts: string | null;
+  trash: string | null;
+  spam: string | null;
+  archive: string | null;
+}
+
+/** Stored settings of a plain mail account (the password is never returned). */
+export interface ImapAccountConfig {
+  accountId: string;
+  username: string;
+  imap: ServerConfig;
+  smtp: ServerConfig;
+  provider: string | null;
+  folders: FolderRoles;
+  serverSavesSent: boolean;
+}
+
+export interface ImapAccountRequest {
+  email: string;
+  displayName: string;
+  username: string;
+  password: string;
+  imap: ServerConfig;
+  smtp: ServerConfig;
+  provider: string | null;
+  serverSavesSent: boolean;
+}
+
+export interface ImapTestResult {
+  imapError: string | null;
+  smtpError: string | null;
+  folders: FolderRoles;
+}
+
 /** Instant delivery (IMAP IDLE) per account. */
 export interface IdleStatus {
   accountId: string;
@@ -215,6 +258,10 @@ export const api = {
   removeImportedClientConfig: () => invoke<void>("remove_imported_client_config"),
   getThreadLabels: (accountId: string, threadId: string) =>
     invoke<string[]>("get_thread_labels", { accountId, threadId }),
+  testImapAccount: (request: ImapAccountRequest) => invoke<ImapTestResult>("test_imap_account", { request }),
+  addImapAccount: (request: ImapAccountRequest) => invoke<Account>("add_imap_account", { request }),
+  getImapAccountSettings: (accountId: string) =>
+    invoke<ImapAccountConfig | null>("get_imap_account_settings", { accountId }),
   getIdleStatus: () => invoke<IdleStatus[]>("get_idle_status"),
   disconnectGoogleAccount: (accountId: string) => invoke<void>("disconnect_google_account", { accountId }),
   getFolderCounts: (accountId: string | null) => invoke<FolderCounts>("get_folder_counts", { accountId }),

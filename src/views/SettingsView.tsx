@@ -35,6 +35,7 @@ import { setSenderLogosEnabled, useSenderLogosEnabled } from "../components/Send
 import { errorText, useNotify } from "../components/Notifications";
 import { getComposeSurfacePref, setComposeSurfacePref, type ComposeSurfacePref } from "../components/ComposePane";
 import { getAutostartEnabled, setAutostartEnabled } from "../autostart";
+import { AddAccountDialog } from "../components/AddAccountDialog";
 import { checkForUpdate, installUpdate, type Update } from "../updater";
 import {
   type ComposeFormatPref,
@@ -49,6 +50,8 @@ import {
 interface Props {
   accounts: Account[];
   settings: AppSettings;
+  /** Incremented to open "Konto hinzufügen" (e.g. from the account switcher). */
+  addAccountRequest?: number;
   onSettingsChanged: (next: AppSettings) => void;
   onAccountsChanged: () => void;
 }
@@ -118,8 +121,13 @@ function SettingGroup({ title, children }: { title?: string; children: ReactNode
   );
 }
 
-export function SettingsView({ accounts, settings, onSettingsChanged, onAccountsChanged }: Props) {
-  const [section, setSection] = useState<SectionId>(accounts.length === 0 ? "accounts" : "general");
+export function SettingsView({ accounts, settings, addAccountRequest = 0, onSettingsChanged, onAccountsChanged }: Props) {
+  const [section, setSection] = useState<SectionId>(
+    accounts.length === 0 || addAccountRequest > 0 ? "accounts" : "general"
+  );
+  useEffect(() => {
+    if (addAccountRequest > 0) setSection("accounts");
+  }, [addAccountRequest]);
   const notify = useNotify();
   const [settingsError, setSettingsError] = useState("");
 
@@ -173,7 +181,9 @@ export function SettingsView({ accounts, settings, onSettingsChanged, onAccounts
             </MessageBar>
           )}
 
-          {section === "accounts" && <AccountsSection accounts={accounts} onAccountsChanged={onAccountsChanged} />}
+          {section === "accounts" && (
+            <AccountsSection accounts={accounts} addAccountRequest={addAccountRequest} onAccountsChanged={onAccountsChanged} />
+          )}
           {section === "general" && <GeneralSection settings={settings} updateSettings={updateSettings} notify={notify} />}
           {section === "appearance" && <AppearanceSection settings={settings} updateSettings={updateSettings} />}
           {section === "compose" && <ComposeSection accounts={accounts} />}
@@ -193,7 +203,23 @@ type Notify = ReturnType<typeof useNotify>;
 // ---------------------------------------------------------------------------------------
 // Konten
 
-function AccountsSection({ accounts, onAccountsChanged }: { accounts: Account[]; onAccountsChanged: () => void }) {
+function AccountsSection({
+  accounts,
+  addAccountRequest,
+  onAccountsChanged,
+}: {
+  accounts: Account[];
+  addAccountRequest: number;
+  onAccountsChanged: () => void;
+}) {
+  const [addOpen, setAddOpen] = useState(addAccountRequest > 0);
+  const [editAccount, setEditAccount] = useState<Account | null>(null);
+  useEffect(() => {
+    if (addAccountRequest > 0) {
+      setEditAccount(null);
+      setAddOpen(true);
+    }
+  }, [addAccountRequest]);
   const [config, setConfig] = useState<ConfigStatus | null>(null);
   const [configError, setConfigError] = useState("");
   const [connecting, setConnecting] = useState(false);
@@ -297,7 +323,7 @@ function AccountsSection({ accounts, onAccountsChanged }: { accounts: Account[];
 
   const disconnect = async (accountId: string, email: string) => {
     const confirmed = await ask(
-      `Möchtest du das Konto ${email} wirklich trennen? Die lokal gespeicherten E-Mails und weiteren Daten dieses Kontos werden von diesem Computer entfernt. In deinem Google-Konto bleibt alles erhalten, und du kannst das Konto später jederzeit wieder verbinden.`,
+      `Möchtest du das Konto ${email} wirklich trennen? Die lokal gespeicherten E-Mails und weiteren Daten dieses Kontos werden von diesem Computer entfernt. Auf dem Server deines Anbieters bleibt alles erhalten, und du kannst das Konto später jederzeit wieder verbinden.`,
       { title: "Konto trennen", kind: "warning", okLabel: "Trennen", cancelLabel: "Abbrechen" }
     );
     if (!confirmed) return;
@@ -313,17 +339,35 @@ function AccountsSection({ accounts, onAccountsChanged }: { accounts: Account[];
     }
   };
 
+  const imapAdded = async (acc: Account) => {
+    showInfo(`Verbunden mit ${acc.email}. Synchronisiere…`);
+    onAccountsChanged();
+    try {
+      await api.syncAllAccounts();
+      onAccountsChanged();
+      showInfo(`${acc.email} ist eingerichtet.`);
+    } catch (e) {
+      showError(`${acc.email} ist verbunden, aber die Synchronisation ist fehlgeschlagen: ${String(e)}`);
+    }
+  };
+
   return (
     <>
+      <AddAccountDialog
+        open={addOpen}
+        editAccount={editAccount}
+        onClose={() => {
+          setAddOpen(false);
+          setEditAccount(null);
+        }}
+        onAdded={imapAdded}
+        onConnectGoogle={() => connectGoogle()}
+      />
       <SettingGroup title="Verbundene Konten">
         {accounts.length === 0 && (
           <SettingRow
             label="Noch kein Konto verbunden"
-            description={
-              config?.hasClientConfig
-                ? "Verbinde ein Google-Konto, um E-Mails, Kalender und Kontakte zu synchronisieren."
-                : "Importiere zuerst unten die OAuth-Datei deines Google-Cloud-Projekts."
-            }
+            description="Verbinde ein Google-Konto (mit Kalender und Kontakten) oder ein E-Mail-Konto eines anderen Anbieters."
           />
         )}
         {accounts.map((acc) => (
@@ -340,14 +384,27 @@ function AccountsSection({ accounts, onAccountsChanged }: { accounts: Account[];
               </Text>
               <Text size={200} className="xc-setting-desc" block>
                 {acc.email}
+                {acc.kind === "imap" ? " · E-Mail (IMAP)" : " · Google"}
               </Text>
             </div>
             <div className="xc-setting-control">
-              <IdleBadge status={idle[acc.id]} />
-              {idle[acc.id]?.state === "needsScope" && (
-                <Button appearance="primary" disabled={connecting} onClick={() => connectGoogle(acc.email)}>
-                  Neu verbinden
+              <IdleBadge status={idle[acc.id]} imap={acc.kind === "imap"} />
+              {acc.kind === "imap" ? (
+                <Button
+                  appearance={idle[acc.id]?.state === "needsScope" ? "primary" : "secondary"}
+                  onClick={() => {
+                    setEditAccount(acc);
+                    setAddOpen(true);
+                  }}
+                >
+                  {idle[acc.id]?.state === "needsScope" ? "Passwort aktualisieren" : "Bearbeiten"}
                 </Button>
+              ) : (
+                idle[acc.id]?.state === "needsScope" && (
+                  <Button appearance="primary" disabled={connecting} onClick={() => connectGoogle(acc.email)}>
+                    Neu verbinden
+                  </Button>
+                )
               )}
               <Button
                 appearance="subtle"
@@ -360,19 +417,22 @@ function AccountsSection({ accounts, onAccountsChanged }: { accounts: Account[];
             </div>
           </div>
         ))}
-        <SettingRow label="Weiteres Konto" description="Öffnet die Google-Anmeldung im Browser.">
+        <SettingRow label="Weiteres Konto" description="Google, GMX, WEB.DE, iCloud, Telekom und alle anderen Anbieter mit IMAP.">
           <Button
             appearance="primary"
             icon={<PersonAdd20Regular />}
-            disabled={connecting || !config?.hasClientConfig}
-            onClick={() => connectGoogle()}
+            disabled={connecting}
+            onClick={() => {
+              setEditAccount(null);
+              setAddOpen(true);
+            }}
           >
-            {connecting ? "Verbinde..." : "Google-Konto verbinden"}
+            {connecting ? "Verbinde..." : "Konto hinzufügen"}
           </Button>
         </SettingRow>
       </SettingGroup>
 
-      {accounts.some((a) => idle[a.id]?.state === "needsScope") && (
+      {accounts.some((a) => a.kind !== "imap" && idle[a.id]?.state === "needsScope") && (
         <MessageBar intent="info" style={{ marginBottom: 16 }}>
           <MessageBarBody>
             Für die Sofort-Zustellung braucht XCMail die Google-Berechtigung „Vollzugriff auf Gmail“ (IMAP). Sie wird nur
@@ -459,8 +519,17 @@ function AccountsSection({ accounts, onAccountsChanged }: { accounts: Account[];
   );
 }
 
-function IdleBadge({ status }: { status?: IdleStatus }) {
+function IdleBadge({ status, imap }: { status?: IdleStatus; imap?: boolean }) {
   if (!status) return null;
+  if (imap && status.state === "needsScope") {
+    return (
+      <Tooltip content={status.message ?? "Der Server hat die Anmeldung abgelehnt."} relationship="description">
+        <Badge appearance="tint" color="danger">
+          Anmeldung fehlgeschlagen
+        </Badge>
+      </Tooltip>
+    );
+  }
   const { label, color, tip } = {
     live: { label: "Sofort-Zustellung", color: "success" as const, tip: "Gmail meldet neue E-Mails sofort (IMAP IDLE)." },
     connecting: { label: "Verbinde…", color: "informative" as const, tip: "Verbindung für die Sofort-Zustellung wird aufgebaut." },

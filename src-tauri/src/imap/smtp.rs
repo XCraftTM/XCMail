@@ -38,6 +38,28 @@ pub async fn send_plain(host: &str, port: u16, envelope: &Envelope, raw: &[u8]) 
     transport.send_raw(envelope, raw).await.map(|_| ()).map_err(describe)
 }
 
+/// Connects, upgrades to TLS and logs in, without sending anything.
+pub async fn test(server: &ServerConfig, username: &str, password: &str) -> Result<(), String> {
+    let tls = TlsParameters::builder(server.host.clone())
+        .build_rustls()
+        .map_err(|e| format!("TLS für {}: {e}", server.host))?;
+    let tls = match server.security {
+        TlsMode::Tls => Tls::Wrapper(tls),
+        TlsMode::StartTls => Tls::Required(tls),
+    };
+    let transport: AsyncSmtpTransport<Tokio1Executor> = AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(&server.host)
+        .port(server.port)
+        .tls(tls)
+        .credentials(Credentials::new(username.to_string(), password.to_string()))
+        .timeout(Some(Duration::from_secs(20)))
+        .build();
+    match transport.test_connection().await {
+        Ok(true) => Ok(()),
+        Ok(false) => Err("Postausgangsserver antwortet nicht.".into()),
+        Err(e) => Err(describe(e)),
+    }
+}
+
 fn describe(e: lettre::transport::smtp::Error) -> String {
     let code = e.status().map(|c| c.to_string());
     match code.as_deref() {

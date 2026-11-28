@@ -1439,6 +1439,103 @@ async fn imap_send(state: &AppState, account: &Account, mut config: ImapAccountC
     Ok(())
 }
 
+fn validate_imap_request(request: &ImapAccountRequest) -> Result<(), String> {
+    let email = request.email.trim();
+    if !email.contains('@') || email.starts_with('@') || email.ends_with('@') {
+        return Err("Bitte eine gültige E-Mail-Adresse angeben.".into());
+    }
+    if request.password.is_empty() {
+        return Err("Bitte das Passwort angeben.".into());
+    }
+    for (server, label) in [(&request.imap, "Posteingangsserver (IMAP)"), (&request.smtp, "Postausgangsserver (SMTP)")] {
+        if server.host.trim().is_empty() || server.host.contains(char::is_whitespace) || server.port == 0 {
+            return Err(format!("{label}: Server und Port prüfen."));
+        }
+    }
+    Ok(())
+}
+
+/// Logs in to both servers (in parallel) and reads the folder list.
+async fn run_imap_test(request: &ImapAccountRequest) -> ImapTestResult {
+    let imap = async {
+        let mut session = imap::connect::open(&request.imap, &request.username, &request.password)
+            .await
+            .map_err(String::from)?;
+        let result = imap::sync::list_folders(&mut session).await;
+        let _ = session.logout().await;
+        let (list, delimiter) = result?;
+        Ok::<_, String>(imap::folders::detect_roles(&list, delimiter.as_deref()))
+    };
+    let smtp = imap::smtp::test(&request.smtp, &request.username, &request.password);
+    let (imap, smtp) = tokio::join!(imap, smtp);
+    ImapTestResult {
+        folders: imap.as_ref().cloned().unwrap_or_default(),
+        imap_error: imap.err(),
+        smtp_error: smtp.err(),
+    }
+}
+
+/// "Verbindung testen" in the add-account dialog.
+#[tauri::command]
+async fn test_imap_account(request: ImapAccountRequest) -> Result<ImapTestResult, String> {
+    validate_imap_request(&request)?;
+    Ok(run_imap_test(&request).await)
+}
+
+/// Adds a plain mail account, or updates one with the same address (new password or
+/// servers). Only saved when both servers accept the login.
+#[tauri::command]
+async fn add_imap_account(state: State<'_, AppState>, request: ImapAccountRequest) -> Result<Account, String> {
+    validate_imap_request(&request)?;
+    let test = run_imap_test(&request).await;
+    let errors: Vec<String> = [test.imap_error.clone(), test.smtp_error.clone()].into_iter().flatten().collect();
+    if !errors.is_empty() {
+        return Err(errors.join("\n"));
+    }
+
+    let email = request.email.trim().to_string();
+    let id = format!("imap:{}", email.to_lowercase());
+    let existing = db_call(&state.db, |db| db.list_accounts()).await?;
+    let account = Account {
+        id: id.clone(),
+        email: email.clone(),
+        display_name: Some(request.display_name.trim())
+            .filter(|n| !n.is_empty())
+            .unwrap_or(&email)
+            .to_string(),
+        avatar_url: None,
+        granted_scopes: String::new(),
+        is_default: existing.is_empty() || existing.iter().any(|a| a.id == id && a.is_default),
+        unread_count: 0,
+        kind: AccountKind::Imap,
+    };
+    let config = ImapAccountConfig {
+        account_id: id.clone(),
+        username: request.username.trim().to_string(),
+        imap: ServerConfig { host: request.imap.host.trim().to_string(), ..request.imap.clone() },
+        smtp: ServerConfig { host: request.smtp.host.trim().to_string(), ..request.smtp.clone() },
+        provider: request.provider.clone(),
+        folders: test.folders,
+        server_saves_sent: request.server_saves_sent,
+    };
+    state.auth.save_password(&id, &request.password)?;
+    let (to_store, cfg) = (account.clone(), config);
+    db_call(&state.db, move |db| {
+        db.upsert_account(&to_store)?;
+        db.upsert_imap_config(&cfg)
+    })
+    .await?;
+    // Start instant delivery for it right away (or reconnect with the new password).
+    state.idle.kick();
+    Ok(account)
+}
+
+/// Server settings of a plain mail account (without the password), to edit them.
+#[tauri::command]
+async fn get_imap_account_settings(state: State<'_, AppState>, account_id: String) -> Result<Option<ImapAccountConfig>, String> {
+    db_call(&state.db, move |db| db.get_imap_config(&account_id)).await
+}
+
 /// Commands that talk to Google's APIs (Gmail, Calendar, People) refuse plain mail accounts.
 /// IMAP/SMTP accounts get their own code path for mail; calendar and contacts stay
 /// Google-only.
@@ -1641,6 +1738,9 @@ pub fn run() {
             disconnect_google_account,
             get_idle_status,
             get_thread_labels,
+            test_imap_account,
+            add_imap_account,
+            get_imap_account_settings,
             remove_imported_client_config,
             get_folder_counts,
             list_threads,
@@ -2009,5 +2109,51 @@ mod tests {
         assert_eq!(fts[0].subject, "Sicherheitswarnung");
 
         let _ = fs::remove_dir_all(dir);
+    }
+}
+
+#[cfg(test)]
+mod imap_account_tests {
+    use super::*;
+
+    fn request(smtp: ServerConfig) -> ImapAccountRequest {
+        ImapAccountRequest {
+            email: "nobody.xcmail.test@gmail.com".into(),
+            display_name: "Test".into(),
+            username: "nobody.xcmail.test@gmail.com".into(),
+            password: "falsches-passwort".into(),
+            imap: ServerConfig { host: "imap.gmail.com".into(), port: 993, security: TlsMode::Tls },
+            smtp,
+            provider: Some("gmail".into()),
+            server_saves_sent: true,
+        }
+    }
+
+    #[test]
+    fn validates_requests() {
+        let mut r = request(ServerConfig { host: "smtp.gmail.com".into(), port: 465, security: TlsMode::Tls });
+        assert!(validate_imap_request(&r).is_ok());
+        r.email = "kein-at".into();
+        assert!(validate_imap_request(&r).is_err());
+        r.email = "a@b.de".into();
+        r.smtp.host = "smtp gmail.com".into();
+        assert!(validate_imap_request(&r).unwrap_err().contains("Postausgangsserver"));
+    }
+
+    /// Real servers over TLS with a wrong password: both logins must fail with the
+    /// "Anmeldung" messages (not with TLS or connection errors).
+    /// `cargo test real_servers -- --ignored --nocapture`
+    #[tokio::test]
+    #[ignore]
+    async fn real_servers_reject_wrong_password_over_tls_and_starttls() {
+        for smtp in [
+            ServerConfig { host: "smtp.gmail.com".into(), port: 465, security: TlsMode::Tls },
+            ServerConfig { host: "smtp.gmail.com".into(), port: 587, security: TlsMode::StartTls },
+        ] {
+            let result = run_imap_test(&request(smtp.clone())).await;
+            println!("SMTP {:?}:{}\n  IMAP: {:?}\n  SMTP: {:?}", smtp.security, smtp.port, result.imap_error, result.smtp_error);
+            assert!(result.imap_error.as_deref().unwrap_or("").starts_with("Anmeldung abgelehnt"));
+            assert!(result.smtp_error.as_deref().unwrap_or("").contains("Anmeldung am Postausgangsserver"));
+        }
     }
 }

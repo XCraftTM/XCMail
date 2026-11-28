@@ -92,6 +92,32 @@ pub struct ImapAccountConfig {
     pub server_saves_sent: bool,
 }
 
+/// What the "Konto hinzufügen" dialog sends for a plain mail account.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImapAccountRequest {
+    pub email: String,
+    /// Sender name shown to recipients.
+    pub display_name: String,
+    pub username: String,
+    pub password: String,
+    pub imap: ServerConfig,
+    pub smtp: ServerConfig,
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub server_saves_sent: bool,
+}
+
+/// Result of the connection test: one error per server (None = fine) and the folders found.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImapTestResult {
+    pub imap_error: Option<String>,
+    pub smtp_error: Option<String>,
+    pub folders: FolderRoles,
+}
+
 /// Sync position of one IMAP folder.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImapFolderState {

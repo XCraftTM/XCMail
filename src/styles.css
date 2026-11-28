@@ -1341,6 +1341,7 @@ body,
 }
 .xc-setting-row {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 16px;
   padding: 14px 16px;
@@ -1354,7 +1355,8 @@ body,
   gap: 10px;
 }
 .xc-setting-text {
-  flex: 1;
+  /* Below ~220px of text the controls wrap onto their own line instead of being cut off. */
+  flex: 1 1 220px;
   min-width: 0;
 }
 .xc-setting-desc {
@@ -1363,9 +1365,12 @@ body,
 }
 .xc-setting-control {
   display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
   align-items: center;
   gap: 10px;
-  flex-shrink: 0;
+  margin-left: auto;
+  max-width: 100%;
 }
 .xc-setting-row.stacked .xc-setting-control {
   flex-shrink: 1;
@@ -1395,4 +1400,88 @@ body,
   .xc-setting-row {
     flex-wrap: wrap;
   }
+}
+
+/* ---------- Add account dialog ---------- */
+.xc-add-account {
+  max-width: 620px;
+  width: calc(100vw - 32px);
+}
+.xc-provider-choose {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.xc-provider-heading {
+  margin-top: 8px;
+}
+.xc-provider-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(160px, 1fr));
+  gap: 8px;
+}
+.xc-provider-tile {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  text-align: left;
+  padding: 12px 14px;
+  border-radius: 8px;
+  border: 1px solid var(--colorNeutralStroke2);
+  background: var(--colorNeutralBackground2);
+  color: var(--colorNeutralForeground1);
+  font: inherit;
+  cursor: pointer;
+}
+.xc-provider-tile:hover {
+  background: var(--colorNeutralBackground2Hover);
+  border-color: var(--colorNeutralStroke1Hover);
+}
+.xc-provider-tile:focus-visible {
+  outline: 2px solid var(--colorStrokeFocus2);
+  outline-offset: 1px;
+}
+.xc-provider-tile span {
+  font-size: 12px;
+  color: var(--colorNeutralForeground3);
+}
+.xc-provider-tile.google {
+  border-color: var(--colorBrandStroke2);
+}
+.xc-provider-tile.small {
+  padding: 10px 12px;
+}
+.xc-account-form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.xc-provider-guide {
+  padding: 10px 14px;
+  border-radius: 8px;
+  background: var(--colorNeutralBackground2);
+  border-left: 3px solid var(--colorBrandStroke1);
+}
+.xc-provider-guide.required {
+  border-left-color: var(--colorPaletteMarigoldBorderActive);
+}
+.xc-provider-guide ol {
+  margin: 6px 0 6px 18px;
+  padding: 0;
+}
+.xc-provider-guide li {
+  margin: 2px 0;
+}
+.xc-advanced {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--colorNeutralStroke2);
+}
+.xc-server-fields {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
 }
