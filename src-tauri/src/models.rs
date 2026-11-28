@@ -353,6 +353,13 @@ pub struct AppSettings {
     /// Subject and snippet in the notification; off shows only the sender.
     #[serde(default = "default_true")]
     pub notification_preview: bool,
+    /// "system" (Windows display language), "de" or "en".
+    #[serde(default = "default_language")]
+    pub language: String,
+}
+
+fn default_language() -> String {
+    "system".to_string()
 }
 
 fn default_true() -> bool {
@@ -368,6 +375,7 @@ impl Default for AppSettings {
             auto_load_remote_images: false,
             notifications_enabled: true,
             notification_preview: true,
+            language: default_language(),
         }
     }
 }

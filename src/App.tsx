@@ -44,6 +44,7 @@ import {
 import { AppToaster, errorText, useNotify } from "./components/Notifications";
 import { applyAutostartDefault } from "./autostart";
 import { getPref, getSignature } from "./prefs";
+import { setLanguagePref } from "./i18n";
 import { checkForUpdate, installUpdate, UPDATE_CHECK_INTERVAL_MS, type Update } from "./updater";
 import { CalendarView } from "./views/CalendarView";
 import { ContactsView } from "./views/ContactsView";
@@ -137,6 +138,7 @@ export function App() {
     autoLoadRemoteImages: false,
     notificationsEnabled: true,
     notificationPreview: true,
+    language: "system",
   });
   const resolvedTheme = useResolvedTheme(settings.theme);
   const [accounts, setAccounts] = useState<Account[]>([]);
@@ -208,6 +210,7 @@ export function App() {
     (async () => {
       const s = await api.getSettings();
       setSettings(s);
+      setLanguagePref(s.language);
       // First run of the installed app: "Mit Windows starten" on (can be turned off in the settings).
       applyAutostartDefault();
       const list = await loadAccounts();

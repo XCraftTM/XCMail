@@ -4,6 +4,7 @@ pub mod db;
 pub mod dpapi;
 pub mod gmail;
 pub mod html_sanitize;
+pub mod i18n;
 pub mod imap;
 pub mod imap_idle;
 pub mod img_bg;
@@ -965,6 +966,7 @@ fn get_settings(state: State<'_, AppState>) -> AppSettings {
 
 #[tauri::command]
 fn save_settings(state: State<'_, AppState>, settings: AppSettings) -> Result<(), String> {
+    i18n::set_language(&settings.language);
     state.save_settings(&settings)
 }
 
@@ -1211,13 +1213,17 @@ fn notify_new_mail(app: &AppHandle, state: &AppState, count: usize, latest: Opti
     let Some(msg) = latest else { return };
     let title = if count == 1 {
         msg.from_name
+    } else if i18n::is_en() {
+        format!("{} (+{} more)", msg.from_name, count - 1)
     } else {
         format!("{} (+{} weitere)", msg.from_name, count - 1)
     };
     let body = if settings.notification_preview {
         format!("{} — {}", msg.subject, msg.snippet)
     } else if count == 1 {
-        "Neue E-Mail".to_string()
+        i18n::tr("Neue E-Mail", "New email")
+    } else if i18n::is_en() {
+        format!("{count} new emails")
     } else {
         format!("{count} neue E-Mails")
     };
@@ -1619,6 +1625,15 @@ pub fn run() {
         .build()
         .expect("HTTP Client Fehler");
 
+    // Language of notifications, tray menu and messages, before anything shows text.
+    if let Ok(raw) = fs::read_to_string(&paths.settings_path) {
+        if let Ok(settings) = serde_json::from_str::<AppSettings>(&raw) {
+            i18n::set_language(&settings.language);
+        }
+    } else {
+        i18n::set_language("system");
+    }
+
     let app_state = AppState {
         paths,
         db,
@@ -1683,8 +1698,8 @@ pub fn run() {
             }
 
             // System Tray
-            let open_i = MenuItem::with_id(app, "open", "XCMail öffnen", true, None::<&str>)?;
-            let quit_i = MenuItem::with_id(app, "quit", "Beenden", true, None::<&str>)?;
+            let open_i = MenuItem::with_id(app, "open", i18n::tr("XCMail öffnen", "Open XCMail"), true, None::<&str>)?;
+            let quit_i = MenuItem::with_id(app, "quit", i18n::tr("Beenden", "Quit"), true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&open_i, &quit_i])?;
 
             let _tray = TrayIconBuilder::new()

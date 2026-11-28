@@ -170,6 +170,8 @@ export interface AppSettings {
   notificationsEnabled: boolean;
   /** Show subject and preview text in the notification (off: only the sender). */
   notificationPreview: boolean;
+  /** "system" follows the Windows display language. */
+  language: "system" | "de" | "en";
 }
 
 /** Server of a plain mail account. "tls": encrypted from the start (993/465); "startTls": upgraded (143/587). */

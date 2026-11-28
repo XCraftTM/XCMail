@@ -36,6 +36,7 @@ import { errorText, useNotify } from "../components/Notifications";
 import { getComposeSurfacePref, setComposeSurfacePref, type ComposeSurfacePref } from "../components/ComposePane";
 import { getAutostartEnabled, setAutostartEnabled } from "../autostart";
 import { AddAccountDialog } from "../components/AddAccountDialog";
+import { setLanguagePref } from "../i18n";
 import { checkForUpdate, installUpdate, type Update } from "../updater";
 import {
   type ComposeFormatPref,
@@ -717,6 +718,21 @@ function AppearanceSection({ settings, updateSettings }: { settings: AppSettings
   return (
     <>
       <SettingGroup title="App">
+        <SettingRow label="Sprache / Language" description="„System“ folgt der Anzeigesprache von Windows.">
+          <Select
+            aria-label="Sprache / Language"
+            value={settings.language}
+            onChange={(_, d) => {
+              const language = d.value as AppSettings["language"];
+              setLanguagePref(language);
+              updateSettings({ language });
+            }}
+          >
+            <option value="system">System</option>
+            <option value="de">Deutsch</option>
+            <option value="en">English</option>
+          </Select>
+        </SettingRow>
         <SettingRow label="Design" description="„System“ folgt dem hellen oder dunklen App-Modus von Windows.">
           <RadioGroup
             layout="horizontal"
