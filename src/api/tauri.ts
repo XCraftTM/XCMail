@@ -64,6 +64,10 @@ export interface MailThreadSummary {
 
 export interface FolderCounts {
   allInboxes: number;
+  /** Unread in this account's inbox ("Posteingang" of IMAP accounts). */
+  inbox: number;
+  /** Unread per IMAP folder label ("FOLDER:<name>"). */
+  folders: Record<string, number>;
   primary: number;
   promotions: number;
   social: number;
@@ -205,6 +209,15 @@ export interface ImapAccountRequest {
   serverSavesSent: boolean;
 }
 
+/** A folder of an IMAP account for the sidebar. */
+export interface ImapFolderInfo {
+  /** INBOX, SENT, DRAFT, TRASH, SPAM or FOLDER:<raw name>. */
+  label: string;
+  /** Display name ("Projekte / 2026"). */
+  name: string;
+  role: "archive" | null;
+}
+
 /** Mail servers found for a domain (DNS SRV/MX records, common names). */
 export interface DiscoveredServers {
   imap: ServerConfig | null;
@@ -267,6 +280,7 @@ export const api = {
   removeImportedClientConfig: () => invoke<void>("remove_imported_client_config"),
   getThreadLabels: (accountId: string, threadId: string) =>
     invoke<string[]>("get_thread_labels", { accountId, threadId }),
+  listImapFolders: (accountId: string) => invoke<ImapFolderInfo[]>("list_imap_folders", { accountId }),
   discoverMailServers: (email: string) => invoke<DiscoveredServers | null>("discover_mail_servers", { email }),
   testImapAccount: (request: ImapAccountRequest) => invoke<ImapTestResult>("test_imap_account", { request }),
   addImapAccount: (request: ImapAccountRequest) => invoke<Account>("add_imap_account", { request }),

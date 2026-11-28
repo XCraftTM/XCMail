@@ -4,7 +4,7 @@ layout: home
 hero:
   name: XCMail
   text: E-Mail, Kalender und Kontakte für Windows
-  tagline: Ein kostenloser Desktop-Client, der Gmail, Google Kalender und Google Kontakte in einer schnellen, nativen App zusammenführt, mit mehreren Konten nebeneinander.
+  tagline: Ein kostenloser Desktop-Client für Gmail, Google Kalender und Google Kontakte und für E-Mail-Konten aller anderen Anbieter, in einer schnellen, nativen App mit mehreren Konten nebeneinander.
   actions:
     - theme: brand
       text: Herunterladen
@@ -28,8 +28,10 @@ features:
     details: Termine aller Google Kalender ansehen, anlegen, ändern und löschen.
   - title: Kontakte
     details: Google Kontakte durchsuchen, bearbeiten und direkt anschreiben.
+  - title: Alle Anbieter
+    details: Neben Google auch GMX, WEB.DE, iCloud, Telekom, Yahoo, Posteo und jeder andere Anbieter mit IMAP. XCMail findet die Server deiner Domain selbst und erklärt, wo ein App-Passwort nötig ist.
   - title: Mehrere Konten
-    details: Beliebig viele Google-Konten mit gemeinsamem Posteingang.
+    details: Beliebig viele Konten mit gemeinsamem Posteingang, Google und andere Anbieter gemischt.
   - title: Lokal und privat
     details: Kein eigener Server, keine Werbung, keine Analyse. Deine Daten liegen nur bei Google und auf deinem PC.
   - title: Open Source
@@ -68,6 +70,6 @@ Der Installer ist noch nicht mit einem Code-Signing-Zertifikat signiert. Windows
 
 ## In English {#english}
 
-XCMail is a free desktop client for Windows 10 and 11 that brings Gmail, Google Calendar and Google Contacts together in one native app, with support for multiple accounts. It signs in with Google OAuth and talks directly to Google's APIs. Mail, events and contacts are cached only on your own computer. There is no XCMail server: the developer never receives your data, and it is not sold, used for advertising or used to train AI models. See the [privacy policy](/datenschutz#english) for details.
+XCMail is a free desktop client for Windows 10 and 11 for Gmail, Google Calendar and Google Contacts and for mail accounts of any other provider (IMAP/SMTP), with multiple accounts side by side. It signs in with Google OAuth and talks directly to Google's APIs. Mail, events and contacts are cached only on your own computer. There is no XCMail server: the developer never receives your data, and it is not sold, used for advertising or used to train AI models. See the [privacy policy](/datenschutz#english) for details.
 
 </div>

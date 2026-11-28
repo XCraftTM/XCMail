@@ -175,6 +175,25 @@ pub fn labels_for(folder_label: &str, flags: &[String]) -> Vec<String> {
     labels
 }
 
+/// Folder name for display: decoded, without the "INBOX." prefix some servers put on every
+/// folder, levels joined with " / ".
+pub fn display_name(folder: &str, delimiter: Option<&str>) -> String {
+    if folder.eq_ignore_ascii_case("INBOX") {
+        return "Posteingang".into();
+    }
+    let decoded = decode_utf7(folder);
+    match delimiter.filter(|d| !d.is_empty()) {
+        Some(d) => {
+            let trimmed = decoded
+                .strip_prefix(&format!("INBOX{d}"))
+                .or_else(|| decoded.strip_prefix(&format!("Inbox{d}")))
+                .unwrap_or(&decoded);
+            trimmed.split(d).collect::<Vec<_>>().join(" / ")
+        }
+        None => decoded,
+    }
+}
+
 /// Local message id for a message on the server. UIDs are only unique within one folder and
 /// one UIDVALIDITY, so all three are part of the id.
 pub fn message_id(folder: &str, uid_validity: u32, uid: u32) -> String {
@@ -249,6 +268,14 @@ mod tests {
         let r = detect_roles(&folders, Some("/"));
         assert_eq!(r.drafts.as_deref(), Some("Entw&APw-rfe"));
         assert_eq!(r.trash.as_deref(), Some("Gel&APY-scht"));
+    }
+
+    #[test]
+    fn display_names() {
+        assert_eq!(display_name("INBOX", Some(".")), "Posteingang");
+        assert_eq!(display_name("INBOX.Projekte.2026", Some(".")), "Projekte / 2026");
+        assert_eq!(display_name("Entw&APw-rfe", Some("/")), "Entwürfe");
+        assert_eq!(display_name("Kunden/Müller &- Sohn", Some("/")), "Kunden / Müller & Sohn");
     }
 
     #[test]

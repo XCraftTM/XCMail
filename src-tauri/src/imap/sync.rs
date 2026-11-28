@@ -15,6 +15,8 @@ use std::sync::Arc;
 /// Newest messages loaded when a folder is synced for the first time.
 const INITIAL_INBOX: usize = 150;
 const INITIAL_OTHER: usize = 50;
+/// Folders beyond the standard ones that are synced (largest mailboxes have hundreds).
+const MAX_EXTRA_FOLDERS: usize = 60;
 /// UIDs per FETCH command (keeps single responses reasonably small).
 const FETCH_BATCH: usize = 25;
 const FULL_FETCH: &str = "(UID FLAGS INTERNALDATE BODY.PEEK[])";
@@ -57,9 +59,18 @@ pub async fn sync_with_session(
     account_id: &str,
     config: &mut ImapAccountConfig,
 ) -> Result<SyncReport, String> {
+    // The folder list (one LIST command) tells which folders exist now.
+    let (list, delimiter) = list_folders(session).await?;
+    let mut config_changed = false;
     if config.folders == FolderRoles::default() {
-        let (list, delimiter) = list_folders(session).await?;
         config.folders = folders::detect_roles(&list, delimiter.as_deref());
+        config_changed = true;
+    }
+    if config.delimiter != delimiter {
+        config.delimiter = delimiter.clone();
+        config_changed = true;
+    }
+    if config_changed {
         let to_save = config.clone();
         db(database, move |d| d.upsert_imap_config(&to_save)).await?;
     }
@@ -76,6 +87,23 @@ pub async fn sync_with_session(
         if !targets.iter().any(|t| t.eq_ignore_ascii_case(name)) {
             targets.push(name.clone());
         }
+    }
+    // The user's own folders, after the standard ones.
+    let mut extra: Vec<String> = list
+        .iter()
+        .filter(|f| f.is_selectable() && !folders::is_virtual(f))
+        .map(|f| f.name.clone())
+        .filter(|n| !targets.iter().any(|t| t.eq_ignore_ascii_case(n)))
+        .collect();
+    extra.sort();
+    targets.extend(extra.into_iter().take(MAX_EXTRA_FOLDERS));
+
+    // Folders deleted or renamed on the server: drop their local copies.
+    let account = account_id.to_string();
+    let known = db(database, move |d| d.imap_folder_names(&account)).await?;
+    for gone in known.into_iter().filter(|k| !list.iter().any(|f| &f.name == k)) {
+        let account = account_id.to_string();
+        db(database, move |d| d.delete_imap_folder(&account, &gone)).await?;
     }
 
     let mut report = SyncReport::default();

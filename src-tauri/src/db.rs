@@ -347,6 +347,37 @@ impl Database {
         .map_err(|e| e.to_string())
     }
 
+    /// Names of all folders synced for the account.
+    pub fn imap_folder_names(&self, account_id: &str) -> Result<Vec<String>, String> {
+        let conn = self.reader()?;
+        let mut stmt = conn
+            .prepare("SELECT name FROM imap_folders WHERE account_id = ?1 ORDER BY name")
+            .map_err(|e| e.to_string())?;
+        let names = stmt
+            .query_map(params![account_id], |r| r.get::<_, String>(0))
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string());
+        names
+    }
+
+    /// A folder that no longer exists on the server: forget its sync state and messages.
+    pub fn delete_imap_folder(&self, account_id: &str, folder: &str) -> Result<(), String> {
+        let ids: Vec<String> = self
+            .imap_message_ids_in_folder(account_id, folder)?
+            .into_iter()
+            .map(|(id, _, _)| id)
+            .collect();
+        self.delete_messages(account_id, &ids)?;
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "DELETE FROM imap_folders WHERE account_id = ?1 AND name = ?2",
+            params![account_id, folder],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
     pub fn set_imap_folder_state(&self, account_id: &str, state: &ImapFolderState) -> Result<(), String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         conn.execute(
@@ -770,8 +801,34 @@ impl Database {
         }
         .map_err(|e| e.to_string())?;
 
+        // Unread per IMAP folder label (FOLDER:<name>) of this account.
+        let mut folders = std::collections::HashMap::new();
+        if let Some(a) = account_id {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT ml.label_id, COUNT(DISTINCT m.thread_id)
+                     FROM messages m
+                     INNER JOIN message_labels ml ON ml.account_id = m.account_id AND ml.message_id = m.id
+                     WHERE m.account_id = ?1 AND m.is_unread = 1 AND ml.label_id LIKE 'FOLDER:%'
+                     GROUP BY ml.label_id",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![a], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
+                .map_err(|e| e.to_string())?;
+            for row in rows {
+                let (label, n) = row.map_err(|e| e.to_string())?;
+                folders.insert(label, n);
+            }
+        }
+
         Ok(FolderCounts {
             all_inboxes: count_for("INBOX", None, true)?,
+            inbox: match account_id {
+                Some(a) => count_for("INBOX", Some(a), true)?,
+                None => 0,
+            },
+            folders,
             primary,
             promotions: count_for("CATEGORY_PROMOTIONS", account_id, true)?,
             social: count_for("CATEGORY_SOCIAL", account_id, true)?,
@@ -1806,6 +1863,7 @@ mod tests {
             provider: Some("gmx".into()),
             folders: FolderRoles { sent: Some("Gesendet".into()), trash: Some("Papierkorb".into()), ..Default::default() },
             server_saves_sent: false,
+            delimiter: None,
         };
         db.upsert_imap_config(&config).unwrap();
         assert_eq!(db.get_imap_config("imap:1").unwrap(), Some(config));

@@ -6,7 +6,8 @@ Nativer Windows-Client für **Gmail, Google Kalender und Google Kontakte**, geba
 
 ## Funktionen
 
-- Mehrere Google-Konten mit gemeinsamem Posteingang und Gmail-Kategorien (*Allgemein*, *Werbung*, *Soziale Netzwerke*, *Benachrichtigungen* …)
+- **E-Mail-Konten aller Anbieter** (IMAP/SMTP): GMX, WEB.DE, iCloud, Telekom, Yahoo, Posteo, eigene Server …, Server-Erkennung über DNS
+- Mehrere Konten (Google und andere gemischt) mit gemeinsamem Posteingang und Gmail-Kategorien (*Allgemein*, *Werbung*, *Soziale Netzwerke*, *Benachrichtigungen* …)
 - **Sofort-Zustellung** über IMAP IDLE: neue E-Mails erscheinen innerhalb von Sekunden, mit Windows-Benachrichtigung
 - Verfassen als formatierter Text, **Markdown** oder **HTML**, mit Anhängen (Drag & Drop), eingebetteten Bildern und Signatur pro Konto
 - Rückgängig für Archivieren, Löschen und Verschieben; Tastenkürzel; Original-Quelltext jeder E-Mail

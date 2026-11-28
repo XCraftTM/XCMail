@@ -9,7 +9,7 @@ Für die Windows-App „XCMail“ · Stand: 28. November 2026 · [English versio
 
 ## 1. Kurz zusammengefasst
 
-- XCMail ist eine Desktop-App für Windows. Sie verbindet sich direkt mit deinem Google-Konto.
+- XCMail ist eine Desktop-App für Windows. Sie verbindet sich direkt mit deinem Google-Konto oder mit den Servern deines E-Mail-Anbieters.
 - Es gibt **keinen XCMail-Server**. Deine E-Mails, Termine und Kontakte gehen nur zwischen deinem PC und Google hin und her und werden nur auf deinem PC zwischengespeichert.
 - Der Entwickler erhält, sieht und speichert **keine** deiner Daten. Es gibt keine Werbung, kein Tracking und keine Nutzungsstatistik.
 - Daten aus Google-Diensten werden nicht verkauft, nicht weitergegeben, nicht für Werbung und nicht zum Trainieren von KI-Modellen verwendet.
@@ -34,6 +34,15 @@ Beim Verbinden eines Kontos meldest du dich über die offizielle Google-Anmeldun
 | `calendar` | Kalender und Termine | Termine anzeigen, anlegen, ändern und löschen. |
 | `contacts` | Kontakte | Kontakte anzeigen und bearbeiten, Empfänger beim Schreiben vorschlagen. |
 | `openid`, `email`, `profile` | Name, E-Mail-Adresse, Profilbild | Das verbundene Konto in der App anzeigen und unterscheiden. |
+
+## 3a. E-Mail-Konten anderer Anbieter (IMAP/SMTP)
+
+Neben Google-Konten kannst du E-Mail-Konten anderer Anbieter verbinden, z. B. GMX, WEB.DE, iCloud oder deinen eigenen Server. Für diese Konten gilt:
+
+- XCMail verbindet sich mit Benutzername und Passwort (bzw. App-Passwort) **direkt mit den Servern deines Anbieters** (IMAP zum Empfangen, SMTP zum Senden), immer verschlüsselt (TLS). Es gibt keinen Umweg über einen XCMail-Server.
+- Das Passwort wird mit der Windows-Datenschutz-API (DPAPI) verschlüsselt auf deinem PC gespeichert und nur an die Server deines Anbieters gesendet.
+- E-Mails werden wie bei Google-Konten nur lokal auf deinem PC zwischengespeichert. Für die Verarbeitung auf den Servern gilt die Datenschutzerklärung deines Anbieters.
+- Beim Einrichten über „Anderer Anbieter“ sucht XCMail die Server deiner Domain über das DNS (SRV- und MX-Einträge). Dabei erfährt der in Windows eingestellte DNS-Server die Domain deiner Adresse (z. B. `example.de`), nicht die Adresse selbst. Gefundene Server prüft XCMail mit einem kurzen Verbindungsaufbau.
 
 ## 4. Speicherung auf deinem PC
 
@@ -91,7 +100,7 @@ For the Windows app “XCMail” · Last updated: November 28, 2026
 
 ## Summary {#en-summary}
 
-- XCMail is a desktop app for Windows that connects directly to your Google account.
+- XCMail is a desktop app for Windows that connects directly to your Google account or your mail provider's servers.
 - There is **no XCMail server**. Your mail, events and contacts travel only between your computer and Google and are cached only on your computer.
 - The developer does **not** receive, see or store any of your data. There is no advertising, no tracking and no analytics.
 - Google user data is never sold, shared, used for advertising or used to train AI models.
@@ -112,6 +121,10 @@ You sign in through Google's official OAuth 2.0 consent screen; XCMail never see
 | `calendar` | Calendars and events | View, create, edit and delete events. |
 | `contacts` | Contacts | View and edit contacts, suggest recipients while writing. |
 | `openid`, `email`, `profile` | Name, email address, profile picture | Show which account is connected. |
+
+## Mail accounts of other providers (IMAP/SMTP) {#en-imap}
+
+Besides Google accounts you can connect mail accounts of other providers (GMX, iCloud, your own server, …). XCMail connects with your username and (app) password directly to your provider's servers over TLS (IMAP to receive, SMTP to send); there is no XCMail server in between. The password is stored encrypted with DPAPI on your computer and sent only to your provider's servers. Mail is cached only on your computer; your provider's privacy policy applies to its servers. When you set up "other provider", XCMail looks up your domain's mail servers via DNS (SRV and MX records), so the DNS server configured in Windows sees your domain (e.g. `example.de`), not your address, and briefly connects to the servers it finds to check them.
 
 ## Storage on your computer {#en-storage}
 

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactElement, type ReactNode } from "react";
 import {
   Avatar,
   Badge,
@@ -25,6 +25,8 @@ import {
 } from "@fluentui/react-components";
 import {
   Archive20Regular,
+  Folder20Regular,
+  ShieldError20Regular,
   ArrowDown16Regular,
   ArrowResetRegular,
   ArrowForward20Regular,
@@ -87,6 +89,7 @@ import {
   MailMessage,
   MailThreadSummary,
   openAttachmentSafely,
+  type ImapFolderInfo,
 } from "../api/tauri";
 import { ToolbarButton, useFitLevel } from "../components/ToolbarButton";
 import { errorText, useNotify } from "../components/Notifications";
@@ -97,8 +100,17 @@ function extractAddresses(raw: string): string[] {
   return raw.match(/[^\s<>,;"']+@[^\s<>,;"']+/g) ?? [];
 }
 
+/** Display names of IMAP folder labels ("FOLDER:<name>"), filled when their folders load. */
+const imapFolderNames = new Map<string, string>([
+  ["INBOX", "Posteingang"],
+  ["SPAM", "Spam"],
+]);
+
 function folderLabelOf(folderId: string): string {
   if (folderId === "ALL_INBOXES") return "Alle Posteingänge";
+  const imapName = imapFolderNames.get(folderId);
+  if (imapName) return imapName;
+  if (folderId.startsWith("FOLDER:")) return folderId.slice("FOLDER:".length);
   return DEFAULT_FOLDER_DEFS.find((f) => f.id === folderId)?.label ?? folderId;
 }
 
@@ -161,10 +173,12 @@ interface Props {
 }
 
 interface FolderDef {
+  /** Unread count from FolderCounts.folders (IMAP folders). */
+  countLabel?: string;
   id: string;
   label: string;
   icon: ReactNode;
-  countKey: keyof FolderCounts | null;
+  countKey: Exclude<keyof FolderCounts, "folders"> | null;
 }
 
 interface FavoriteFolderRef {
@@ -191,6 +205,16 @@ const DEFAULT_FOLDER_DEFS: FolderDef[] = [
   { id: "ALL", label: "Alle E-Mails", icon: <Mail20Regular />, countKey: null },
   { id: "TRASH", label: "Papierkorb", icon: <Delete20Regular />, countKey: null },
 ];
+
+/** Standard folders of an IMAP account; the archive, spam and the user's own folders are
+ * added from the server's folder list (`folderDefsFor`). */
+const IMAP_INBOX_DEF: FolderDef = { id: "INBOX", label: "Posteingang", icon: <MailInbox20Regular />, countKey: "inbox" };
+const IMAP_SPAM_DEF: FolderDef = { id: "SPAM", label: "Spam", icon: <ShieldError20Regular />, countKey: null };
+
+/** Labels that are folders on an IMAP server (a message is in exactly one of them). */
+function isImapFolderLabel(label: string): boolean {
+  return label === "INBOX" || label === "TRASH" || label === "SPAM" || label.startsWith("FOLDER:");
+}
 
 const SIDEBAR_PREFS_KEY = "xcmail.sidebarPrefs.v1";
 
@@ -749,6 +773,7 @@ export function MailView({
 }: Props) {
   const [folder, setFolder] = useState("PRIMARY");
   const [countsByAccount, setCountsByAccount] = useState<Record<string, FolderCounts>>({});
+  const [imapFolders, setImapFolders] = useState<Record<string, ImapFolderInfo[]>>({});
   const [allInboxesCount, setAllInboxesCount] = useState(0);
   const [threads, setThreads] = useState<MailThreadSummary[]>([]);
   const [loadingThreads, setLoadingThreads] = useState(false);
@@ -799,6 +824,7 @@ export function MailView({
   // Seed default favorite (Primary inbox of first account) once if empty and accounts exist
   useEffect(() => {
     if (accounts.length > 0 && sidebarPrefs.favorites.length === 0 && !localStorage.getItem(SIDEBAR_PREFS_KEY)) {
+      // (IMAP accounts: "PRIMARY" shows as their Posteingang, see findFolderDef.)
       updateSidebarPrefs((prev) => ({
         ...prev,
         favorites: [{ accountId: accounts[0].id, folderId: "PRIMARY" }],
@@ -863,6 +889,8 @@ export function MailView({
 
   const reorderFolderOrder = (fromId: string, toId: string, position: DropPosition) => {
     if (fromId === toId) return;
+    // Only Gmail's standard folders have an order; IMAP folders follow the server.
+    if (!sidebarPrefs.folderOrder.includes(fromId) || !sidebarPrefs.folderOrder.includes(toId)) return;
     updateSidebarPrefs((prev) => ({
       ...prev,
       folderOrder: moveInList(prev.folderOrder, prev.folderOrder.indexOf(fromId), prev.folderOrder.indexOf(toId), position),
@@ -939,6 +967,31 @@ export function MailView({
       run: () => api.modifyThreadLabels(accountId, threadId, addLabels, removeLabels),
       undo: () => api.modifyThreadLabels(accountId, threadId, undoAdd, undoRemove),
       doneTitle: from ? `Von „${from}“ nach „${target}“ verschoben` : `Nach „${target}“ verschoben`,
+      errorTitle: "Verschieben fehlgeschlagen",
+    });
+  };
+
+  /** Moves a conversation of an IMAP account to another server folder (with undo). */
+  const moveToImapFolder = async (accountId: string, threadId: string, target: string) => {
+    let before: string[];
+    try {
+      before = await api.getThreadLabels(accountId, threadId);
+    } catch {
+      before = [];
+    }
+    // The folder the conversation is in (own sent copies don't move, see the backend).
+    const current = before.find((l) => isImapFolderLabel(l));
+    const to = folderLabelOf(target);
+    if (current === target) {
+      notify({ intent: "info", title: `Schon in „${to}“`, body: subjectOf(accountId, threadId) });
+      return;
+    }
+    const from = current ? folderLabelOf(current) : "";
+    await removeThreadWithUndo(accountId, threadId, {
+      removesFromList: folder !== target && folder !== "ALL" && folder !== "STARRED",
+      run: () => api.modifyThreadLabels(accountId, threadId, [target], current ? [current] : []),
+      undo: () => (current ? api.modifyThreadLabels(accountId, threadId, [current], [target]) : Promise.resolve()),
+      doneTitle: from ? `Von „${from}“ nach „${to}“ verschoben` : `Nach „${to}“ verschoben`,
       errorTitle: "Verschieben fehlgeschlagen",
     });
   };
@@ -1028,6 +1081,21 @@ export function MailView({
     const map: Record<string, FolderCounts> = {};
     for (const [id, c] of perAccCounts) map[id] = c;
     setCountsByAccount(map);
+
+    // Folder lists of IMAP accounts (they change when folders are added on the server).
+    const imapAccs = accs.filter((a) => a.kind === "imap");
+    if (imapAccs.length > 0) {
+      const lists = await Promise.all(
+        imapAccs.map(async (a) => [a.id, await api.listImapFolders(a.id).catch(() => [])] as const)
+      );
+      if (seq !== countsRequestSeq.current) return;
+      const next: Record<string, ImapFolderInfo[]> = {};
+      for (const [id, list] of lists) {
+        next[id] = list;
+        for (const f of list) if (f.label.startsWith("FOLDER:")) imapFolderNames.set(f.label, f.name);
+      }
+      setImapFolders(next);
+    }
   };
 
   const loadData = async () => {
@@ -1266,26 +1334,11 @@ export function MailView({
           onClick: () => toggleStar(null, t),
         },
         { type: "separator" },
-        {
-          label: "Nach Allgemein verschieben",
-          icon: <MailInbox20Regular />,
-          onClick: () => moveToCategory(t.accountId, t.threadId, "PRIMARY"),
-        },
-        {
-          label: "Nach Werbung verschieben",
-          icon: <Tag20Regular />,
-          onClick: () => moveToCategory(t.accountId, t.threadId, "CATEGORY_PROMOTIONS"),
-        },
-        {
-          label: "Nach Soziale Netzwerke",
-          icon: <People20Regular />,
-          onClick: () => moveToCategory(t.accountId, t.threadId, "CATEGORY_SOCIAL"),
-        },
-        {
-          label: "Nach Benachrichtigungen",
-          icon: <Info20Regular />,
-          onClick: () => moveToCategory(t.accountId, t.threadId, "CATEGORY_UPDATES"),
-        },
+        ...moveTargetsFor(t.accountId).map((target) => ({
+          label: `Nach ${target.label.replace(" (Posteingang)", "")} verschieben`,
+          icon: target.icon,
+          onClick: () => moveTo(t.accountId, t.threadId, target.id),
+        })),
         { type: "separator" },
         {
           label: "Absender-E-Mail kopieren",
@@ -1457,18 +1510,72 @@ export function MailView({
     setFolder(folderId);
   };
 
+  /** The sidebar folders of an account: Gmail's tabs for Google, server folders for IMAP. */
+  const folderDefsFor = (acc: Account): FolderDef[] => {
+    if (acc.kind !== "imap") return orderedFolders;
+    const list = imapFolders[acc.id] ?? [];
+    const byId = (id: string) => DEFAULT_FOLDER_DEFS.find((d) => d.id === id)!;
+    const archive = list.find((f) => f.role === "archive");
+    const own = list.filter((f) => f.label.startsWith("FOLDER:") && f.role !== "archive");
+    return [
+      IMAP_INBOX_DEF,
+      byId("STARRED"),
+      byId("SENT"),
+      byId("DRAFT"),
+      ...(archive ? [{ id: archive.label, label: archive.name, icon: <Archive20Regular />, countKey: null, countLabel: archive.label }] : []),
+      ...(list.some((f) => f.label === "SPAM") ? [IMAP_SPAM_DEF] : []),
+      byId("TRASH"),
+      byId("ALL"),
+      ...own.map((f) => ({ id: f.label, label: f.name, icon: <Folder20Regular />, countKey: null, countLabel: f.label })),
+    ];
+  };
+
+  /** A folder of the account by id; "Allgemein" favorites of IMAP accounts show their inbox. */
+  const findFolderDef = (acc: Account, id: string): FolderDef | undefined => {
+    const defs = folderDefsFor(acc);
+    return defs.find((d) => d.id === id) ?? (acc.kind === "imap" && id === "PRIMARY" ? IMAP_INBOX_DEF : undefined);
+  };
+
+  /** Where "Verschieben nach" can move a conversation of this account. */
+  const moveTargetsFor = (accountId: string): { id: string; label: string; icon: ReactNode }[] => {
+    const acc = accounts.find((a) => a.id === accountId);
+    if (acc?.kind === "imap") {
+      return folderDefsFor(acc)
+        .filter((d) => d.id === "INBOX" || d.id === "SPAM" || d.id.startsWith("FOLDER:"))
+        .map((d) => ({ id: d.id, label: d.label, icon: d.icon }));
+    }
+    return [
+      { id: "PRIMARY", label: "Allgemein (Posteingang)", icon: <MailInbox20Regular /> },
+      { id: "CATEGORY_PROMOTIONS", label: "Werbung", icon: <Tag20Regular /> },
+      { id: "CATEGORY_SOCIAL", label: "Soziale Netzwerke", icon: <People20Regular /> },
+      { id: "CATEGORY_UPDATES", label: "Benachrichtigungen", icon: <Info20Regular /> },
+    ];
+  };
+
+  const moveTo = (accountId: string, threadId: string, target: string) => {
+    const acc = accounts.find((a) => a.id === accountId);
+    if (acc?.kind === "imap") return moveToImapFolder(accountId, threadId, target);
+    return moveToCategory(accountId, threadId, target);
+  };
+
   const renderFolderRow = (acc: Account, f: FolderDef, inFavorites: boolean) => {
     const key = `${inFavorites ? "fav" : "acc"}:${acc.id}:${f.id}`;
     const isActive = folder === f.id && activeAccount?.id === acc.id;
     const accCounts = countsByAccount[acc.id];
-    const count = f.countKey && accCounts ? accCounts[f.countKey] : 0;
+    const count = f.countLabel
+      ? accCounts?.folders?.[f.countLabel] ?? 0
+      : f.countKey && accCounts
+        ? accCounts[f.countKey] ?? 0
+        : 0;
     const pinned = isFavorite(acc.id, f.id);
     const isDropTarget =
-      f.id === "PRIMARY" ||
-      f.id === "CATEGORY_PROMOTIONS" ||
-      f.id === "CATEGORY_SOCIAL" ||
-      f.id === "CATEGORY_UPDATES" ||
-      f.id === "TRASH";
+      acc.kind === "imap"
+        ? isImapFolderLabel(f.id)
+        : f.id === "PRIMARY" ||
+          f.id === "CATEGORY_PROMOTIONS" ||
+          f.id === "CATEGORY_SOCIAL" ||
+          f.id === "CATEGORY_UPDATES" ||
+          f.id === "TRASH";
 
     return (
       <button
@@ -1593,10 +1700,12 @@ export function MailView({
           if (isDropTarget && threadRaw) {
             try {
               const payload = JSON.parse(threadRaw) as { accountId: string; threadId: string };
-              if (f.id === "TRASH") {
+              if (acc.kind === "imap" && payload.accountId !== acc.id) {
+                notify({ intent: "info", title: "Nur innerhalb eines Kontos verschiebbar" });
+              } else if (f.id === "TRASH") {
                 await trashThread(payload.accountId, payload.threadId);
               } else {
-                await moveToCategory(payload.accountId, payload.threadId, f.id);
+                await moveTo(payload.accountId, payload.threadId, f.id);
               }
             } catch {}
           }
@@ -1641,7 +1750,9 @@ export function MailView({
   const folderLabel =
     folder === "ALL_INBOXES"
       ? "Alle Posteingänge"
-      : DEFAULT_FOLDER_DEFS.find((f) => f.id === folder)?.label ?? "Posteingang";
+      : (activeAccount ? findFolderDef(activeAccount, folder)?.label : undefined) ??
+        DEFAULT_FOLDER_DEFS.find((f) => f.id === folder)?.label ??
+        folderLabelOf(folder);
 
   const shouldCollapseMiddle = !showMiddleMessages && messages.length >= 4;
   const hiddenMiddleCount = shouldCollapseMiddle ? messages.length - 3 : 0;
@@ -1713,7 +1824,7 @@ export function MailView({
                   {!sidebarPrefs.favoritesCollapsed &&
                     sidebarPrefs.favorites.map((fav) => {
                       const acc = accounts.find((a) => a.id === fav.accountId);
-                      const def = DEFAULT_FOLDER_DEFS.find((d) => d.id === fav.folderId);
+                      const def = acc ? findFolderDef(acc, fav.folderId) : undefined;
                       if (!acc || !def) return null;
                       return renderFolderRow(acc, def, true);
                     })}
@@ -1745,7 +1856,7 @@ export function MailView({
                       </span>
                       {acc.unreadCount > 0 && <span className="folder-count">{acc.unreadCount}</span>}
                     </button>
-                    {!isCollapsed && orderedFolders.map((def) => renderFolderRow(acc, def, false))}
+                    {!isCollapsed && folderDefsFor(acc).map((def) => renderFolderRow(acc, def, false))}
                   </div>
                 );
               })}
@@ -2064,54 +2175,15 @@ export function MailView({
                 </MenuTrigger>
                 <MenuPopover>
                   <MenuList>
-                    <MenuItem
-                      icon={<MailInbox20Regular />}
-                      onClick={() =>
-                        moveToCategory(
-                          latestMessage.accountId,
-                          latestMessage.threadId,
-                          "PRIMARY"
-                        )
-                      }
-                    >
-                      Allgemein (Posteingang)
-                    </MenuItem>
-                    <MenuItem
-                      icon={<Tag20Regular />}
-                      onClick={() =>
-                        moveToCategory(
-                          latestMessage.accountId,
-                          latestMessage.threadId,
-                          "CATEGORY_PROMOTIONS"
-                        )
-                      }
-                    >
-                      Werbung
-                    </MenuItem>
-                    <MenuItem
-                      icon={<People20Regular />}
-                      onClick={() =>
-                        moveToCategory(
-                          latestMessage.accountId,
-                          latestMessage.threadId,
-                          "CATEGORY_SOCIAL"
-                        )
-                      }
-                    >
-                      Soziale Netzwerke
-                    </MenuItem>
-                    <MenuItem
-                      icon={<Info20Regular />}
-                      onClick={() =>
-                        moveToCategory(
-                          latestMessage.accountId,
-                          latestMessage.threadId,
-                          "CATEGORY_UPDATES"
-                        )
-                      }
-                    >
-                      Benachrichtigungen
-                    </MenuItem>
+                    {moveTargetsFor(latestMessage.accountId).map((target) => (
+                      <MenuItem
+                        key={target.id}
+                        icon={target.icon as ReactElement}
+                        onClick={() => moveTo(latestMessage.accountId, latestMessage.threadId, target.id)}
+                      >
+                        {target.label}
+                      </MenuItem>
+                    ))}
                   </MenuList>
                 </MenuPopover>
               </Menu>

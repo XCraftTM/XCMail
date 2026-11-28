@@ -49,6 +49,7 @@ fn test_db(account_id: &str) -> (Arc<Database>, ImapAccountConfig, std::path::Pa
         provider: None,
         folders: FolderRoles::default(),
         server_saves_sent: false,
+        delimiter: None,
     };
     db.upsert_imap_config(&config).unwrap();
     (db, config, dir)
@@ -316,6 +317,52 @@ Content-Disposition: attachment; filename=\"r.pdf\"\r\nContent-Transfer-Encoding
     let (count, texts) = inbox_text(format!("{other}@localhost")).await;
     assert_eq!(count, 1, "Bcc recipient got the mail");
     assert!(!texts[0].contains(&other), "Bcc recipient is not named in the mail");
+
+    let _ = s.logout().await;
+    let _ = admin.logout().await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+
+#[tokio::test]
+#[ignore]
+async fn greenmail_custom_folders_are_synced_and_removed() {
+    let user = format!("u{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+    let mut admin = session(&user).await;
+    admin.create("Projekte").await.unwrap();
+    admin.create("Kunden &- Partner").await.unwrap();
+    admin.append("Projekte", None, None, mail("p1", "Projektplan", "", "Meilensteine")).await.unwrap();
+    admin.append("INBOX", None, None, mail("i1", "Hallo", "", "Text")).await.unwrap();
+
+    let (db, mut config, dir) = test_db(&user);
+    let mut s = session(&user).await;
+    sync_with_session(&mut s, &db, &user, &mut config).await.unwrap();
+    let names = db.imap_folder_names(&user).unwrap();
+    assert!(names.contains(&"Projekte".to_string()), "{names:?}");
+    assert!(names.contains(&"Kunden &- Partner".to_string()), "{names:?}");
+    assert!(config.delimiter.is_some());
+    let in_folder = db.list_threads(Some(&user), "FOLDER:Projekte", None, 10).unwrap();
+    assert_eq!(in_folder.len(), 1);
+    assert_eq!(super::folders::display_name("Kunden &- Partner", config.delimiter.as_deref()), "Kunden & Partner");
+    let counts = db.get_folder_counts(Some(&user)).unwrap();
+    assert_eq!(counts.folders.get("FOLDER:Projekte"), Some(&1));
+    assert_eq!(counts.inbox, 1);
+
+    // Move into a custom folder and back, as "Verschieben nach" does.
+    let hallo = all_messages(&db, &user).into_iter().find(|m| m.subject == "Hallo").unwrap();
+    change(&mut s, &db, &mut config, &user, &[hallo], &["FOLDER:Projekte"], &["INBOX"]).await;
+    sync_with_session(&mut s, &db, &user, &mut config).await.unwrap();
+    assert_eq!(db.list_threads(Some(&user), "FOLDER:Projekte", None, 10).unwrap().len(), 2);
+    assert_eq!(db.list_threads(Some(&user), "INBOX", None, 10).unwrap().len(), 0);
+
+    // Folder deleted on the server: its local copies go too.
+    admin.delete("Projekte").await.unwrap();
+    // Every sync in the app runs on a new session (this one still had the folder selected).
+    let _ = s.logout().await;
+    let mut s = session(&user).await;
+    sync_with_session(&mut s, &db, &user, &mut config).await.unwrap();
+    assert!(!db.imap_folder_names(&user).unwrap().contains(&"Projekte".to_string()));
+    assert_eq!(db.list_threads(Some(&user), "FOLDER:Projekte", None, 10).unwrap().len(), 0);
 
     let _ = s.logout().await;
     let _ = admin.logout().await;

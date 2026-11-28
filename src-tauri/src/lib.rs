@@ -401,7 +401,7 @@ async fn modify_thread_labels(
     remove_labels: Vec<String>,
 ) -> Result<(), String> {
     if let Some((config, password)) = imap_context(&state, &account_id).await? {
-        let messages = imap_thread_messages(&state, &account_id, &thread_id).await?;
+        let messages = imap_thread_messages_fresh(&state, &account_id, &thread_id, &config, &password).await?;
         return imap_label_change(&state, &account_id, config, password, messages, add_labels, remove_labels).await;
     }
     let add_refs: Vec<&str> = add_labels.iter().map(|s| s.as_str()).collect();
@@ -429,7 +429,7 @@ async fn trash_thread(state: State<'_, AppState>, account_id: String, thread_id:
     let (acc, tid) = (account_id.clone(), thread_id.clone());
     let was_in_inbox = db_call(&state.db, move |db| db.thread_has_label(&acc, &tid, "INBOX")).await?;
     if let Some((config, password)) = imap_context(&state, &account_id).await? {
-        let messages = imap_thread_messages(&state, &account_id, &thread_id).await?;
+        let messages = imap_thread_messages_fresh(&state, &account_id, &thread_id, &config, &password).await?;
         imap_label_change(&state, &account_id, config, password, messages, vec!["TRASH".into()], vec!["INBOX".into()]).await?;
         return Ok(was_in_inbox);
     }
@@ -458,7 +458,7 @@ async fn untrash_thread(
     restore_inbox: bool,
 ) -> Result<(), String> {
     if let Some((config, password)) = imap_context(&state, &account_id).await? {
-        let messages: Vec<MailMessage> = imap_thread_messages(&state, &account_id, &thread_id)
+        let messages: Vec<MailMessage> = imap_thread_messages_fresh(&state, &account_id, &thread_id, &config, &password)
             .await?
             .into_iter()
             .filter(|m| m.label_ids.iter().any(|l| l == "TRASH"))
@@ -1362,6 +1362,32 @@ async fn imap_thread_messages(state: &AppState, account_id: &str, thread_id: &st
     db_call(&state.db, move |db| db.get_thread_messages(&acc, &tid)).await
 }
 
+/// The thread's messages with their current server positions. Right after a move the local
+/// copies still carry their old folder/UID (the follow-up sync runs a moment later); acting on
+/// them then would miss. In that case the account is synced first.
+async fn imap_thread_messages_fresh(
+    state: &AppState,
+    account_id: &str,
+    thread_id: &str,
+    config: &ImapAccountConfig,
+    password: &str,
+) -> Result<Vec<MailMessage>, String> {
+    let messages = imap_thread_messages(state, account_id, thread_id).await?;
+    let stale = messages.iter().any(|m| {
+        imap::folders::split_message_id(&m.id).is_some_and(|(folder, _, _)| {
+            !m.label_ids.contains(&imap::folders::label_for_folder(folder, &config.folders))
+        })
+    });
+    if !stale {
+        return Ok(messages);
+    }
+    let id = account_id.to_string();
+    if let Some(account) = db_call(&state.db, move |db| db.get_account(&id)).await? {
+        let _ = imap::sync::sync_account(&state.db, &account, password).await;
+    }
+    imap_thread_messages(state, account_id, thread_id).await
+}
+
 async fn imap_message(state: &AppState, account_id: &str, message_id: &str) -> Result<Vec<MailMessage>, String> {
     let (acc, mid) = (account_id.to_string(), message_id.to_string());
     Ok(db_call(&state.db, move |db| db.get_message(&acc, &mid)).await?.into_iter().collect())
@@ -1523,6 +1549,7 @@ async fn add_imap_account(state: State<'_, AppState>, request: ImapAccountReques
         provider: request.provider.clone(),
         folders: test.folders,
         server_saves_sent: request.server_saves_sent,
+        delimiter: None,
     };
     state.auth.save_password(&id, &request.password)?;
     let (to_store, cfg) = (account.clone(), config);
@@ -1534,6 +1561,25 @@ async fn add_imap_account(state: State<'_, AppState>, request: ImapAccountReques
     // Start instant delivery for it right away (or reconnect with the new password).
     state.idle.kick();
     Ok(account)
+}
+
+/// Folders of a plain mail account for the sidebar (standard folders and the user's own).
+#[tauri::command]
+async fn list_imap_folders(state: State<'_, AppState>, account_id: String) -> Result<Vec<ImapFolderInfo>, String> {
+    let id = account_id.clone();
+    let Some(config) = db_call(&state.db, move |db| db.get_imap_config(&id)).await? else {
+        return Ok(Vec::new());
+    };
+    let names = db_call(&state.db, move |db| db.imap_folder_names(&account_id)).await?;
+    let delimiter = config.delimiter.as_deref();
+    Ok(names
+        .iter()
+        .map(|name| ImapFolderInfo {
+            label: imap::folders::label_for_folder(name, &config.folders),
+            name: imap::folders::display_name(name, delimiter),
+            role: (config.folders.archive.as_deref() == Some(name.as_str())).then(|| "archive".to_string()),
+        })
+        .collect())
 }
 
 /// Server settings of a plain mail account (without the password), to edit them.
@@ -1748,6 +1794,7 @@ pub fn run() {
             discover_mail_servers,
             add_imap_account,
             get_imap_account_settings,
+            list_imap_folders,
             remove_imported_client_config,
             get_folder_counts,
             list_threads,

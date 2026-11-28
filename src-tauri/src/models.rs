@@ -90,6 +90,21 @@ pub struct ImapAccountConfig {
     /// the Sent folder after sending.
     #[serde(default)]
     pub server_saves_sent: bool,
+    /// Hierarchy delimiter of folder names ("/" or "."), learned from the folder list.
+    #[serde(default)]
+    pub delimiter: Option<String>,
+}
+
+/// One folder of an IMAP account for the sidebar.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImapFolderInfo {
+    /// Local label of its messages: INBOX, SENT, DRAFT, TRASH, SPAM or FOLDER:<raw name>.
+    pub label: String,
+    /// Name for display (decoded, without "INBOX." prefix, levels joined with " / ").
+    pub name: String,
+    /// "archive" for the archive folder (shown with the standard folders).
+    pub role: Option<String>,
 }
 
 /// What the "Konto hinzufügen" dialog sends for a plain mail account.
@@ -210,6 +225,12 @@ pub struct MailThreadSummary {
 #[serde(rename_all = "camelCase")]
 pub struct FolderCounts {
     pub all_inboxes: i64,
+    /// Unread in this account's inbox (the IMAP accounts' "Posteingang").
+    #[serde(default)]
+    pub inbox: i64,
+    /// Unread per IMAP folder label ("FOLDER:<name>").
+    #[serde(default)]
+    pub folders: std::collections::HashMap<String, i64>,
     pub primary: i64,
     pub promotions: i64,
     pub social: i64,

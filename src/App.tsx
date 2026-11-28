@@ -166,6 +166,11 @@ export function App() {
   const [updateDismissed, setUpdateDismissed] = useState(false);
   const [updateProgress, setUpdateProgress] = useState<number | null | undefined>(undefined);
 
+  // Calendar and contacts exist only for Google accounts (plain mail accounts have neither).
+  const googleAccounts = accounts.filter((a) => a.kind !== "imap");
+  const googleActiveAccount =
+    activeAccount && activeAccount.kind !== "imap" ? activeAccount : googleAccounts.find((a) => a.isDefault) ?? googleAccounts[0] ?? null;
+
   const notify = useNotify();
   const searchInputRef = useRef<HTMLInputElement>(null);
   const composeTabsRef = useRef(composeTabs);
@@ -645,8 +650,8 @@ export function App() {
           {visitedSections.has("calendar") && (
             <div style={{ display: section === "calendar" ? "contents" : "none" }}>
               <CalendarView
-                accounts={accounts}
-                activeAccount={activeAccount}
+                accounts={googleAccounts}
+                activeAccount={googleActiveAccount}
                 sidebarOpen={calendarSidebarOpen}
                 onToggleSidebar={() => setCalendarSidebarOpen((v) => !v)}
                 refreshTick={refreshTick}
@@ -658,7 +663,7 @@ export function App() {
 
           {section === "contacts" && (
             <ContactsView
-              activeAccount={activeAccount}
+              activeAccount={googleActiveAccount}
               refreshTick={refreshTick}
               onMailToContact={(email) => openComposeTab({ to: email })}
             />
