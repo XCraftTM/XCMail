@@ -246,7 +246,10 @@ pub fn build_sandboxed_html(
     overflow-x: auto;
   }}
   a {{ color: #0f6cbd; }}
-  img {{ max-width: 100%; height: auto; }}
+  /* height:auto keeps the aspect ratio when max-width shrinks an image, but only for images
+     that set a width: on height-only images it would discard the height (huge logos). */
+  img {{ max-width: 100%; }}
+  img[width] {{ height: auto; }}
   table {{ max-width: 100% !important; }}
   pre, code {{ font-family: 'Cascadia Code', Consolas, monospace; white-space: pre-wrap; }}
   blockquote {{ margin: 8px 0; padding-left: 12px; border-left: 3px solid #d1d1d1; opacity: 0.85; }}

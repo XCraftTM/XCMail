@@ -6,15 +6,20 @@ use std::sync::Mutex;
 /// Schema version stored in `PRAGMA user_version`; see `migrate`.
 const SCHEMA_VERSION: i64 = 2;
 
-/// Which messages belong to the "Primary" folder: in the inbox and not sorted into
-/// Promotions / Social / Updates. Shared by `list_threads` and `get_folder_counts`, so the
-/// unread badge always matches the list.
+/// Which messages belong to the "Primary" folder: in the inbox and either not sorted into
+/// Promotions / Social / Updates, or listed by Gmail's `category:primary` search (see
+/// `gmail_primary`: Gmail shows e.g. security alerts in Primary although their label is
+/// CATEGORY_UPDATES). Shared by `list_threads` and `get_folder_counts`, so the unread badge
+/// always matches the list.
 const PRIMARY_FILTER_SQL: &str = "INNER JOIN message_labels ml ON ml.account_id = m.account_id AND ml.message_id = m.id AND ml.label_id = 'INBOX'
-     AND NOT EXISTS (SELECT 1 FROM message_labels mlc WHERE mlc.account_id = m.account_id AND mlc.message_id = m.id AND mlc.label_id IN ('CATEGORY_PROMOTIONS','CATEGORY_SOCIAL','CATEGORY_UPDATES'))";
+     AND (EXISTS (SELECT 1 FROM gmail_primary gp WHERE gp.account_id = m.account_id AND gp.message_id = m.id)
+          OR NOT EXISTS (SELECT 1 FROM message_labels mlc WHERE mlc.account_id = m.account_id AND mlc.message_id = m.id AND mlc.label_id IN ('CATEGORY_PROMOTIONS','CATEGORY_SOCIAL','CATEGORY_UPDATES')))";
 
 /// Gmail's category tabs (Werbung, Soziale Netzwerke, …) show only conversations that are
-/// still in the inbox: archived or trashed mail keeps its CATEGORY_* label but leaves the tab.
-const IN_INBOX_SQL: &str = "AND EXISTS (SELECT 1 FROM message_labels mi WHERE mi.account_id = m.account_id AND mi.message_id = m.id AND mi.label_id = 'INBOX')";
+/// still in the inbox (archived or trashed mail keeps its CATEGORY_* label but leaves the
+/// tab), and not the ones Gmail shows in Primary instead.
+const IN_INBOX_SQL: &str = "AND EXISTS (SELECT 1 FROM message_labels mi WHERE mi.account_id = m.account_id AND mi.message_id = m.id AND mi.label_id = 'INBOX')
+     AND NOT EXISTS (SELECT 1 FROM gmail_primary gp WHERE gp.account_id = m.account_id AND gp.message_id = m.id)";
 
 /// Starred, Important and "Alle E-Mails" leave out mail in the trash and in spam.
 const NOT_TRASH_SPAM_SQL: &str = "AND NOT EXISTS (SELECT 1 FROM message_labels ml2 WHERE ml2.account_id = m.account_id AND ml2.message_id = m.id AND ml2.label_id IN ('TRASH','SPAM'))";
@@ -33,6 +38,21 @@ fn folder_extra_sql(folder: &str) -> &'static str {
         NOT_TRASH_SPAM_SQL
     } else {
         ""
+    }
+}
+
+/// Join, extra condition and `:label` value that select the messages of a folder view
+/// (shared by the list and `oldest_date_in_folder`).
+fn folder_view_sql(folder: &str) -> (&'static str, &'static str, Option<&str>) {
+    match folder {
+        "ALL_INBOXES" | "INBOX" => (
+            "INNER JOIN message_labels ml ON ml.account_id = m.account_id AND ml.message_id = m.id AND ml.label_id = 'INBOX'",
+            "",
+            None,
+        ),
+        "PRIMARY" => (PRIMARY_FILTER_SQL, "", None),
+        "ALL" => ("", NOT_TRASH_SPAM_SQL, None),
+        other => (LABEL_JOIN_SQL, folder_extra_sql(other), Some(other)),
     }
 }
 
@@ -108,6 +128,16 @@ impl Database {
             );
 
             CREATE INDEX IF NOT EXISTS ix_msg_labels ON message_labels(account_id, label_id, message_id);
+
+            -- Google messages Gmail's category:primary search lists (see PRIMARY_FILTER_SQL).
+            -- Kept apart from message_labels, which every label update rewrites. No schema
+            -- version: older versions just ignore the table.
+            CREATE TABLE IF NOT EXISTS gmail_primary (
+                account_id TEXT NOT NULL,
+                message_id TEXT NOT NULL,
+                PRIMARY KEY (account_id, message_id),
+                FOREIGN KEY (account_id, message_id) REFERENCES messages(account_id, id) ON DELETE CASCADE
+            );
 
             CREATE TABLE IF NOT EXISTS attachments (
                 account_id TEXT NOT NULL,
@@ -188,6 +218,7 @@ impl Database {
         .map_err(|e| e.to_string())?;
 
         migrate(&conn)?;
+        run_repairs(&conn)?;
 
         let read = Connection::open_with_flags(
             path,
@@ -582,6 +613,92 @@ impl Database {
         tx.commit().map_err(|e| e.to_string())
     }
 
+    /// Date of the oldest locally stored message in one account's folder view (same filter as
+    /// `list_threads`); None when the folder holds nothing locally.
+    pub fn oldest_date_in_folder(&self, account_id: &str, folder: &str) -> Result<Option<i64>, String> {
+        let (join_label, where_extra, label_param) = folder_view_sql(folder);
+        let conn = self.reader()?;
+        let sql = format!("SELECT MIN(m.date_unix_ms) FROM messages m {join_label} WHERE m.account_id = :acc {where_extra}");
+        let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+        let mut named: Vec<(&str, &dyn rusqlite::ToSql)> = vec![(":acc", &account_id)];
+        if let Some(l) = label_param.as_ref() {
+            named.push((":label", l));
+        }
+        stmt.query_row(named.as_slice(), |r| r.get::<_, Option<i64>>(0)).map_err(|e| e.to_string())
+    }
+
+    /// Records which inbox messages Gmail shows in Primary. `listed` are the ids of the newest
+    /// `category:primary` results; with `complete` they are all of them. Stored messages from
+    /// the oldest listed one on (all with `complete`) are in Primary exactly when listed;
+    /// older ones keep what an earlier refresh found.
+    pub fn set_gmail_primary(&self, account_id: &str, listed: &[String], complete: bool) -> Result<(), String> {
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let mut from_ms = i64::MIN;
+        if !complete {
+            let mut stmt = tx
+                .prepare_cached("SELECT date_unix_ms FROM messages WHERE account_id = ?1 AND id = ?2")
+                .map_err(|e| e.to_string())?;
+            let mut oldest = None::<i64>;
+            for id in listed {
+                if let Some(ms) = stmt.query_row(params![account_id, id], |r| r.get::<_, i64>(0)).optional().map_err(|e| e.to_string())? {
+                    oldest = Some(oldest.map_or(ms, |o| o.min(ms)));
+                }
+            }
+            // None of the listed messages is stored: nothing to compare yet.
+            let Some(o) = oldest else { return Ok(()) };
+            from_ms = o;
+        }
+        tx.execute(
+            "DELETE FROM gmail_primary WHERE account_id = ?1 AND message_id IN
+             (SELECT id FROM messages WHERE account_id = ?1 AND date_unix_ms >= ?2)",
+            params![account_id, from_ms],
+        )
+        .map_err(|e| e.to_string())?;
+        {
+            let mut insert = tx
+                .prepare_cached(
+                    "INSERT OR IGNORE INTO gmail_primary (account_id, message_id)
+                     SELECT account_id, id FROM messages WHERE account_id = ?1 AND id = ?2",
+                )
+                .map_err(|e| e.to_string())?;
+            for id in listed {
+                insert.execute(params![account_id, id]).map_err(|e| e.to_string())?;
+            }
+        }
+        tx.commit().map_err(|e| e.to_string())
+    }
+
+    /// Marks stored messages as shown in Gmail's Primary tab (older mail loaded for it).
+    pub fn mark_gmail_primary(&self, account_id: &str, ids: &[String]) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut insert = conn
+            .prepare_cached(
+                "INSERT OR IGNORE INTO gmail_primary (account_id, message_id)
+                 SELECT account_id, id FROM messages WHERE account_id = ?1 AND id = ?2",
+            )
+            .map_err(|e| e.to_string())?;
+        for id in ids {
+            insert.execute(params![account_id, id]).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    /// The ids among `ids` that are already stored for the account.
+    pub fn known_message_ids(&self, account_id: &str, ids: &[String]) -> Result<std::collections::HashSet<String>, String> {
+        let conn = self.reader()?;
+        let mut stmt = conn
+            .prepare_cached("SELECT 1 FROM messages WHERE account_id = ?1 AND id = ?2")
+            .map_err(|e| e.to_string())?;
+        let mut known = std::collections::HashSet::new();
+        for id in ids {
+            if stmt.exists(params![account_id, id]).map_err(|e| e.to_string())? {
+                known.insert(id.clone());
+            }
+        }
+        Ok(known)
+    }
+
     /// Locally stored messages of one IMAP folder as (id, uid_validity, uid). Message ids are
     /// `<folder>/<uidvalidity>/<uid>` (see `imap::folders::message_id`).
     pub fn imap_message_ids_in_folder(&self, account_id: &str, folder: &str) -> Result<Vec<(String, u32, u32)>, String> {
@@ -849,16 +966,7 @@ impl Database {
         let conn = self.reader()?;
         let is_unified = folder == "ALL_INBOXES" || account_id.is_none();
 
-        let (join_label, where_extra, label_param): (&str, &str, Option<&str>) = match folder {
-            "ALL_INBOXES" => (
-                "INNER JOIN message_labels ml ON ml.account_id = m.account_id AND ml.message_id = m.id AND ml.label_id = 'INBOX'",
-                "",
-                None,
-            ),
-            "PRIMARY" => (PRIMARY_FILTER_SQL, "", None),
-            "ALL" => ("", NOT_TRASH_SPAM_SQL, None),
-            other => (LABEL_JOIN_SQL, folder_extra_sql(other), Some(other)),
-        };
+        let (join_label, where_extra, label_param) = folder_view_sql(folder);
 
         let fts_query = search_query
             .map(build_fts_query)
@@ -1564,6 +1672,74 @@ fn migrate(conn: &Connection) -> Result<(), String> {
     Ok(())
 }
 
+/// One-time fixes of stored data. Unlike schema steps they don't raise `user_version`, so
+/// older XCMail versions can still open the database. Each fix runs once and is recorded in
+/// `repairs`, all or nothing.
+fn run_repairs(conn: &Connection) -> Result<(), String> {
+    conn.execute_batch("CREATE TABLE IF NOT EXISTS repairs (name TEXT PRIMARY KEY)")
+        .map_err(|e| e.to_string())?;
+    let done = |name: &str| -> Result<bool, String> {
+        conn.query_row("SELECT 1 FROM repairs WHERE name = ?1", [name], |_| Ok(()))
+            .optional()
+            .map(|r| r.is_some())
+            .map_err(|e| e.to_string())
+    };
+    const DOUBLE_DECODED: &str = "gmail_double_decoded_bodies";
+    if !done(DOUBLE_DECODED)? {
+        conn.execute_batch("BEGIN IMMEDIATE").map_err(|e| e.to_string())?;
+        let res = repair_double_decoded_bodies(conn).and_then(|()| {
+            conn.execute("INSERT INTO repairs (name) VALUES (?1)", [DOUBLE_DECODED])
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        });
+        match res {
+            Ok(()) => conn.execute_batch("COMMIT").map_err(|e| e.to_string())?,
+            Err(e) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                return Err(e);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Google messages whose part declared ISO-8859-1/windows-1252 were stored with umlauts
+/// as "Ã¼" up to 0.5.1 (see `gmail::decode_text_bytes`). Fixes body text and HTML, and the
+/// search index for the body text.
+fn repair_double_decoded_bodies(conn: &Connection) -> Result<(), String> {
+    let rows: Vec<(String, String, String, String, Option<i64>)> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT m.account_id, m.id, m.body_text, m.body_html, m.fts_rowid FROM messages m
+                 JOIN accounts a ON a.id = m.account_id WHERE a.kind = 'google'",
+            )
+            .map_err(|e| e.to_string())?;
+        let mapped = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+            .map_err(|e| e.to_string())?;
+        mapped.collect::<Result<_, _>>().map_err(|e| e.to_string())?
+    };
+    for (account_id, id, body_text, body_html, fts_rowid) in rows {
+        let text = crate::gmail::repair_double_decoded(&body_text);
+        let html = crate::gmail::repair_double_decoded(&body_html);
+        if text.is_none() && html.is_none() {
+            continue;
+        }
+        let text = text.unwrap_or(body_text);
+        let html = html.unwrap_or(body_html);
+        conn.execute(
+            "UPDATE messages SET body_text = ?1, body_html = ?2 WHERE account_id = ?3 AND id = ?4",
+            rusqlite::params![text, html, account_id, id],
+        )
+        .map_err(|e| e.to_string())?;
+        if let Some(rowid) = fts_rowid {
+            conn.execute("UPDATE messages_fts SET body_text = ?1 WHERE rowid = ?2", rusqlite::params![text, rowid])
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
 /// Runs one migration step and sets `user_version` to `version`, all or nothing.
 fn run_in_transaction(
     conn: &Connection,
@@ -1749,6 +1925,87 @@ mod tests {
 
     fn count(db: &Database, sql: &str) -> i64 {
         db.conn.lock().unwrap().query_row(sql, [], |r| r.get(0)).unwrap()
+    }
+
+    #[test]
+    fn gmail_primary_search_overrides_category_labels() {
+        let (path, dir) = temp_db_path();
+        let db = Database::open(&path).unwrap();
+        db.upsert_account(&account("u1")).unwrap();
+        let in_tab = |id: &str, cat: &str, ms: i64| {
+            let mut m = msg("u1", id, id, "x");
+            m.label_ids = vec!["INBOX".into(), cat.into()];
+            m.date_unix_ms = ms;
+            m
+        };
+        db.upsert_messages(&[
+            in_tab("alert", "CATEGORY_UPDATES", 3_000),
+            in_tab("views", "CATEGORY_UPDATES", 2_000),
+            in_tab("old", "CATEGORY_UPDATES", 1_000),
+            in_tab("mine", "CATEGORY_PERSONAL", 2_500),
+        ])
+        .unwrap();
+        let tab = |f: &str| -> Vec<String> {
+            let mut ids: Vec<String> = db.list_threads(Some("u1"), f, None, 50).unwrap().into_iter().map(|t| t.latest_message_id).collect();
+            ids.sort();
+            ids
+        };
+        assert_eq!(tab("PRIMARY"), vec!["mine"]);
+
+        // Gmail lists the alert (and "mine") as Primary; "views" stays in Updates. "old" is
+        // older than every listed message, so an incomplete refresh doesn't decide it.
+        db.set_gmail_primary("u1", &["alert".into(), "mine".into()], false).unwrap();
+        assert_eq!(tab("PRIMARY"), vec!["alert", "mine"]);
+        assert_eq!(tab("CATEGORY_UPDATES"), vec!["old", "views"]);
+        assert_eq!(db.get_folder_counts(Some("u1")).unwrap().primary, 0);
+
+        // Loaded for Primary later; a label update doesn't drop the mark.
+        db.mark_gmail_primary("u1", &["old".into()]).unwrap();
+        db.update_message_labels("u1", "old", &["INBOX".into(), "CATEGORY_UPDATES".into(), "UNREAD".into()]).unwrap();
+        assert_eq!(tab("CATEGORY_UPDATES"), vec!["views"]);
+        assert_eq!(db.get_folder_counts(Some("u1")).unwrap().primary, 1);
+
+        // A complete refresh decides everything: the alert moved back to Updates.
+        db.set_gmail_primary("u1", &["mine".into()], true).unwrap();
+        assert_eq!(tab("PRIMARY"), vec!["mine"]);
+        assert_eq!(db.oldest_date_in_folder("u1", "CATEGORY_UPDATES").unwrap(), Some(1_000));
+        assert_eq!(db.oldest_date_in_folder("u1", "SPAM").unwrap(), None);
+
+        // Deleting a message removes its mark.
+        db.delete_message("u1", "mine").unwrap();
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM gmail_primary"), 0);
+        drop(db);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn repairs_double_decoded_google_bodies_once() {
+        let (path, dir) = temp_db_path();
+        {
+            let db = Database::open(&path).unwrap();
+            db.upsert_account(&account("u1")).unwrap();
+            let mut broken = msg("u1", "m1", "Kleinanzeigen", "SchÃ¼tze dich vor Betrug");
+            broken.body_html = "<p>VerstÃ¶ÃŸen</p>".into();
+            let ok = msg("u1", "m2", "Hallo", "Grüße aus Bayern");
+            db.upsert_messages(&[broken, ok]).unwrap();
+            // As written by 0.5.1: the repair has not run for these rows yet.
+            db.conn.lock().unwrap().execute("DELETE FROM repairs", []).unwrap();
+        }
+        let db = Database::open(&path).unwrap();
+        let body = |id: &str| -> (String, String) {
+            db.conn.lock().unwrap()
+                .query_row("SELECT body_text, body_html FROM messages WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+        };
+        assert_eq!(body("m1"), ("Schütze dich vor Betrug".into(), "<p>Verstößen</p>".into()));
+        assert_eq!(body("m2").0, "Grüße aus Bayern");
+        let fts: String = db.conn.lock().unwrap()
+            .query_row("SELECT f.body_text FROM messages_fts f JOIN messages m ON m.fts_rowid = f.rowid WHERE m.id = 'm1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(fts, "Schütze dich vor Betrug");
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM repairs"), 1);
+        drop(db);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -2136,7 +2393,7 @@ mod real_db_check {
         let version: i64 = db.reader().unwrap().query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
         println!("schema {version}, {} accounts", accounts.len());
         assert_eq!(version, SCHEMA_VERSION);
-        assert!(accounts.iter().all(|a| a.kind == AccountKind::Google));
+        println!("repairs: {:?}", db.reader().unwrap().query_row("SELECT COUNT(*) FROM repairs", [], |r| r.get::<_, i64>(0)));
         for a in &accounts {
             let threads = db.list_threads(Some(&a.id), "PRIMARY", None, 5).unwrap();
             println!("account …{}: {} unread, {} threads in Allgemein (first page)", &a.id[a.id.len().saturating_sub(4)..], a.unread_count, threads.len());

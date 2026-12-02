@@ -6,14 +6,73 @@ use std::io::Cursor;
 /// preserving any white pixels inside the subject/logo.
 /// Returns `Some(png_bytes)` if a white border was detected and removed, or `None` if unchanged.
 pub fn remove_white_border_bg(bytes: &[u8]) -> Option<Vec<u8>> {
-    let img = image::load_from_memory(bytes).ok()?;
-    let mut rgba = img.to_rgba8();
-    let (w, h) = rgba.dimensions();
+    let mut rgba = load_for_processing(bytes)?;
+    strip_white_border(&mut rgba).then(|| encode_png(rgba)).flatten()
+}
 
+/// Prepares an image for the dark mail canvas: removes a white border (see above) and turns
+/// dark artwork on a transparent background (black logos and icons, also after the white
+/// border is gone) light, since it would vanish on the dark background otherwise.
+/// None if neither applies.
+pub fn adapt_for_dark_canvas(bytes: &[u8]) -> Option<Vec<u8>> {
+    let mut rgba = load_for_processing(bytes)?;
+    let stripped = strip_white_border(&mut rgba);
+    let lightened = lighten_dark_on_transparent(&mut rgba);
+    if stripped || lightened {
+        encode_png(rgba)
+    } else {
+        None
+    }
+}
+
+fn load_for_processing(bytes: &[u8]) -> Option<image::RgbaImage> {
+    let rgba = image::load_from_memory(bytes).ok()?.to_rgba8();
+    let (w, h) = rgba.dimensions();
     // Skip tiny 1px tracking pixels or huge high-res photographs
     if w < 8 || h < 8 || w > 1200 || h > 1200 {
         return None;
     }
+    Some(rgba)
+}
+
+fn encode_png(rgba: image::RgbaImage) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    image::DynamicImage::ImageRgba8(rgba)
+        .write_to(&mut Cursor::new(&mut out), ImageFormat::Png)
+        .ok()?;
+    Some(out)
+}
+
+/// Inverts the colours of images that are mostly dark artwork on a transparent background
+/// (keeps alpha). Returns whether it changed the image.
+fn lighten_dark_on_transparent(rgba: &mut image::RgbaImage) -> bool {
+    let total = rgba.width() as u64 * rgba.height() as u64;
+    let (mut transparent, mut opaque, mut dark) = (0u64, 0u64, 0u64);
+    for p in rgba.pixels() {
+        if p[3] < 40 {
+            transparent += 1;
+        } else {
+            opaque += 1;
+            let lum = (299 * p[0] as u32 + 587 * p[1] as u32 + 114 * p[2] as u32) / 1000;
+            if lum < 90 {
+                dark += 1;
+            }
+        }
+    }
+    let applies = transparent * 100 >= total * 15 && opaque * 100 >= total && dark * 100 >= opaque * 70;
+    if applies {
+        for p in rgba.pixels_mut() {
+            if p[3] > 0 {
+                *p = Rgba([255 - p[0], 255 - p[1], 255 - p[2], p[3]]);
+            }
+        }
+    }
+    applies
+}
+
+/// The flood fill behind `remove_white_border_bg`; returns whether a border was removed.
+fn strip_white_border(rgba: &mut image::RgbaImage) -> bool {
+    let (w, h) = rgba.dimensions();
 
     let is_near_white = |p: Rgba<u8>| -> bool {
         if p[3] < 220 {
@@ -54,7 +113,7 @@ pub fn remove_white_border_bg(bytes: &[u8]) -> Option<Vec<u8>> {
 
     // Require at least 55% of the outer border to be near-white
     if border_total == 0 || (border_white as f32 / border_total as f32) < 0.55 {
-        return None;
+        return false;
     }
 
     // BFS flood-fill from white border pixels only (interior white stays untouched!)
@@ -115,10 +174,42 @@ pub fn remove_white_border_bg(bytes: &[u8]) -> Option<Vec<u8>> {
         }
     }
 
-    let mut out = Vec::new();
-    let mut cursor = Cursor::new(&mut out);
-    image::DynamicImage::ImageRgba8(rgba)
-        .write_to(&mut cursor, ImageFormat::Png)
-        .ok()?;
-    Some(out)
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn png(img: image::RgbaImage) -> Vec<u8> {
+        encode_png(img).unwrap()
+    }
+
+    #[test]
+    fn dark_icon_on_transparent_becomes_light() {
+        // Black ring on a transparent background, like Instagram's device icon.
+        let img = image::RgbaImage::from_fn(40, 40, |x, y| {
+            let d = ((x as i32 - 20).pow(2) + (y as i32 - 20).pow(2)) as f32;
+            if (12.0..16.0).contains(&d.sqrt()) { Rgba([0, 0, 0, 255]) } else { Rgba([0, 0, 0, 0]) }
+        });
+        let out = image::load_from_memory(&adapt_for_dark_canvas(&png(img)).unwrap()).unwrap().to_rgba8();
+        assert_eq!(*out.get_pixel(20, 6), Rgba([255, 255, 255, 255]));
+        assert_eq!(out.get_pixel(20, 20)[3], 0);
+    }
+
+    #[test]
+    fn black_logo_on_white_box_is_cut_out_and_lightened() {
+        let img = image::RgbaImage::from_fn(40, 20, |x, _| if (10..30).contains(&x) { Rgba([10, 10, 10, 255]) } else { Rgba([255, 255, 255, 255]) });
+        let out = image::load_from_memory(&adapt_for_dark_canvas(&png(img)).unwrap()).unwrap().to_rgba8();
+        assert_eq!(out.get_pixel(2, 10)[3], 0);
+        assert_eq!(*out.get_pixel(20, 10), Rgba([245, 245, 245, 255]));
+    }
+
+    #[test]
+    fn photos_and_colourful_icons_stay() {
+        let photo = image::RgbaImage::from_fn(40, 40, |x, y| Rgba([(x * 6) as u8, (y * 6) as u8, 90, 255]));
+        assert!(adapt_for_dark_canvas(&png(photo)).is_none());
+        let pink = image::RgbaImage::from_fn(40, 40, |x, _| if x < 20 { Rgba([230, 40, 120, 255]) } else { Rgba([0, 0, 0, 0]) });
+        assert!(adapt_for_dark_canvas(&png(pink)).is_none());
+    }
 }

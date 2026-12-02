@@ -315,6 +315,9 @@ export const api = {
     invoke<MailThreadSummary[]>("list_threads", { accountId, folder, searchQuery: searchQuery || null, limit }),
   searchGmailRemote: (accountId: string, query: string) =>
     invoke<number>("search_gmail_remote", { accountId, query }),
+  /** Fetches mail older than the stored one for a folder from the server; 0 = nothing older. */
+  loadOlderMail: (accountId: string | null, folder: string) =>
+    invoke<number>("load_older_mail", { accountId, folder }),
   getThreadMessages: (accountId: string, threadId: string) =>
     invoke<MailMessage[]>("get_thread_messages", { accountId, threadId }),
   renderMailHtml: (accountId: string, messageId: string, allowRemoteImages: boolean, darkCanvas: boolean) =>

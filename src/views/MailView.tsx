@@ -779,8 +779,14 @@ export function MailView({
   const [threads, setThreads] = useState<MailThreadSummary[]>([]);
   const [loadingThreads, setLoadingThreads] = useState(false);
   const [listError, setListError] = useState<string | null>(null);
-  // How many threads the list loads; "Ältere E-Mails laden" raises it in steps.
+  // How many threads the list loads; scrolling to the end raises it in steps.
   const [threadLimit, setThreadLimit] = useState(THREAD_PAGE_SIZE);
+  // Infinite scroll beyond the stored mail: the view (folder|account) being fetched from the
+  // server, the views where the server had nothing older, and the last failure.
+  const [olderLoadingKey, setOlderLoadingKey] = useState<string | null>(null);
+  const [olderExhausted, setOlderExhausted] = useState<ReadonlySet<string>>(() => new Set());
+  const [olderError, setOlderError] = useState<string | null>(null);
+  const threadListRef = useRef<HTMLDivElement>(null);
   const [selectedThread, setSelectedThread] = useState<MailThreadSummary | null>(null);
   const [messages, setMessages] = useState<MailMessage[]>([]);
   const [messagesLoading, setMessagesLoading] = useState(false);
@@ -1114,6 +1120,47 @@ export function MailView({
   useEffect(() => {
     loadThreads();
   }, [activeAccount?.id, accounts.length, folder, debouncedSearch, refreshTick, threadLimit]);
+
+  // Infinite scroll: near the end of the list, show more of the stored threads; once all of
+  // them are shown, fetch older mail of this folder from the server.
+  const olderViewKey = `${folder}|${folder === "ALL_INBOXES" ? "" : activeAccount?.id ?? ""}`;
+  const searching = debouncedSearch.trim() !== "";
+  const loadingOlder = olderLoadingKey === olderViewKey;
+  const olderDone = olderExhausted.has(olderViewKey);
+  const loadOlderFromServer = async () => {
+    const key = olderViewKey;
+    const accountId = folder === "ALL_INBOXES" ? null : activeAccount?.id ?? null;
+    if (folder !== "ALL_INBOXES" && !accountId) return;
+    setOlderLoadingKey(key);
+    setOlderError(null);
+    try {
+      const added = await api.loadOlderMail(accountId, folder);
+      if (added === 0) setOlderExhausted((prev) => new Set(prev).add(key));
+      else {
+        setThreadLimit((l) => l + THREAD_PAGE_SIZE);
+        await loadThreads();
+      }
+    } catch (e) {
+      setOlderError(errorText(e));
+    } finally {
+      setOlderLoadingKey((k) => (k === key ? null : k));
+    }
+  };
+  const maybeLoadMore = () => {
+    const el = threadListRef.current;
+    if (!el || loadingThreads || olderLoadingKey !== null || listError || olderError) return;
+    if (el.scrollTop + el.clientHeight < el.scrollHeight - 400) return;
+    if (threads.length >= threadLimit) setThreadLimit((l) => l + THREAD_PAGE_SIZE);
+    else if (!searching && !olderDone && loadedViewKey.current?.startsWith(`${olderViewKey}|`)) void loadOlderFromServer();
+  };
+  // A failure belongs to the folder it happened in.
+  useEffect(() => {
+    setOlderError(null);
+  }, [olderViewKey]);
+  // Also after each load: a list shorter than the pane never scrolls.
+  useEffect(() => {
+    maybeLoadMore();
+  }, [threads, loadingThreads, olderLoadingKey, olderViewKey, olderDone]);
 
   // Folder counts don't depend on the folder or the search text.
   useEffect(() => {
@@ -1909,7 +1956,13 @@ export function MailView({
           </div>
         </div>
 
-        <div className="thread-list" role="listbox" aria-label={debouncedSearch.trim() ? txt.searchResults : txt.messagesIn(folderLabel)}>
+        <div
+          ref={threadListRef}
+          className="thread-list"
+          role="listbox"
+          aria-label={debouncedSearch.trim() ? txt.searchResults : txt.messagesIn(folderLabel)}
+          onScroll={maybeLoadMore}
+        >
           {listError && (
             <MessageBar intent="error" style={{ margin: 10 }}>
               <MessageBarBody>{txt.listLoadFailed(listError)}</MessageBarBody>
@@ -1937,7 +1990,7 @@ export function MailView({
             </Skeleton>
           )}
 
-          {threads.length === 0 && !loadingThreads && !listError && (
+          {threads.length === 0 && !loadingThreads && !listError && (searching || olderDone || olderError) && (
             <div
               style={{
                 display: "flex",
@@ -2000,19 +2053,29 @@ export function MailView({
             </div>
           ))}
 
-          {/* The list is loaded in pages; a full page means there may be more. */}
-          {threads.length >= threadLimit && (
-            <div style={{ display: "flex", justifyContent: "center", padding: "12px 0 18px" }}>
-              <Button
-                appearance="secondary"
-                size="small"
-                disabled={loadingThreads}
-                icon={loadingThreads ? <Spinner size="extra-tiny" /> : undefined}
-                onClick={() => setThreadLimit((l) => l + THREAD_PAGE_SIZE)}
-              >
-                {txt.loadOlder}
-              </Button>
+          {/* End of the list: more is loaded automatically when it comes into view. */}
+          {loadingOlder && (
+            <div style={{ display: "flex", justifyContent: "center", alignItems: "center", gap: 8, padding: "12px 0 18px" }}>
+              <Spinner size="extra-tiny" />
+              <Text size={200} style={{ opacity: 0.7 }}>
+                {txt.loadingOlder}
+              </Text>
             </div>
+          )}
+          {olderError && !loadingOlder && (
+            <MessageBar intent="warning" style={{ margin: 10 }}>
+              <MessageBarBody>{txt.loadOlderFailed(olderError)}</MessageBarBody>
+              <MessageBarActions>
+                <Button size="small" onClick={() => void loadOlderFromServer()}>
+                  {txt.retry}
+                </Button>
+              </MessageBarActions>
+            </MessageBar>
+          )}
+          {olderDone && !searching && threads.length > 0 && threads.length < threadLimit && (
+            <Text as="p" size={200} align="center" style={{ opacity: 0.55, padding: "12px 0 18px", margin: 0 }}>
+              {txt.noOlder}
+            </Text>
           )}
         </div>
       </section>

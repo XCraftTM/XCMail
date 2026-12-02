@@ -930,19 +930,43 @@ fn charset_from_content_type(content_type: &str) -> Option<String> {
     })
 }
 
-/// Decodes a text part using its declared charset. The Gmail API removes the transfer
-/// encoding (base64 / quoted-printable) but keeps the original charset bytes, so
-/// ISO-8859-1 / windows-1252 mail must be converted here or umlauts turn into "�".
-/// Without a usable charset: UTF-8 if the bytes are valid UTF-8, otherwise windows-1252.
+/// Decodes a text part. The Gmail API removes the transfer encoding (base64 /
+/// quoted-printable) and usually also converts the text to UTF-8, while the part's
+/// Content-Type still names the original charset (e.g. ISO-8859-1). Decoding those UTF-8
+/// bytes as Latin-1 again turns "ü" into "Ã¼", so:
+/// - bytes that are valid UTF-8 and contain non-ASCII characters are UTF-8, whatever the
+///   header says (real Latin-1 umlauts are never valid UTF-8);
+/// - otherwise the declared charset (pure ASCII stays decodable as e.g. ISO-2022-JP);
+/// - without a usable charset: UTF-8 if valid, else windows-1252 instead of "�".
 pub fn decode_text_bytes(bytes: &[u8], charset: Option<&str>) -> String {
+    let utf8 = std::str::from_utf8(bytes).ok();
+    if let Some(s) = utf8.filter(|s| !s.is_ascii()) {
+        return s.to_string();
+    }
     if let Some(enc) = charset.and_then(|c| encoding_rs::Encoding::for_label(c.as_bytes())) {
         let (text, _, _) = enc.decode(bytes);
         return text.into_owned();
     }
-    match std::str::from_utf8(bytes) {
-        Ok(s) => s.to_string(),
-        Err(_) => encoding_rs::WINDOWS_1252.decode(bytes).0.into_owned(),
+    match utf8 {
+        Some(s) => s.to_string(),
+        None => encoding_rs::WINDOWS_1252.decode(bytes).0.into_owned(),
     }
+}
+
+/// Undoes the double decoding described at `decode_text_bytes` in text stored by older
+/// versions: "SchÃ¼tze" becomes "Schütze". Returns `None` when `text` is not such text, i.e.
+/// unless all of it maps back to windows-1252 bytes that form valid UTF-8 with non-ASCII
+/// characters. Correct text with umlauts never qualifies ("ü" alone is not valid UTF-8).
+pub fn repair_double_decoded(text: &str) -> Option<String> {
+    if text.is_ascii() {
+        return None;
+    }
+    let (bytes, _, had_errors) = encoding_rs::WINDOWS_1252.encode(text);
+    if had_errors {
+        return None;
+    }
+    let fixed = std::str::from_utf8(&bytes).ok()?;
+    (fixed != text).then(|| fixed.to_string())
 }
 
 #[cfg(test)]
@@ -1093,6 +1117,29 @@ mod charset_tests {
         assert_eq!(decode_text_bytes(&[0x47, 0x72, 0xFC, 0xDF, 0x65], None), "Grüße");
         // Unknown label behaves like no charset
         assert_eq!(decode_text_bytes("ok".as_bytes(), Some("x-unknown")), "ok");
+    }
+
+    #[test]
+    fn utf8_converted_by_gmail_despite_latin1_header() {
+        // Kleinanzeigen: Content-Type says iso-8859-1, the Gmail API hands out UTF-8.
+        let text = "Schütze dich – Verstöße, Übermittlung";
+        assert_eq!(decode_text_bytes(text.as_bytes(), Some("iso-8859-1")), text);
+        assert_eq!(decode_text_bytes(text.as_bytes(), Some("windows-1252")), text);
+        // Pure ASCII still goes through the declared charset (7-bit ISO-2022-JP: "日本").
+        assert_eq!(decode_text_bytes(b"\x1b$BF|K\\\x1b(B", Some("iso-2022-jp")), "日本");
+    }
+
+    #[test]
+    fn repairs_double_decoded_text_only() {
+        assert_eq!(
+            repair_double_decoded("SchÃ¼tze dich, VerstÃ¶ÃŸen, Ãœbermittlung").as_deref(),
+            Some("Schütze dich, Verstößen, Übermittlung")
+        );
+        assert_eq!(repair_double_decoded("â‚¬ 5").as_deref(), Some("€ 5"));
+        // Correct text, ASCII and text outside windows-1252 stay as they are.
+        assert_eq!(repair_double_decoded("Schütze dich"), None);
+        assert_eq!(repair_double_decoded("plain"), None);
+        assert_eq!(repair_double_decoded("日本 Ã¼"), None);
     }
 
     #[test]

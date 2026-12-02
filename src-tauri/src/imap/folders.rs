@@ -162,6 +162,19 @@ pub fn label_for_folder(folder: &str, roles: &FolderRoles) -> String {
     }
 }
 
+/// The server folder behind a folder view (the reverse of `label_for_folder`); None for views
+/// that span folders, like Starred.
+pub fn folder_for_label(label: &str, roles: &FolderRoles) -> Option<String> {
+    match label {
+        "INBOX" | "ALL_INBOXES" | "PRIMARY" => Some("INBOX".into()),
+        "SENT" => roles.sent.clone(),
+        "DRAFT" => roles.drafts.clone(),
+        "TRASH" => roles.trash.clone(),
+        "SPAM" => roles.spam.clone(),
+        other => other.strip_prefix("FOLDER:").map(str::to_string),
+    }
+}
+
 /// Labels of one message: its folder's label plus UNREAD / STARRED from the IMAP flags.
 pub fn labels_for(folder_label: &str, flags: &[String]) -> Vec<String> {
     let has = |f: &str| flags.iter().any(|x| x.eq_ignore_ascii_case(f));

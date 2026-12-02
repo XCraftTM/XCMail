@@ -137,6 +137,9 @@ export const mailText = defineMessages({
     searchInGmail: "In Gmail suchen",
     emptyFolder: "Keine Nachrichten in diesem Ordner",
     loadOlder: "Ältere E-Mails laden",
+    loadingOlder: "Ältere E-Mails werden geladen …",
+    noOlder: "Keine älteren E-Mails",
+    loadOlderFailed: (error: string) => `Ältere E-Mails konnten nicht geladen werden: ${error}`,
 
     // Reading pane
     readMessage: "E-Mail lesen",
@@ -264,6 +267,9 @@ export const mailText = defineMessages({
     searchInGmail: "Search in Gmail",
     emptyFolder: "No messages in this folder",
     loadOlder: "Load older messages",
+    loadingOlder: "Loading older messages …",
+    noOlder: "No older messages",
+    loadOlderFailed: (error: string) => `Older messages couldn't be loaded: ${error}`,
 
     readMessage: "Read message",
     newMessage: "New message",

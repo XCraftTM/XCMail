@@ -166,6 +166,133 @@ async fn search_gmail_remote(
     Ok(count)
 }
 
+/// Messages fetched per account each time the list is scrolled to its end.
+const OLDER_MAIL_BATCH: u32 = 50;
+
+/// Infinite scroll: loads mail older than what is stored locally for a folder view from the
+/// server (all inboxes: every account's inbox). Returns how many messages were added; 0 means
+/// there is nothing older.
+#[tauri::command]
+async fn load_older_mail(
+    state: State<'_, AppState>,
+    account_id: Option<String>,
+    folder: String,
+) -> Result<usize, String> {
+    let account_ids: Vec<String> = match (&account_id, folder.as_str()) {
+        (Some(id), f) if f != "ALL_INBOXES" => vec![id.clone()],
+        _ => db_call(&state.db, |db| db.list_accounts()).await?.into_iter().map(|a| a.id).collect(),
+    };
+    let folder = if folder == "ALL_INBOXES" { "INBOX".to_string() } else { folder };
+    let mut added = 0;
+    let mut first_error = None;
+    for id in account_ids {
+        match load_older_for_account(&state, &id, &folder).await {
+            Ok(n) => added += n,
+            Err(e) => {
+                first_error.get_or_insert(e);
+            }
+        }
+    }
+    match first_error {
+        Some(e) if added == 0 => Err(e),
+        _ => Ok(added),
+    }
+}
+
+async fn load_older_for_account(state: &AppState, account_id: &str, folder: &str) -> Result<usize, String> {
+    let (acc, f) = (account_id.to_string(), folder.to_string());
+    let oldest = db_call(&state.db, move |db| db.oldest_date_in_folder(&acc, &f)).await?;
+
+    if let Some((config, password)) = imap_context(state, account_id).await? {
+        let Some(server_folder) = imap::folders::folder_for_label(folder, &config.folders) else {
+            return Ok(0);
+        };
+        let label = imap::folders::label_for_folder(&server_folder, &config.folders);
+        let mut session = imap_open(&config, &password).await?;
+        let result = imap::sync::load_older(
+            &mut session,
+            &state.db,
+            account_id,
+            &server_folder,
+            &label,
+            OLDER_MAIL_BATCH as usize,
+        )
+        .await;
+        let _ = session.logout().await;
+        return result;
+    }
+
+    let Some((label, mut query)) = gmail_folder_query(folder) else { return Ok(0) };
+    if let Some(ms) = oldest {
+        // `before:` takes epoch seconds; +1 keeps mail from the same second (filtered below).
+        query.push_str(&format!(" before:{}", ms / 1000 + 1));
+    }
+    let ids = state.gmail.list_message_ids(account_id, label, Some(&query), OLDER_MAIL_BATCH).await?;
+    let (acc, listed) = (account_id.to_string(), ids.clone());
+    let known = db_call(&state.db, move |db| db.known_message_ids(&acc, &listed)).await?;
+    let missing: Vec<String> = ids.iter().filter(|id| !known.contains(*id)).cloned().collect();
+    let (messages, _failed) = state.gmail.fetch_messages(account_id, missing).await;
+    let count = messages.len();
+    let (acc, is_primary) = (account_id.to_string(), folder == "PRIMARY");
+    db_call(&state.db, move |db| {
+        db.upsert_messages(&messages)?;
+        if is_primary {
+            db.mark_gmail_primary(&acc, &ids)?;
+        }
+        Ok(())
+    })
+    .await?;
+    if count > 0 {
+        return Ok(count);
+    }
+    // Nothing new, but listed mail that was stored already can now show in this folder
+    // (Primary marks). Report progress only if the folder reaches further back now, so the
+    // list doesn't ask for the same page forever.
+    let (acc, f) = (account_id.to_string(), folder.to_string());
+    let now_oldest = db_call(&state.db, move |db| db.oldest_date_in_folder(&acc, &f)).await?;
+    let reaches_further = match (oldest, now_oldest) {
+        (None, Some(_)) => true,
+        (Some(before), Some(after)) => after < before,
+        _ => false,
+    };
+    Ok(usize::from(reaches_further))
+}
+
+/// Newest Primary results compared on each refresh.
+const PRIMARY_REFRESH_COUNT: u32 = 100;
+
+/// Gmail's tabs don't follow the CATEGORY_* labels alone (security alerts labelled
+/// CATEGORY_UPDATES show in Primary), but its `category:primary` search matches the tab:
+/// records which stored inbox messages it lists.
+async fn refresh_gmail_primary(state: &AppState, account_id: &str) -> Result<(), String> {
+    let ids = state
+        .gmail
+        .list_message_ids(account_id, Some("INBOX"), Some("category:primary"), PRIMARY_REFRESH_COUNT)
+        .await?;
+    let complete = ids.len() < PRIMARY_REFRESH_COUNT as usize;
+    let acc_id = account_id.to_string();
+    db_call(&state.db, move |db| {
+        db.set_gmail_primary(&acc_id, &ids, complete)?;
+        db.set_sync_cursor(&acc_id, "mail_primary", "1")
+    })
+    .await
+}
+
+/// Gmail label and search query listing a folder view's mail.
+fn gmail_folder_query(folder: &str) -> Option<(Option<&str>, String)> {
+    let category = |c: &str| Some((Some("INBOX"), format!("category:{c} -category:primary")));
+    match folder {
+        "PRIMARY" => Some((Some("INBOX"), "category:primary".to_string())),
+        "CATEGORY_PROMOTIONS" => category("promotions"),
+        "CATEGORY_SOCIAL" => category("social"),
+        "CATEGORY_UPDATES" => category("updates"),
+        "CATEGORY_FORUMS" => category("forums"),
+        "ALL" => Some((None, String::new())),
+        "INBOX" | "STARRED" | "IMPORTANT" | "SENT" | "DRAFT" | "TRASH" | "SPAM" => Some((Some(folder), String::new())),
+        _ => None,
+    }
+}
+
 #[tauri::command]
 async fn get_thread_messages(
     state: State<'_, AppState>,
@@ -240,7 +367,7 @@ async fn render_mail_html(
                 };
                 let (final_bytes, mime) = if dark_canvas {
                     // Image decoding is CPU-bound; keep it off the async workers.
-                    tauri::async_runtime::spawn_blocking(move || match img_bg::remove_white_border_bg(&data) {
+                    tauri::async_runtime::spawn_blocking(move || match img_bg::adapt_for_dark_canvas(&data) {
                         Some(processed) => (processed, "image/png".to_string()),
                         None => (data, fallback_mime),
                     })
@@ -305,8 +432,8 @@ async fn render_mail_html(
 }
 
 /// Downloads a remote image (at most MAX_REMOTE_IMAGE_BYTES, streamed) and returns it as PNG
-/// with its white border background removed, using a disk cache keyed by the URL.
-/// None if it can't be fetched or has no white border to remove.
+/// prepared for the dark canvas (`img_bg::adapt_for_dark_canvas`), using a disk cache keyed by
+/// the URL. None if it can't be fetched or needs no change.
 async fn remote_image_without_white_bg(
     client: &reqwest::Client,
     cache_dir: &std::path::Path,
@@ -314,12 +441,14 @@ async fn remote_image_without_white_bg(
 ) -> Option<Vec<u8>> {
     use sha2::{Digest, Sha256};
     let hash = format!("{:x}", Sha256::digest(url.as_bytes()));
-    let cache_path = cache_dir.join(format!("dm_{}.png", &hash[..20]));
+    let cache_path = cache_dir.join(format!("dm2_{}.png", &hash[..20]));
     if let Ok(cached) = tokio::fs::read(&cache_path).await {
         return Some(cached);
     }
 
-    let mut resp = client.get(url).send().await.ok()?;
+    // The URL comes straight from the HTML attribute: "&amp;" there is "&" in the request
+    // (signed CDN links fail otherwise).
+    let mut resp = client.get(url.replace("&amp;", "&")).send().await.ok()?;
     if !resp.status().is_success() {
         return None;
     }
@@ -334,7 +463,7 @@ async fn remote_image_without_white_bg(
         raw.extend_from_slice(&chunk);
     }
 
-    let png = tauri::async_runtime::spawn_blocking(move || img_bg::remove_white_border_bg(&raw))
+    let png = tauri::async_runtime::spawn_blocking(move || img_bg::adapt_for_dark_canvas(&raw))
         .await
         .ok()??;
     let _ = tokio::fs::write(&cache_path, &png).await;
@@ -1053,14 +1182,20 @@ async fn sync_single_account(
     }
 
     // 1. Mail sync
+    let mut primary_stale = false;
     let mail_res: Result<(), String> = async {
         let acc_id = account.id.clone();
         let cursor = db_call(&state.db, move |db| db.get_sync_cursor(&acc_id, "mail")).await?;
+        let acc_id = account.id.clone();
+        if db_call(&state.db, move |db| db.get_sync_cursor(&acc_id, "mail_primary")).await?.is_none() {
+            primary_stale = true;
+        }
         if let Some(hist_id) = cursor {
             let (latest_hist, added, deleted, changed, expired) =
                 state.gmail.list_history(&account.id, &hist_id).await?;
             if expired {
                 full_initial_mail_sync(state, &account.id).await?;
+                primary_stale = true;
             } else {
                 // Apply deletions and sort the changes: label-only changes of messages we
                 // already store just need the new label set (format=minimal); messages we
@@ -1103,6 +1238,7 @@ async fn sync_single_account(
                     .collect();
 
                 if !fetched.is_empty() || !label_sets.is_empty() {
+                    primary_stale = true;
                     let acc_id = account.id.clone();
                     db_call(&state.db, move |db| {
                         db.upsert_messages(&fetched)?;
@@ -1127,6 +1263,11 @@ async fn sync_single_account(
             }
         } else {
             full_initial_mail_sync(state, &account.id).await?;
+            primary_stale = true;
+        }
+        if primary_stale {
+            // Secondary to the sync itself: on failure the tabs keep the previous sorting.
+            let _ = refresh_gmail_primary(state, &account.id).await;
         }
         Ok(())
     }
@@ -1863,6 +2004,7 @@ pub fn run() {
             get_folder_counts,
             list_threads,
             search_gmail_remote,
+            load_older_mail,
             get_thread_messages,
             render_mail_html,
             sanitize_mail_html,

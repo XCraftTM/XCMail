@@ -324,6 +324,50 @@ async fn sync_folder(
     Ok(new_inbox)
 }
 
+/// Loads up to `count` messages of `folder` that are older than the ones stored locally
+/// (infinite scroll). Returns how many were stored; 0 means the folder has nothing older, or
+/// it was never synced / renumbered (the next regular sync takes care of that).
+pub async fn load_older(
+    session: &mut ImapSession,
+    database: &Arc<Database>,
+    account_id: &str,
+    folder: &str,
+    label: &str,
+    count: usize,
+) -> Result<usize, String> {
+    let mailbox = session.select(folder).await.map_err(step_err("Ordner öffnen", "Opening folder"))?;
+    let validity = mailbox.uid_validity.unwrap_or(0);
+    let (acc, f) = (account_id.to_string(), folder.to_string());
+    let Some(saved) = db(database, move |d| d.get_imap_folder_state(&acc, &f)).await? else {
+        return Ok(0);
+    };
+    if saved.uid_validity != validity || mailbox.exists == 0 {
+        return Ok(0);
+    }
+    let (acc, f) = (account_id.to_string(), folder.to_string());
+    let local = db(database, move |d| d.imap_message_ids_in_folder(&acc, &f)).await?;
+    let lowest = local
+        .iter()
+        .filter(|(_, v, _)| *v == validity)
+        .map(|(_, _, uid)| *uid)
+        .min()
+        .unwrap_or(saved.last_uid.saturating_add(1));
+    if lowest <= 1 {
+        return Ok(0);
+    }
+    let mut older: Vec<u32> = session
+        .uid_search(format!("UID 1:{}", lowest - 1))
+        .await
+        .map_err(step_err("Suche", "Search"))?
+        .into_iter()
+        .filter(|uid| *uid < lowest)
+        .collect();
+    older.sort_unstable();
+    let batch = older[older.len().saturating_sub(count)..].to_vec();
+    let stored = fetch_and_store(session, database, account_id, folder, validity, label, &batch).await?;
+    Ok(stored.len())
+}
+
 /// Fetches full messages by UID in batches, parses and stores them; returns what was stored.
 async fn fetch_and_store(
     session: &mut ImapSession,
