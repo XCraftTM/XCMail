@@ -1377,6 +1377,8 @@ fn notify_new_mail(app: &AppHandle, state: &AppState, count: usize, latest: Opti
         return;
     }
     let Some(msg) = latest else { return };
+    // A click on the notification opens this conversation (see the on_action handler in setup).
+    let (account_id, thread_id) = (msg.account_id.clone(), msg.thread_id.clone());
     let title = if count == 1 {
         msg.from_name
     } else if i18n::is_en() {
@@ -1393,7 +1395,14 @@ fn notify_new_mail(app: &AppHandle, state: &AppState, count: usize, latest: Opti
     } else {
         format!("{count} neue E-Mails")
     };
-    let _ = app.notification().builder().title(title).body(body).show();
+    let _ = app
+        .notification()
+        .builder()
+        .title(title)
+        .body(body)
+        .extra("accountId", account_id)
+        .extra("threadId", thread_id)
+        .show();
 }
 
 const SECONDARY_SYNC_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5 * 60);
@@ -1886,6 +1895,29 @@ pub fn run() {
                     let _ = window.set_focus();
                 }
             }
+
+            // A click on a new-mail notification brings the window up and opens that
+            // conversation. Windows reports it only while the toast is on screen; a click in
+            // the Action Center starts XCMail again, which just shows the window.
+            let notify_handle = app.handle().clone();
+            let _ = app.notification().on_action(move |performed| {
+                if performed.action_id() != "tap" {
+                    return;
+                }
+                if let Some(w) = notify_handle.get_webview_window("main") {
+                    let _ = w.unminimize();
+                    let _ = w.show();
+                    let _ = w.set_focus();
+                }
+                let extra = performed.notification().map(|n| n.extra());
+                let field = |key: &str| extra.and_then(|e| e.get(key)).and_then(|v| v.as_str()).map(str::to_string);
+                if let (Some(account_id), Some(thread_id)) = (field("accountId"), field("threadId")) {
+                    let _ = notify_handle.emit(
+                        "open-thread",
+                        serde_json::json!({ "accountId": account_id, "threadId": thread_id }),
+                    );
+                }
+            });
 
             // System Tray
             let open_i = MenuItem::with_id(app, "open", i18n::tr("XCMail öffnen", "Open XCMail"), true, None::<&str>)?;

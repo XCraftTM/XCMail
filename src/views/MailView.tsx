@@ -159,6 +159,8 @@ interface Props {
   onOpenCompose: (template?: Partial<ComposeRequest>) => void;
   onCreateEventFromMail: (msg: MailMessage) => void;
   onAccountsUpdated: () => void;
+  /** Conversation to open (clicked new-mail notification); a new object opens it again. */
+  openThreadRequest: { accountId: string; threadId: string } | null;
 }
 
 interface FolderDef {
@@ -772,6 +774,7 @@ export function MailView({
   onOpenCompose,
   onCreateEventFromMail,
   onAccountsUpdated,
+  openThreadRequest,
 }: Props) {
   const [folder, setFolder] = useState("PRIMARY");
   const [countsByAccount, setCountsByAccount] = useState<Record<string, FolderCounts>>({});
@@ -1162,6 +1165,25 @@ export function MailView({
   useEffect(() => {
     maybeLoadMore();
   }, [threads, loadingThreads, olderLoadingKey, olderViewKey, olderDone]);
+
+  // A clicked notification: show all inboxes and select its conversation once it is listed.
+  const pendingOpen = useRef<{ accountId: string; threadId: string } | null>(null);
+  const openPendingIfListed = (list: MailThreadSummary[]) => {
+    const want = pendingOpen.current;
+    const t = want && list.find((x) => x.accountId === want.accountId && x.threadId === want.threadId);
+    if (!t) return;
+    pendingOpen.current = null;
+    selectThreadRow(t);
+  };
+  useEffect(() => {
+    if (!openThreadRequest) return;
+    pendingOpen.current = openThreadRequest;
+    setFolder("ALL_INBOXES");
+    openPendingIfListed(threads);
+  }, [openThreadRequest]);
+  useEffect(() => {
+    openPendingIfListed(threads);
+  }, [threads]);
 
   // Folder counts don't depend on the folder or the search text.
   useEffect(() => {

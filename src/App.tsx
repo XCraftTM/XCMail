@@ -148,6 +148,7 @@ export function App() {
   const [mailSidebarOpen, setMailSidebarOpen] = useState(true);
   const [calendarSidebarOpen, setCalendarSidebarOpen] = useState(true);
   const [searchQuery, setSearchQuery] = useState("");
+  const [openThreadRequest, setOpenThreadRequest] = useState<{ accountId: string; threadId: string } | null>(null);
   const [syncing, setSyncing] = useState(false);
   const [refreshTick, setRefreshTick] = useState(0);
 
@@ -223,6 +224,13 @@ export function App() {
 
     // Every sync (background or started here) ends with this event; it is the one place
     // that refreshes accounts and views after a sync.
+    // A clicked new-mail notification (the backend already brought the window up).
+    const unlistenOpen = listen<{ accountId: string; threadId: string }>("open-thread", (event) => {
+      setSection("mail");
+      setSearchQuery("");
+      setOpenThreadRequest({ ...event.payload });
+    });
+
     const unlistenPromise = listen<SyncResult[]>("sync-completed", (event) => {
       loadAccounts();
       setRefreshTick((t) => t + 1);
@@ -232,6 +240,7 @@ export function App() {
 
     return () => {
       unlistenPromise.then((fn) => fn());
+      unlistenOpen.then((fn) => fn());
     };
   }, []);
 
@@ -647,6 +656,7 @@ export function App() {
                 setSection("calendar");
               }}
               onAccountsUpdated={loadAccounts}
+              openThreadRequest={openThreadRequest}
             />
           </div>
 
