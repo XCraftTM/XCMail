@@ -73,6 +73,7 @@ export const calendarText = defineMessages({
     repeatDaily: "Täglich",
     repeatWeekly: "Wöchentlich",
     repeatMonthly: "Monatlich",
+    repeatYearly: "Jährlich",
     descriptionPlaceholder: "Beschreibung",
 
     // Delete confirmation
@@ -155,6 +156,7 @@ export const calendarText = defineMessages({
     repeatDaily: "Daily",
     repeatWeekly: "Weekly",
     repeatMonthly: "Monthly",
+    repeatYearly: "Yearly",
     descriptionPlaceholder: "Description",
 
     // Delete confirmation

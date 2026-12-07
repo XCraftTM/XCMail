@@ -195,6 +195,7 @@ const DEFAULT_FOLDER_DEFS: StandardFolderDef[] = [
   { id: "SENT", icon: <Send20Regular />, countKey: null },
   { id: "DRAFT", icon: <Document20Regular />, countKey: "drafts" },
   { id: "ALL", icon: <Mail20Regular />, countKey: null },
+  { id: "SPAM", icon: <ShieldError20Regular />, countKey: null },
   { id: "TRASH", icon: <Delete20Regular />, countKey: null },
 ];
 

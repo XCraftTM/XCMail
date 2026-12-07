@@ -242,8 +242,8 @@ impl CalendarClient {
                     .flatten()
                     .filter_map(|v| v.as_str())
                     .find(|s| s.starts_with("RRULE:"));
-                // What the editor displayed for this event (it only knows DAILY/WEEKLY/MONTHLY).
-                let shown = existing_rule.and_then(|r| ["DAILY", "WEEKLY", "MONTHLY"].into_iter().find(|f| r.contains(f)));
+                // What the editor displayed for this event (it only knows DAILY/WEEKLY/MONTHLY/YEARLY).
+                let shown = existing_rule.and_then(|r| ["DAILY", "WEEKLY", "MONTHLY", "YEARLY"].into_iter().find(|f| r.contains(f)));
                 if wanted_freq != shown {
                     body["recurrence"] = match wanted_freq {
                         Some(f) => json!([format!("RRULE:FREQ={f}")]),
@@ -315,6 +315,7 @@ fn simple_freq(recurrence: &str) -> Option<&'static str> {
         "DAILY" => Some("DAILY"),
         "WEEKLY" => Some("WEEKLY"),
         "MONTHLY" => Some("MONTHLY"),
+        "YEARLY" => Some("YEARLY"),
         _ => None,
     }
 }

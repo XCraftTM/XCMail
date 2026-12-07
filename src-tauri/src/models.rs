@@ -305,7 +305,7 @@ pub struct UpsertEventRequest {
     pub end_iso: String,
     pub is_all_day: bool,
     pub attendee_emails: Vec<String>,
-    pub recurrence: String, // "NONE" | "DAILY" | "WEEKLY" | "MONTHLY"
+    pub recurrence: String, // "NONE" | "DAILY" | "WEEKLY" | "MONTHLY" | "YEARLY"
     /// IANA time zone of the user (e.g. "Europe/Berlin"), sent with timed events.
     #[serde(default)]
     pub time_zone: Option<String>,

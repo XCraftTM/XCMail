@@ -352,7 +352,9 @@ export function CalendarView({ accounts, activeAccount, sidebarOpen, onToggleSid
           ? "WEEKLY"
           : ev.recurrenceRule?.includes("MONTHLY")
             ? "MONTHLY"
-            : "NONE"
+            : ev.recurrenceRule?.includes("YEARLY")
+              ? "YEARLY"
+              : "NONE"
     );
     setEditorError("");
     setEditorOpen(true);
@@ -1364,7 +1366,9 @@ export function CalendarView({ accounts, activeAccount, sidebarOpen, onToggleSid
                       ? t.repeatWeekly
                       : recurrence === "MONTHLY"
                         ? t.repeatMonthly
-                        : t.repeatNone
+                        : recurrence === "YEARLY"
+                          ? t.repeatYearly
+                          : t.repeatNone
                 }
                 onOptionSelect={(_, d) => setRecurrence(d.optionValue ?? "NONE")}
               >
@@ -1372,6 +1376,7 @@ export function CalendarView({ accounts, activeAccount, sidebarOpen, onToggleSid
                 <Option value="DAILY">{t.repeatDaily}</Option>
                 <Option value="WEEKLY">{t.repeatWeekly}</Option>
                 <Option value="MONTHLY">{t.repeatMonthly}</Option>
+                <Option value="YEARLY">{t.repeatYearly}</Option>
               </Dropdown>
 
               <Textarea placeholder={t.descriptionPlaceholder} value={description} onChange={(_, d) => setDescription(d.value)} rows={4} />

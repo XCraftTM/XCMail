@@ -63,6 +63,10 @@ impl GmailClient {
             if !l.is_empty() {
                 url.push_str("&labelIds=");
                 url.push_str(&url::form_urlencoded::byte_serialize(l.as_bytes()).collect::<String>());
+                // Gmail leaves spam and trash out of every listing unless asked for.
+                if matches!(l, "SPAM" | "TRASH") {
+                    url.push_str("&includeSpamTrash=true");
+                }
             }
         }
         if let Some(q) = query {
