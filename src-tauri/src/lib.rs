@@ -1274,7 +1274,7 @@ async fn sync_single_account(
     .await;
 
     // A mail error no longer skips calendar and contacts; it is reported in the result.
-    let mail_error = mail_res.err();
+    let mail_error = mail_res.err().map(|e| format!("{}: {e}", account.email));
 
     // Calendar and contacts change rarely and a calendar sync downloads the whole window, so
     // background syncs only refresh them every few minutes. Manual syncs always do.
@@ -2417,3 +2417,4 @@ mod imap_account_tests {
         }
     }
 }
+

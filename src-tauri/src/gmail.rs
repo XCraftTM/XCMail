@@ -97,7 +97,7 @@ impl GmailClient {
             return Ok(None);
         }
         if !resp.status().is_success() {
-            return Err(http_error("Gmail Fehler", "Gmail error", resp.status()));
+            return Err(http_error("Gmail Fehler", "Gmail error", resp).await);
         }
         let json: Value = resp.json().await.map_err(|e| e.to_string())?;
         Ok(Some(parse_message(account_id, &json)))
@@ -120,13 +120,12 @@ impl GmailClient {
                 url.push_str("&pageToken=");
                 url.push_str(pt);
             }
-            let token = self.auth.get_valid_access_token(account_id).await?;
-            let resp = self.http.get(&url).bearer_auth(token).send().await.map_err(|e| e.to_string())?;
+            let resp = self.get_with_backoff(account_id, &url, "Gmail History Fehler", "Gmail history error").await?;
             if resp.status().as_u16() == 404 {
                 return Ok((start_history_id.to_string(), vec![], vec![], vec![], true));
             }
             if !resp.status().is_success() {
-                return Err(http_error("Gmail History Fehler", "Gmail history error", resp.status()));
+                return Err(http_error("Gmail History Fehler", "Gmail history error", resp).await);
             }
             let json: Value = resp.json().await.map_err(|e| e.to_string())?;
             if let Some(hid) = json["historyId"].as_str() {
@@ -189,7 +188,7 @@ impl GmailClient {
             .await
             .map_err(|e| e.to_string())?;
         if !resp.status().is_success() {
-            return Err(http_error("Label-Änderung fehlgeschlagen", "Changing labels failed", resp.status()));
+            return Err(http_error("Label-Änderung fehlgeschlagen", "Changing labels failed", resp).await);
         }
         Ok(())
     }
@@ -205,7 +204,7 @@ impl GmailClient {
             .await
             .map_err(|e| e.to_string())?;
         if !resp.status().is_success() {
-            return Err(http_error("Löschen fehlgeschlagen", "Deleting failed", resp.status()));
+            return Err(http_error("Löschen fehlgeschlagen", "Deleting failed", resp).await);
         }
         Ok(())
     }
@@ -342,7 +341,7 @@ impl GmailClient {
             return Ok(None);
         }
         if !resp.status().is_success() {
-            return Err(http_error("Gmail Fehler", "Gmail error", resp.status()));
+            return Err(http_error("Gmail Fehler", "Gmail error", resp).await);
         }
         let json: Value = resp.json().await.map_err(|e| e.to_string())?;
         Ok(Some(
@@ -444,7 +443,7 @@ impl GmailClient {
             .await
             .map_err(|e| e.to_string())?;
         if !resp.status().is_success() {
-            return Err(http_error("Label-Änderung fehlgeschlagen", "Changing labels failed", resp.status()));
+            return Err(http_error("Label-Änderung fehlgeschlagen", "Changing labels failed", resp).await);
         }
         Ok(())
     }
@@ -460,7 +459,7 @@ impl GmailClient {
             .await
             .map_err(|e| e.to_string())?;
         if !resp.status().is_success() {
-            return Err(http_error("Löschen fehlgeschlagen", "Deleting failed", resp.status()));
+            return Err(http_error("Löschen fehlgeschlagen", "Deleting failed", resp).await);
         }
         Ok(())
     }
@@ -476,30 +475,64 @@ impl GmailClient {
             .await
             .map_err(|e| e.to_string())?;
         if !resp.status().is_success() {
-            return Err(http_error("Wiederherstellen fehlgeschlagen", "Restoring failed", resp.status()));
+            return Err(http_error("Wiederherstellen fehlgeschlagen", "Restoring failed", resp).await);
         }
         Ok(())
     }
 
+    /// GET that waits and tries again (twice) when Google reports a rate limit; a rate limit
+    /// that persists, or another 403, is an error with Google's message. Other responses are
+    /// returned as they are.
+    async fn get_with_backoff(&self, account_id: &str, url: &str, de: &str, en: &str) -> Result<reqwest::Response, String> {
+        let mut attempt = 0u64;
+        loop {
+            let token = self.auth.get_valid_access_token(account_id).await?;
+            let resp = self.http.get(url).bearer_auth(token).send().await.map_err(|e| e.to_string())?;
+            let status = resp.status();
+            if !matches!(status.as_u16(), 403 | 429) {
+                return Ok(resp);
+            }
+            let body = resp.text().await.unwrap_or_default();
+            if !is_rate_limited(status, &body) || attempt == 2 {
+                return Err(error_text(de, en, status, &body));
+            }
+            attempt += 1;
+            tokio::time::sleep(std::time::Duration::from_secs(2 * attempt)).await;
+        }
+    }
+
     async fn get_json(&self, account_id: &str, url: &str) -> Result<Value, String> {
-        let token = self.auth.get_valid_access_token(account_id).await?;
-        let resp = self
-            .http
-            .get(url)
-            .bearer_auth(token)
-            .send()
-            .await
-            .map_err(|e| e.to_string())?;
+        let resp = self.get_with_backoff(account_id, url, "Gmail API Fehler", "Gmail API error").await?;
         if !resp.status().is_success() {
-            return Err(http_error("Gmail API Fehler", "Gmail API error", resp.status()));
+            return Err(http_error("Gmail API Fehler", "Gmail API error", resp).await);
         }
         resp.json().await.map_err(|e| e.to_string())
     }
 }
 
 /// "<text> (<HTTP status>)" for a failed Google API request.
-fn http_error(de: &str, en: &str, status: reqwest::StatusCode) -> String {
-    format!("{} ({status})", tr(de, en))
+async fn http_error(de: &str, en: &str, resp: reqwest::Response) -> String {
+    let status = resp.status();
+    let body = resp.text().await.unwrap_or_default();
+    error_text(de, en, status, &body)
+}
+
+/// "<text> (<status>: <Google's message>)", the message taken from Google's JSON error body.
+fn error_text(de: &str, en: &str, status: reqwest::StatusCode, body: &str) -> String {
+    let message = serde_json::from_str::<Value>(body)
+        .ok()
+        .and_then(|v| v["error"]["message"].as_str().map(str::to_string))
+        .filter(|m| !m.is_empty());
+    match message {
+        Some(m) => format!("{} ({status}: {m})", tr(de, en)),
+        None => format!("{} ({status})", tr(de, en)),
+    }
+}
+
+/// Google's answer to too many requests in a short time: 429, or 403 with a rate-limit reason
+/// (other 403s, like a missing permission, are real errors).
+fn is_rate_limited(status: reqwest::StatusCode, body: &str) -> bool {
+    status.as_u16() == 429 || (status.as_u16() == 403 && body.contains("ateLimitExceeded"))
 }
 
 fn invalid_sender(e: &impl std::fmt::Display) -> String {
@@ -1140,6 +1173,18 @@ mod charset_tests {
         assert_eq!(repair_double_decoded("Schütze dich"), None);
         assert_eq!(repair_double_decoded("plain"), None);
         assert_eq!(repair_double_decoded("日本 Ã¼"), None);
+    }
+
+    #[test]
+    fn google_error_body_is_shown_and_rate_limits_are_told_apart() {
+        let limited = r#"{"error":{"code":403,"message":"User-rate limit exceeded","errors":[{"reason":"userRateLimitExceeded"}]}}"#;
+        let scope = r#"{"error":{"code":403,"message":"Request had insufficient authentication scopes.","errors":[{"reason":"insufficientPermissions"}]}}"#;
+        let forbidden = reqwest::StatusCode::FORBIDDEN;
+        assert!(is_rate_limited(forbidden, limited));
+        assert!(!is_rate_limited(forbidden, scope));
+        assert!(is_rate_limited(reqwest::StatusCode::TOO_MANY_REQUESTS, ""));
+        assert!(error_text("x", "x", forbidden, scope).ends_with("Request had insufficient authentication scopes.)"));
+        assert!(error_text("x", "x", forbidden, "<html>").ends_with("(403 Forbidden)"));
     }
 
     #[test]
