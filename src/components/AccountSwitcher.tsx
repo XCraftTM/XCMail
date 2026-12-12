@@ -1,3 +1,4 @@
+import { useState } from "react";
 import {
   Avatar,
   Badge,
@@ -28,25 +29,20 @@ export function AccountSwitcher({
   onOpenSettings,
 }: Props) {
   const t = mailText.use();
+  const [open, setOpen] = useState(false);
+
   return (
-    <Popover positioning="below-end">
+    <Popover positioning="below-end" open={open} onOpenChange={(_, d) => setOpen(d.open)}>
       <PopoverTrigger disableButtonEnhancement>
         <button
-          style={{
-            background: "transparent",
-            border: "none",
-            cursor: "pointer",
-            display: "flex",
-            alignItems: "center",
-            gap: 8,
-            padding: "4px 6px",
-            borderRadius: 20,
-          }}
+          type="button"
+          className="account-switcher-trigger"
+          aria-label={activeAccount ? `${activeAccount.displayName} (${activeAccount.email})` : t.chooseAccount}
           title={activeAccount ? `${activeAccount.displayName} (${activeAccount.email})` : t.chooseAccount}
         >
           <Avatar
             name={activeAccount?.displayName ?? "XCMail"}
-            image={activeAccount?.avatarUrl ? { src: activeAccount.avatarUrl } : undefined}
+            image={activeAccount?.avatarUrl ? { src: activeAccount.avatarUrl, referrerPolicy: "no-referrer" } : undefined}
             size={32}
             color="colorful"
           />
@@ -58,7 +54,7 @@ export function AccountSwitcher({
           <div style={{ display: "flex", alignItems: "center", gap: 12, paddingBottom: 12 }}>
             <Avatar
               name={activeAccount.displayName}
-              image={activeAccount.avatarUrl ? { src: activeAccount.avatarUrl } : undefined}
+              image={activeAccount.avatarUrl ? { src: activeAccount.avatarUrl, referrerPolicy: "no-referrer" } : undefined}
               size={48}
               color="colorful"
             />
@@ -81,24 +77,16 @@ export function AccountSwitcher({
             return (
               <button
                 key={acc.id}
-                onClick={() => onSelectAccount(acc)}
-                style={{
-                  display: "flex",
-                  alignItems: "center",
-                  gap: 10,
-                  padding: "8px 10px",
-                  borderRadius: 10,
-                  border: "none",
-                  cursor: "pointer",
-                  width: "100%",
-                  textAlign: "left",
-                  background: isActive ? "var(--colorBrandBackground2)" : "transparent",
-                  color: "var(--colorNeutralForeground1)",
+                type="button"
+                className={`account-switcher-item ${isActive ? "active" : ""}`}
+                onClick={() => {
+                  onSelectAccount(acc);
+                  setOpen(false);
                 }}
               >
                 <Avatar
                   name={acc.displayName}
-                  image={acc.avatarUrl ? { src: acc.avatarUrl } : undefined}
+                  image={acc.avatarUrl ? { src: acc.avatarUrl, referrerPolicy: "no-referrer" } : undefined}
                   size={32}
                   color="colorful"
                 />
@@ -124,10 +112,26 @@ export function AccountSwitcher({
         <Divider />
 
         <div style={{ display: "flex", flexDirection: "column", gap: 4, paddingTop: 8 }}>
-          <Button appearance="subtle" icon={<Add20Regular />} style={{ justifyContent: "flex-start" }} onClick={onAddAccount}>
+          <Button
+            appearance="subtle"
+            icon={<Add20Regular />}
+            style={{ justifyContent: "flex-start" }}
+            onClick={() => {
+              setOpen(false);
+              onAddAccount();
+            }}
+          >
             {t.addAccount}
           </Button>
-          <Button appearance="subtle" icon={<Settings20Regular />} style={{ justifyContent: "flex-start" }} onClick={onOpenSettings}>
+          <Button
+            appearance="subtle"
+            icon={<Settings20Regular />}
+            style={{ justifyContent: "flex-start" }}
+            onClick={() => {
+              setOpen(false);
+              onOpenSettings();
+            }}
+          >
             {t.manageAccounts}
           </Button>
         </div>

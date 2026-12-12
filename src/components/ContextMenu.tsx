@@ -48,8 +48,8 @@ export function ContextMenu({ menu, onClose }: Props) {
     const el = ref.current;
     const w = el?.offsetWidth ?? 220;
     const h = el?.offsetHeight ?? 260;
-    const left = Math.min(menu.x, Math.max(8, window.innerWidth - w - 10));
-    const top = Math.min(menu.y, Math.max(8, window.innerHeight - h - 10));
+    const left = Math.max(8, Math.min(menu.x, window.innerWidth - w - 10));
+    const top = Math.max(8, Math.min(menu.y, window.innerHeight - h - 10));
     setPos({ left, top });
   }, [menu]);
 

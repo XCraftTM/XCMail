@@ -11,6 +11,50 @@ interface Props {
   placeholder?: string;
 }
 
+/**
+ * Splits a recipient string into individual addresses while keeping `"Display Name" <a@b.de>`
+ * and `Max Mustermann <a@b.de>` intact. Bare whitespace-separated emails still split on space.
+ */
+function splitRecipientTokens(raw: string): string[] {
+  const trimmed = raw.trim();
+  if (!trimmed) return [];
+  const hasQuotedOrAngle = trimmed.includes("<") || trimmed.includes('"');
+  if (!hasQuotedOrAngle) {
+    return trimmed
+      .split(/[\s,;]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+  }
+  const out: string[] = [];
+  let start = 0;
+  let inQuotes = false;
+  let escaped = false;
+  let angle = 0;
+  for (let i = 0; i < trimmed.length; i++) {
+    const ch = trimmed[i];
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (ch === "\\" && inQuotes) {
+      escaped = true;
+    } else if (ch === '"') {
+      inQuotes = !inQuotes;
+    } else if (ch === "<" && !inQuotes) {
+      angle += 1;
+    } else if (ch === ">" && !inQuotes) {
+      angle = Math.max(0, angle - 1);
+    } else if ((ch === "," || ch === ";") && !inQuotes && angle === 0) {
+      const part = trimmed.slice(start, i).trim();
+      if (part) out.push(part);
+      start = i + 1;
+    }
+  }
+  const tail = trimmed.slice(start).trim();
+  if (tail) out.push(tail);
+  return out;
+}
+
 export function EmailChipInput({ accountId, values, onChange, placeholder }: Props) {
   const t = composeText.use();
   const [draft, setDraft] = useState("");
@@ -41,6 +85,10 @@ export function EmailChipInput({ accountId, values, onChange, placeholder }: Pro
   useEffect(() => () => cancelSearch(), []);
 
   useEffect(() => {
+    closeSuggestions();
+  }, [accountId]);
+
+  useEffect(() => {
     if (insertIndex > values.length) setInsertIndex(values.length);
   }, [values.length]);
 
@@ -57,14 +105,11 @@ export function EmailChipInput({ accountId, values, onChange, placeholder }: Pro
   };
 
   const commitText = (raw: string, atIndex = insertIndex) => {
-    const tokens = raw
-      .split(/[\s,;]+/)
-      .map((s) => s.trim())
-      .filter(Boolean);
+    const tokens = splitRecipientTokens(raw);
     if (tokens.length === 0) {
       setDraft("");
       closeSuggestions();
-      return;
+      return 0;
     }
     const next = [...values];
     next.splice(atIndex, 0, ...tokens);
@@ -72,17 +117,21 @@ export function EmailChipInput({ accountId, values, onChange, placeholder }: Pro
     setDraft("");
     setInsertIndex(atIndex + tokens.length);
     closeSuggestions();
+    return tokens.length;
   };
 
   const handleInputChange = (val: string) => {
-    // Auto-commit if user pasted or typed a delimiter
-    if (/[\s,;]$/.test(val) && val.trim().length > 0) {
+    const trimmed = val.trim();
+    // Auto-commit on `,` / `;` outside quotes/angle brackets, or on trailing space after a bare address.
+    const endsCommaOrSemi = /[,;]$/.test(val) && !val.includes('"') && !val.includes("<");
+    const endsSpaceAfterEmail = /\s$/.test(val) && trimmed.includes("@") && !trimmed.includes("<") && !trimmed.includes('"');
+    if (trimmed.length > 0 && (endsCommaOrSemi || endsSpaceAfterEmail)) {
       commitText(val);
       return;
     }
     setDraft(val);
     cancelSearch();
-    const query = val.trim();
+    const query = trimmed;
     if (!accountId || query.length < 2) {
       setSuggestions([]);
       setActiveSuggestion(-1);
@@ -111,7 +160,10 @@ export function EmailChipInput({ accountId, values, onChange, placeholder }: Pro
       if (e.key === "ArrowDown" || e.key === "ArrowUp") {
         e.preventDefault();
         const delta = e.key === "ArrowDown" ? 1 : -1;
-        setActiveSuggestion((i) => (i + delta + suggestions.length) % suggestions.length);
+        setActiveSuggestion((i) => {
+          if (i < 0) return delta > 0 ? 0 : suggestions.length - 1;
+          return (i + delta + suggestions.length) % suggestions.length;
+        });
         return;
       }
       if (e.key === "Escape") {
@@ -126,7 +178,22 @@ export function EmailChipInput({ accountId, values, onChange, placeholder }: Pro
       }
     }
 
-    if (e.key === "Enter" || e.key === "," || e.key === ";" || e.key === " " || e.key === "Tab") {
+    // Ctrl+Enter sends from ComposePane: commit any typed recipient right away (unless it's
+    // just a partial search while suggestions are highlighted) and let Ctrl+Enter bubble.
+    if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+      if (draft.trim().length > 0) {
+        if (activeSuggestion >= 0 && suggestions[activeSuggestion]) {
+          applySuggestion(suggestions[activeSuggestion]);
+        } else {
+          commitText(draft);
+        }
+      }
+      return;
+    }
+
+    const isSpaceAfterAddress =
+      e.key === " " && draft.trim().includes("@") && !draft.includes("<") && !draft.includes('"');
+    if (e.key === "Enter" || e.key === "," || e.key === ";" || isSpaceAfterAddress || e.key === "Tab") {
       if (draft.trim().length > 0) {
         e.preventDefault();
         commitText(draft);
@@ -154,7 +221,7 @@ export function EmailChipInput({ accountId, values, onChange, placeholder }: Pro
       if (draft.trim().length > 0) {
         const idx = insertIndex;
         commitText(draft, idx);
-        setInsertIndex(idx);
+        setInsertIndex(Math.max(0, idx - 1));
       } else {
         setInsertIndex((i) => Math.max(0, i - 1));
       }
@@ -166,8 +233,8 @@ export function EmailChipInput({ accountId, values, onChange, placeholder }: Pro
       e.preventDefault();
       if (draft.trim().length > 0) {
         const idx = insertIndex;
-        commitText(draft, idx);
-        setInsertIndex(idx + 1);
+        const added = commitText(draft, idx);
+        setInsertIndex(Math.min(values.length + added, idx + added + 1));
       } else {
         setInsertIndex((i) => Math.min(values.length, i + 1));
       }
@@ -180,10 +247,7 @@ export function EmailChipInput({ accountId, values, onChange, placeholder }: Pro
     let adjustedIdx = idx;
 
     if (draft.trim().length > 0) {
-      const tokens = draft
-        .split(/[\s,;]+/)
-        .map((s) => s.trim())
-        .filter(Boolean);
+      const tokens = splitRecipientTokens(draft);
       baseValues.splice(insertIndex, 0, ...tokens);
       if (insertIndex <= idx) adjustedIdx += tokens.length;
     }
@@ -223,11 +287,11 @@ export function EmailChipInput({ accountId, values, onChange, placeholder }: Pro
       size={Math.max(draft.length + 2, 4)}
       onFocus={() => setFocused(true)}
       onBlur={() => {
-        setTimeout(() => {
-          setFocused(false);
-          if (draft.trim().length > 0) commitText(draft);
-          closeSuggestions();
-        }, 160);
+        // Suggestion and chip clicks call preventDefault on mousedown so they never blur the
+        // input; committing synchronously here ensures clicking Send never drops a typed address.
+        setFocused(false);
+        if (draft.trim().length > 0) commitText(draft);
+        closeSuggestions();
       }}
       onChange={(e) => handleInputChange(e.target.value)}
       onKeyDown={handleKeyDown}
@@ -262,6 +326,7 @@ export function EmailChipInput({ accountId, values, onChange, placeholder }: Pro
           <button
             type="button"
             className="email-chip-remove"
+            aria-label={`${t.chipRemove}: ${email}`}
             title={t.chipRemove}
             onClick={(e) => {
               e.stopPropagation();

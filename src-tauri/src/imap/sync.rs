@@ -285,13 +285,7 @@ async fn sync_folder(
                     })
                     .collect();
                 let acc = account_id.to_string();
-                db(database, move |d| {
-                    for (id, labels) in &updates {
-                        d.update_message_labels(&acc, id, labels)?;
-                    }
-                    Ok(())
-                })
-                .await?;
+                db(database, move |d| d.update_message_labels_batch(&acc, &updates)).await?;
             }
 
             // 3. Deletions: stored messages the server no longer has.

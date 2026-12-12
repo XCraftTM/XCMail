@@ -1,5 +1,6 @@
-import { useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useLayoutEffect, useRef, useState } from "react";
 import { Button, Tooltip, type ButtonProps } from "@fluentui/react-components";
+import { useLang } from "../i18n";
 
 /**
  * True when a wrapping flex row has pushed some of its items onto a second line. Items of
@@ -24,34 +25,51 @@ function isWrapped(el: HTMLElement): boolean {
 export function useFitLevel<T extends HTMLElement>(maxLevel: number): [(el: T | null) => void, number] {
   const [element, setElement] = useState<T | null>(null);
   const [level, setLevel] = useState(0);
+  const lang = useLang();
   // failedAt[l] = toolbar width at which level l did not fit.
   const failedAt = useRef<number[]>([]);
 
-  const evaluate = (el: HTMLElement) => {
-    const width = el.clientWidth;
-    setLevel((current) => {
-      if (isWrapped(el)) {
-        if (current >= maxLevel) return current; // already as compact as it gets
-        failedAt.current[current] = width;
-        return current + 1;
-      }
-      if (current > 0 && width > (failedAt.current[current - 1] ?? 0) + 8) return current - 1;
-      return current;
-    });
-  };
+  const evaluate = useCallback(
+    (el: HTMLElement) => {
+      const width = el.clientWidth;
+      if (width <= 0) return;
+      setLevel((current) => {
+        if (isWrapped(el)) {
+          if (current >= maxLevel) return current; // already as compact as it gets
+          failedAt.current[current] = width;
+          return current + 1;
+        }
+        if (current > 0 && width > (failedAt.current[current - 1] ?? 0) + 8) return current - 1;
+        return current;
+      });
+    },
+    [maxLevel]
+  );
 
-  // After every render (labels or buttons may have changed) — runs before paint, so the
-  // intermediate levels are never visible.
+  // Reset thresholds when the UI language changes (shorter/longer button labels).
+  useLayoutEffect(() => {
+    failedAt.current = [];
+    setLevel(0);
+  }, [lang]);
+
+  // Re-evaluate only when the element, language, or compact level changes (not on every
+  // keystroke in ComposePane/MailView).
   useLayoutEffect(() => {
     if (element) evaluate(element);
-  });
+  }, [element, level, lang, evaluate]);
 
   useLayoutEffect(() => {
     if (!element) return;
-    const observer = new ResizeObserver(() => evaluate(element));
-    observer.observe(element);
-    return () => observer.disconnect();
-  }, [element]);
+    const resize = new ResizeObserver(() => evaluate(element));
+    resize.observe(element);
+    // Catch buttons being added/removed inside the toolbar without running on unrelated keystrokes.
+    const mutation = new MutationObserver(() => evaluate(element));
+    mutation.observe(element, { childList: true });
+    return () => {
+      resize.disconnect();
+      mutation.disconnect();
+    };
+  }, [element, evaluate]);
 
   return [setElement, level];
 }
@@ -88,16 +106,24 @@ interface ToolbarButtonProps {
 
 /** A toolbar button that shows its label when there is room and collapses to its icon when not. */
 export function ToolbarButton({ label, compact, icon, appearance, size, disabled, onClick }: ToolbarButtonProps) {
-  const button = (
-    <Button icon={icon} appearance={appearance} size={size} disabled={disabled} onClick={onClick}>
-      {compact ? undefined : label}
-    </Button>
-  );
-  return compact ? (
-    <Tooltip content={label} relationship="label">
-      {button}
+  const [tipVisible, setTipVisible] = useState(false);
+  return (
+    <Tooltip
+      content={label}
+      relationship="label"
+      visible={compact && tipVisible}
+      onVisibleChange={(_, data) => setTipVisible(data.visible)}
+    >
+      <Button
+        icon={icon}
+        appearance={appearance}
+        size={size}
+        disabled={disabled}
+        onClick={onClick}
+        aria-label={compact ? label : undefined}
+      >
+        {compact ? undefined : label}
+      </Button>
     </Tooltip>
-  ) : (
-    button
   );
 }

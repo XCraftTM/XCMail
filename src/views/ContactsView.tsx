@@ -40,6 +40,8 @@ export function ContactsView({ activeAccount, refreshTick, onMailToContact }: Pr
   const [phone, setPhone] = useState("");
   const [organization, setOrganization] = useState("");
   const [notes, setNotes] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [deleting, setDeleting] = useState(false);
   const [status, setStatus] = useState("");
   const [statusKind, setStatusKind] = useState<StatusKind>("info");
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
@@ -130,11 +132,12 @@ export function ContactsView({ activeAccount, refreshTick, onMailToContact }: Pr
   }
 
   const saveContact = async () => {
-    if (!activeAccount) return;
+    if (!activeAccount || saving || deleting) return;
     if (!displayName.trim() && !email.trim()) {
       showError(t.nameOrEmailRequired);
       return;
     }
+    setSaving(true);
     try {
       const saved = await api.upsertContact({
         accountId: activeAccount.id,
@@ -146,16 +149,18 @@ export function ContactsView({ activeAccount, refreshTick, onMailToContact }: Pr
         organization: organization.trim(),
         notes: notes.trim(),
       });
-      setSelected(saved);
+      selectContact(saved);
       showInfo(t.saved);
       await loadContacts();
     } catch (e) {
       showError(t.saveError(String(e)));
+    } finally {
+      setSaving(false);
     }
   };
 
   const deleteContactWithConfirm = async (c: Contact) => {
-    if (!activeAccount) return;
+    if (!activeAccount || deleting || saving) return;
     const name = c.displayName.trim() || c.primaryEmail.trim();
     const confirmed = await ask(t.confirmDelete(name), {
       title: t.deleteContact,
@@ -164,6 +169,7 @@ export function ContactsView({ activeAccount, refreshTick, onMailToContact }: Pr
       cancelLabel: t.cancel,
     });
     if (!confirmed) return;
+    setDeleting(true);
     try {
       await api.deleteContact(activeAccount.id, c.resourceName);
       if (selected?.resourceName === c.resourceName) resetForm();
@@ -171,6 +177,8 @@ export function ContactsView({ activeAccount, refreshTick, onMailToContact }: Pr
       await loadContacts();
     } catch (e) {
       showError(t.deleteError(String(e)));
+    } finally {
+      setDeleting(false);
     }
   };
 
@@ -239,7 +247,7 @@ export function ContactsView({ activeAccount, refreshTick, onMailToContact }: Pr
             <Text size={500} weight="semibold">
               {t.title}
             </Text>
-            <Button appearance="primary" size="small" icon={<PersonAdd20Regular />} onClick={resetForm}>
+            <Button appearance="primary" size="small" icon={<PersonAdd20Regular />} onClick={resetForm} disabled={!activeAccount || saving || deleting}>
               {t.new}
             </Button>
           </div>
@@ -354,6 +362,16 @@ export function ContactsView({ activeAccount, refreshTick, onMailToContact }: Pr
       />
 
       <main style={{ flex: 1, padding: 24, overflowY: "auto" }}>
+        {!activeAccount ? (
+          <div style={{ maxWidth: 480, paddingTop: 24 }}>
+            <Text size={500} weight="semibold" block>
+              {t.title}
+            </Text>
+            <Text size={300} style={{ opacity: 0.7, marginTop: 8 }} block>
+              {t.noAccountHint}
+            </Text>
+          </div>
+        ) : (
         <div style={{ maxWidth: 480, display: "flex", flexDirection: "column", gap: 12 }}>
           <Text size={500} weight="semibold">
             {selected ? t.editContact : t.newContact}
@@ -370,17 +388,27 @@ export function ContactsView({ activeAccount, refreshTick, onMailToContact }: Pr
           <Textarea placeholder={t.notes} aria-label={t.notes} value={notes} onChange={(_, d) => setNotes(d.value)} rows={4} />
 
           <div style={{ display: "flex", gap: 8, marginTop: 4 }}>
-            <Button appearance="primary" icon={<Save20Regular />} onClick={saveContact}>
-              {t.save}
+            <Button
+              appearance="primary"
+              icon={saving ? <Spinner size="tiny" /> : <Save20Regular />}
+              disabled={saving || deleting}
+              onClick={saveContact}
+            >
+              {saving ? t.saving : t.save}
             </Button>
             {email && (
-              <Button appearance="secondary" icon={<Mail20Regular />} onClick={() => onMailToContact(email)}>
+              <Button appearance="secondary" icon={<Mail20Regular />} disabled={saving || deleting} onClick={() => onMailToContact(email)}>
                 {t.sendEmail}
               </Button>
             )}
             {selected && (
-              <Button appearance="subtle" icon={<Delete20Regular />} onClick={() => deleteContactWithConfirm(selected)}>
-                {t.delete}
+              <Button
+                appearance="subtle"
+                icon={deleting ? <Spinner size="tiny" /> : <Delete20Regular />}
+                disabled={saving || deleting}
+                onClick={() => deleteContactWithConfirm(selected)}
+              >
+                {deleting ? t.deleting : t.delete}
               </Button>
             )}
           </div>
@@ -396,6 +424,7 @@ export function ContactsView({ activeAccount, refreshTick, onMailToContact }: Pr
               </Text>
             ))}
         </div>
+        )}
       </main>
 
       <ContextMenu menu={contextMenu} onClose={() => setContextMenu(null)} />

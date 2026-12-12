@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import {
   Avatar,
   Badge,
@@ -28,7 +28,7 @@ import {
 } from "@fluentui/react-icons";
 import { getVersion } from "@tauri-apps/api/app";
 import { ask, open } from "@tauri-apps/plugin-dialog";
-import { sendNotification } from "@tauri-apps/plugin-notification";
+import { isPermissionGranted, requestPermission, sendNotification } from "@tauri-apps/plugin-notification";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import { Account, api, AppSettings, ConfigStatus, IdleStatus } from "../api/tauri";
 import { setSenderLogosEnabled, useSenderLogosEnabled } from "../components/SenderAvatar";
@@ -41,6 +41,7 @@ import { settingsText } from "../i18n/messages/settings";
 import { checkForUpdate, installUpdate, type Update } from "../updater";
 import {
   type ComposeFormatPref,
+  deleteSignature,
   getSignature,
   type MailCanvasMode,
   type MarkReadMode,
@@ -52,10 +53,13 @@ import {
 interface Props {
   accounts: Account[];
   settings: AppSettings;
+  initialSection?: "accounts" | "general";
   /** Incremented to open "Konto hinzufügen" (e.g. from the account switcher). */
   addAccountRequest?: number;
+  onConsumeAddAccountRequest?: () => void;
   onSettingsChanged: (next: AppSettings) => void;
   onAccountsChanged: () => void;
+  onAccountDisconnected?: (accountId: string) => void;
 }
 
 type SectionId = "accounts" | "general" | "appearance" | "compose" | "notifications" | "privacy";
@@ -130,24 +134,39 @@ function SettingGroup({ title, children }: { title?: string; children: ReactNode
   );
 }
 
-export function SettingsView({ accounts, settings, addAccountRequest = 0, onSettingsChanged, onAccountsChanged }: Props) {
+export function SettingsView({
+  accounts,
+  settings,
+  initialSection,
+  addAccountRequest = 0,
+  onConsumeAddAccountRequest,
+  onSettingsChanged,
+  onAccountsChanged,
+  onAccountDisconnected,
+}: Props) {
   const [section, setSection] = useState<SectionId>(
-    accounts.length === 0 || addAccountRequest > 0 ? "accounts" : "general"
+    accounts.length === 0 || addAccountRequest > 0 ? "accounts" : initialSection ?? "general"
   );
   useEffect(() => {
     if (addAccountRequest > 0) setSection("accounts");
   }, [addAccountRequest]);
+  useEffect(() => {
+    if (initialSection) setSection(initialSection);
+  }, [initialSection]);
   const notify = useNotify();
   const t = settingsText.use();
   const [settingsError, setSettingsError] = useState("");
 
   const updateSettings = async (patch: Partial<AppSettings>) => {
+    const prev = settings;
     const next = { ...settings, ...patch };
     onSettingsChanged(next);
     try {
       await api.saveSettings(next);
       setSettingsError("");
     } catch (e) {
+      onSettingsChanged(prev);
+      if (patch.language) setLanguagePref(prev.language);
       setSettingsError(settingsText.get().saveFailed(String(e)));
     }
   };
@@ -192,7 +211,13 @@ export function SettingsView({ accounts, settings, addAccountRequest = 0, onSett
           )}
 
           {section === "accounts" && (
-            <AccountsSection accounts={accounts} addAccountRequest={addAccountRequest} onAccountsChanged={onAccountsChanged} />
+            <AccountsSection
+              accounts={accounts}
+              addAccountRequest={addAccountRequest}
+              onConsumeAddAccountRequest={onConsumeAddAccountRequest}
+              onAccountsChanged={onAccountsChanged}
+              onAccountDisconnected={onAccountDisconnected}
+            />
           )}
           {section === "general" && <GeneralSection settings={settings} updateSettings={updateSettings} notify={notify} />}
           {section === "appearance" && <AppearanceSection settings={settings} updateSettings={updateSettings} />}
@@ -216,11 +241,15 @@ type Notify = ReturnType<typeof useNotify>;
 function AccountsSection({
   accounts,
   addAccountRequest,
+  onConsumeAddAccountRequest,
   onAccountsChanged,
+  onAccountDisconnected,
 }: {
   accounts: Account[];
   addAccountRequest: number;
+  onConsumeAddAccountRequest?: () => void;
   onAccountsChanged: () => void;
+  onAccountDisconnected?: (accountId: string) => void;
 }) {
   const t = settingsText.use();
   const [addOpen, setAddOpen] = useState(addAccountRequest > 0);
@@ -229,6 +258,7 @@ function AccountsSection({
     if (addAccountRequest > 0) {
       setEditAccount(null);
       setAddOpen(true);
+      onConsumeAddAccountRequest?.();
     }
   }, [addAccountRequest]);
   const [config, setConfig] = useState<ConfigStatus | null>(null);
@@ -320,9 +350,11 @@ function AccountsSection({
       connectedEmail = acc.email;
       showInfo(t.connectedSyncingData(acc.email));
       onAccountsChanged();
-      await api.syncAllAccounts();
+      const results = await api.syncAllAccounts();
       onAccountsChanged();
-      showInfo(t.syncDone(acc.email));
+      const failed = results.find((r) => r.accountId === acc.id && r.error);
+      if (failed?.error) showError(t.connectedSyncFailed(acc.email, failed.error));
+      else showInfo(t.syncDone(acc.email));
     } catch (e) {
       showError(
         connectedEmail ? t.connectedSyncFailed(connectedEmail, String(e)) : t.googleConnectFailed(String(e))
@@ -343,6 +375,8 @@ function AccountsSection({
     setDisconnectingId(accountId);
     try {
       await api.disconnectGoogleAccount(accountId);
+      deleteSignature(accountId);
+      onAccountDisconnected?.(accountId);
       showInfo(t.disconnected(email));
       onAccountsChanged();
     } catch (e) {
@@ -356,9 +390,11 @@ function AccountsSection({
     showInfo(t.connectedSyncing(acc.email));
     onAccountsChanged();
     try {
-      await api.syncAllAccounts();
+      const results = await api.syncAllAccounts();
       onAccountsChanged();
-      showInfo(t.accountReady(acc.email));
+      const failed = results.find((r) => r.accountId === acc.id && r.error);
+      if (failed?.error) showError(t.connectedSyncFailed(acc.email, failed.error));
+      else showInfo(t.accountReady(acc.email));
     } catch (e) {
       showError(t.connectedSyncFailed(acc.email, String(e)));
     }
@@ -382,7 +418,7 @@ function AccountsSection({
           <div key={acc.id} className="xc-setting-row">
             <Avatar
               name={acc.displayName}
-              image={acc.avatarUrl ? { src: acc.avatarUrl } : undefined}
+              image={acc.avatarUrl ? { src: acc.avatarUrl, referrerPolicy: "no-referrer" } : undefined}
               size={36}
               color="colorful"
             />
@@ -408,8 +444,12 @@ function AccountsSection({
                   {idle[acc.id]?.state === "needsScope" ? t.updatePassword : t.edit}
                 </Button>
               ) : (
-                idle[acc.id]?.state === "needsScope" && (
-                  <Button appearance="primary" disabled={connecting} onClick={() => connectGoogle(acc.email)}>
+                (idle[acc.id]?.state === "needsScope" || idle[acc.id]?.state === "error") && (
+                  <Button
+                    appearance={idle[acc.id]?.state === "needsScope" ? "primary" : "secondary"}
+                    disabled={connecting}
+                    onClick={() => connectGoogle(acc.email)}
+                  >
                     {t.reconnect}
                   </Button>
                 )
@@ -592,11 +632,16 @@ function GeneralSection({
   const [found, setFound] = useState<Update | null | undefined>(undefined);
   const [checking, setChecking] = useState(false);
   const [installing, setInstalling] = useState<number | null | undefined>(undefined);
+  const [installingStage, setInstallingStage] = useState(false);
 
   const checkNow = async () => {
     setChecking(true);
     try {
-      setFound(await checkForUpdate());
+      const next = await checkForUpdate();
+      setFound((prev) => {
+        if (prev && prev !== next) prev.close().catch(() => {});
+        return next;
+      });
     } catch (e) {
       notify({ intent: "error", title: t.updateCheckFailed, body: errorText(e) });
     } finally {
@@ -607,19 +652,23 @@ function GeneralSection({
   const installNow = async () => {
     if (!found) return;
     setInstalling(null);
+    setInstallingStage(false);
     try {
-      await installUpdate(found, setInstalling);
+      await installUpdate(found, setInstalling, () => setInstallingStage(true));
     } catch (e) {
       setInstalling(undefined);
+      setInstallingStage(false);
       notify({ intent: "error", title: t.updateFailed, body: errorText(e) });
     }
   };
 
   const updateDescription =
     installing !== undefined
-      ? installing === null
-        ? t.downloading
-        : t.downloadingPercent(installing)
+      ? installingStage
+        ? t.installing
+        : installing === null
+          ? t.downloading
+          : t.downloadingPercent(installing)
       : found
         ? t.updateAvailable(found.version)
         : found === null
@@ -766,6 +815,39 @@ function ComposeSection({ accounts }: { accounts: Account[] }) {
   usePref("signatures"); // re-render when a signature is saved
   const [surface, setSurface] = useState<ComposeSurfacePref>(getComposeSurfacePref);
   const [drafts, setDrafts] = useState<Record<string, string>>({});
+  const draftsRef = useRef(drafts);
+  draftsRef.current = drafts;
+  const saveTimersRef = useRef<Record<string, number>>({});
+
+  // Flush any pending debounced signature edits on unmount (e.g. Ctrl+N or switching tabs).
+  useEffect(() => {
+    return () => {
+      for (const timer of Object.values(saveTimersRef.current)) window.clearTimeout(timer);
+      saveTimersRef.current = {};
+      for (const [accId, val] of Object.entries(draftsRef.current)) {
+        if (val !== getSignature(accId)) setSignature(accId, val);
+      }
+    };
+  }, []);
+
+  const updateSignatureDraft = (accountId: string, value: string) => {
+    setDrafts((prev) => ({ ...prev, [accountId]: value }));
+    const existing = saveTimersRef.current[accountId];
+    if (existing !== undefined) window.clearTimeout(existing);
+    saveTimersRef.current[accountId] = window.setTimeout(() => {
+      delete saveTimersRef.current[accountId];
+      if (value !== getSignature(accountId)) setSignature(accountId, value);
+    }, 400);
+  };
+
+  const flushSignatureDraft = (accountId: string, value: string) => {
+    const existing = saveTimersRef.current[accountId];
+    if (existing !== undefined) {
+      window.clearTimeout(existing);
+      delete saveTimersRef.current[accountId];
+    }
+    if (value !== getSignature(accountId)) setSignature(accountId, value);
+  };
 
   return (
     <>
@@ -817,10 +899,8 @@ function ComposeSection({ accounts }: { accounts: Account[] }) {
                 rows={3}
                 placeholder={t.signaturePlaceholder}
                 value={value}
-                onChange={(_, d) => setDrafts((prev) => ({ ...prev, [acc.id]: d.value }))}
-                onBlur={() => {
-                  if (value !== saved) setSignature(acc.id, value);
-                }}
+                onChange={(_, d) => updateSignatureDraft(acc.id, d.value)}
+                onBlur={() => flushSignatureDraft(acc.id, value)}
                 style={{ width: "100%" }}
               />
             </SettingRow>
@@ -844,8 +924,16 @@ function NotificationsSection({
   notify: Notify;
 }) {
   const t = settingsText.use();
-  const test = () => {
+  const test = async () => {
     try {
+      let granted = await isPermissionGranted();
+      if (!granted) {
+        granted = (await requestPermission()) === "granted";
+      }
+      if (!granted) {
+        notify({ intent: "error", title: t.notifyFailed, body: t.tryItDesc });
+        return;
+      }
       sendNotification(
         settings.notificationPreview ? { title: "XCMail", body: t.testBody } : { title: "XCMail", body: t.testBodyShort }
       );

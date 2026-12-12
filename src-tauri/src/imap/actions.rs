@@ -163,12 +163,23 @@ pub async fn apply_label_change(
     let uidplus = caps.as_ref().is_some_and(|c| c.has_str("UIDPLUS"));
     let mut config_changed = false;
 
+    let all_sent_or_draft = !messages.is_empty()
+        && messages.iter().all(|m| {
+            split_message_id(&m.id).is_some_and(|(f, _, _)| matches!(label_for_folder(f, &roles).as_str(), "SENT" | "DRAFT"))
+        });
+    let explicit_trash = add.iter().any(|l| l == "TRASH");
+
     // Group by source folder: one SELECT per folder.
     let mut by_folder: BTreeMap<String, Vec<(u32, u32, &MailMessage, Change)>> = BTreeMap::new();
     for m in messages {
         let Some((folder, validity, uid)) = split_message_id(&m.id) else { continue };
         let current = label_for_folder(folder, &roles);
-        let change = plan_change(&current, add, remove);
+        let mut change = plan_change(&current, add, remove);
+        // Deleting a standalone Sent or Draft message moves it to Trash; in a mixed Inbox+Sent
+        // conversation the Sent copy stays in Sent (standard IMAP behavior).
+        if all_sent_or_draft && explicit_trash && change.move_to.is_none() {
+            change.move_to = Some(Target::Role(Role::Trash));
+        }
         if change == Change::default() {
             continue;
         }

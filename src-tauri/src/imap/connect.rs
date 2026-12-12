@@ -120,9 +120,9 @@ pub async fn open(server: &ServerConfig, username: &str, password: &str) -> Resu
         TlsMode::StartTls => {
             let mut client = async_imap::Client::new(tcp);
             read_greeting(&mut client).await?;
-            client
-                .run_command_and_check_ok("STARTTLS", None)
+            tokio::time::timeout(CONNECT_TIMEOUT, client.run_command_and_check_ok("STARTTLS", None))
                 .await
+                .map_err(|_| ConnectError::Tls(tr("Zeitüberschreitung bei STARTTLS", "STARTTLS timed out")))?
                 .map_err(|e| ConnectError::Tls(format!("STARTTLS: {e}")))?;
             tls_wrap(&server.host, client.into_inner()).await?
         }

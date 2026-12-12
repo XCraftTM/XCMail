@@ -81,9 +81,9 @@ export function parseDelimited(text: string, delimiter = detectDelimiter(text)):
     delimiter === "|"
       ? rows.map((r) => (r.length > 1 && r[0] === "" && r[r.length - 1] === "" ? r.slice(1, -1) : r))
       : rows;
-  // Drop empty lines and Markdown separator rows like |---|:---:|.
+  // Drop empty lines and Markdown separator rows like |---|:---:| or |-|-|.
   const meaningful = cleaned.filter(
-    (r) => r.some((c) => c !== "") && !(delimiter === "|" && r.every((c) => /^:?-{2,}:?$/.test(c)))
+    (r) => r.some((c) => c !== "") && !(delimiter === "|" && r.every((c) => /^:?-{1,}:?$/.test(c)))
   );
   const width = Math.max(0, ...meaningful.map((r) => r.length));
   return meaningful.map((r) => [...r, ...Array(width - r.length).fill("")]);
@@ -95,5 +95,8 @@ export function looksTabular(text: string): boolean {
   if (lines.length < 2) return false;
   const d = detectDelimiter(text);
   const counts = lines.map((l) => countOutsideQuotes(l, d));
-  return counts[0] > 0 && counts.every((c) => c === counts[0]);
+  if (counts[0] <= 0 || !counts.every((c) => c === counts[0])) return false;
+  // Two lines of normal prose often contain a single comma each ("Hallo Max, ...\nGrüße, Anna").
+  if (d === "," && lines.length === 2 && counts[0] < 2) return false;
+  return true;
 }

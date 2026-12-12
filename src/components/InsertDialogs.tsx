@@ -121,6 +121,16 @@ export function LinkDialog({
   const [asButton, setAsButton] = useState(asButtonDefault);
   const validUrl = /^(https?:\/\/[^\s]+|mailto:[^\s]+)$/i.test(url.trim());
 
+  const submit = () => {
+    if (validUrl) onInsert(text, url.trim(), asButton);
+  };
+  const onEnter = (e: React.KeyboardEvent) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      submit();
+    }
+  };
+
   return (
     <Dialog open onOpenChange={(_, d) => !d.open && onClose()}>
       <DialogSurface style={{ maxWidth: 480 }}>
@@ -128,20 +138,31 @@ export function LinkDialog({
           <DialogTitle>{asButton ? t.buttonTitle : t.linkTitle}</DialogTitle>
           <DialogContent style={{ display: "flex", flexDirection: "column", gap: 10 }}>
             <Field label={t.linkText}>
-              <Input value={text} onChange={(_, d) => setText(d.value)} placeholder={t.linkTextPlaceholder} autoFocus={!looksLikeUrl} />
+              <Input
+                value={text}
+                onChange={(_, d) => setText(d.value)}
+                onKeyDown={onEnter}
+                placeholder={t.linkTextPlaceholder}
+                autoFocus={looksLikeUrl || !initialText.trim()}
+              />
             </Field>
             <Field
               label={t.linkAddress}
               validationState={url.trim() && url !== "https://" && !validUrl ? "error" : "none"}
               validationMessage={url.trim() && url !== "https://" && !validUrl ? t.linkInvalid : undefined}
             >
-              <Input value={url} onChange={(_, d) => setUrl(d.value)} />
+              <Input
+                value={url}
+                onChange={(_, d) => setUrl(d.value)}
+                onKeyDown={onEnter}
+                autoFocus={!looksLikeUrl && Boolean(initialText.trim())}
+              />
             </Field>
             <Checkbox label={t.linkAsButton} checked={asButton} onChange={(_, d) => setAsButton(Boolean(d.checked))} />
           </DialogContent>
           <DialogActions>
             <Button onClick={onClose}>{t.cancel}</Button>
-            <Button appearance="primary" disabled={!validUrl} onClick={() => onInsert(text, url.trim(), asButton)}>
+            <Button appearance="primary" disabled={!validUrl} onClick={submit}>
               {t.insert}
             </Button>
           </DialogActions>

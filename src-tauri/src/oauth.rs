@@ -85,10 +85,12 @@ impl GoogleAuth {
         let embedded_id = EMBEDDED_CLIENT.and_then(|j| parse_client_json(j.as_bytes()).ok()).map(|(id, _)| id);
         if self.paths.google_client_config.exists() {
             let imported_id = parse_client_config(&self.paths.google_client_config).ok().map(|(id, _)| id);
-            if imported_id.is_some() && imported_id == embedded_id {
-                return ClientSource::Embedded;
+            if let Some(id) = imported_id {
+                if Some(id) == embedded_id {
+                    return ClientSource::Embedded;
+                }
+                return ClientSource::Imported;
             }
-            return ClientSource::Imported;
         }
         if embedded_id.is_some() {
             ClientSource::Embedded
@@ -110,6 +112,7 @@ impl GoogleAuth {
         if self.paths.google_client_config.exists() {
             fs::remove_file(&self.paths.google_client_config).map_err(|e| e.to_string())?;
         }
+        self.access_cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
         Ok(())
     }
 
@@ -133,11 +136,24 @@ impl GoogleAuth {
     }
 
     pub fn import_client_config(&self, source_path: &str) -> Result<(), String> {
-        let (client_id, _) = parse_client_config(std::path::Path::new(source_path))?;
+        let src = std::path::Path::new(source_path);
+        crate::paths::check_local_absolute(src)?;
+        let bytes = fs::read(src).map_err(|e| e.to_string())?;
+        let (client_id, _) = parse_client_json(&bytes)?;
         if client_id.is_empty() {
             return Err(tr("Ungültige google-client.json", "Invalid google-client.json"));
         }
-        fs::copy(source_path, &self.paths.google_client_config).map_err(|e| e.to_string())?;
+        // Atomic temp-file write prevents self-copy truncation and TOCTOU races.
+        let tmp = self
+            .paths
+            .google_client_config
+            .with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
+        fs::write(&tmp, &bytes).map_err(|e| e.to_string())?;
+        fs::rename(&tmp, &self.paths.google_client_config).map_err(|e| {
+            let _ = fs::remove_file(&tmp);
+            e.to_string()
+        })?;
+        self.access_cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
         Ok(())
     }
 
@@ -217,20 +233,31 @@ impl GoogleAuth {
 
         let json: Value = resp.json().await.map_err(|e| e.to_string())?;
         let access_token = json["access_token"].as_str().unwrap_or("").to_string();
+        if access_token.is_empty() {
+            return Err(tr(
+                "Google hat kein Zugriffstoken zurückgegeben.",
+                "Google didn't return an access token.",
+            ));
+        }
         let refresh_token_new = json["refresh_token"].as_str().unwrap_or("").to_string();
         let expires_in = json["expires_in"].as_i64().unwrap_or(3600);
         let granted_scopes = json["scope"].as_str().unwrap_or(SCOPES).to_string();
 
-        let userinfo: Value = self
+        let userinfo_resp = self
             .http
             .get("https://openidconnect.googleapis.com/v1/userinfo")
             .bearer_auth(&access_token)
             .send()
             .await
-            .map_err(|e| e.to_string())?
-            .json()
-            .await
             .map_err(|e| e.to_string())?;
+        if !userinfo_resp.status().is_success() {
+            let status = userinfo_resp.status();
+            return Err(format!(
+                "{} ({status})",
+                tr("Google-Benutzerprofil konnte nicht geladen werden", "Couldn't load the Google user profile")
+            ));
+        }
+        let userinfo: Value = userinfo_resp.json().await.map_err(|e| e.to_string())?;
 
         let sub = userinfo["sub"].as_str().unwrap_or("").to_string();
         let email = userinfo["email"].as_str().unwrap_or("").to_string();
@@ -269,7 +296,10 @@ impl GoogleAuth {
         self.token_store.save(&token)?;
         self.cache_token(&token.account_id, &token.access_token, token.expires_at_unix);
 
-        let existing = self.db.list_accounts()?;
+        let db = self.db.clone();
+        let existing = tokio::task::spawn_blocking(move || db.list_accounts())
+            .await
+            .map_err(|e| e.to_string())??;
         let is_default = existing.is_empty() || existing.iter().any(|a| a.id == sub && a.is_default);
 
         let account = Account {
@@ -282,7 +312,11 @@ impl GoogleAuth {
             unread_count: 0,
             kind: AccountKind::Google,
         };
-        self.db.upsert_account(&account)?;
+        let db = self.db.clone();
+        let to_store = account.clone();
+        tokio::task::spawn_blocking(move || db.upsert_account(&to_store))
+            .await
+            .map_err(|e| e.to_string())??;
         Ok(account)
     }
 
@@ -337,11 +371,33 @@ impl GoogleAuth {
             .map_err(|e| e.to_string())?;
 
         if !resp.status().is_success() {
-            return Err(format!("{} ({})", tr("Token-Refresh fehlgeschlagen", "Token refresh failed"), resp.status()));
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            let detail = serde_json::from_str::<Value>(&body)
+                .ok()
+                .and_then(|v| {
+                    let err = v["error"].as_str().unwrap_or("");
+                    let desc = v["error_description"].as_str().unwrap_or("");
+                    match (err.is_empty(), desc.is_empty()) {
+                        (false, false) => Some(format!("{err}: {desc}")),
+                        (false, true) => Some(err.to_string()),
+                        _ => None,
+                    }
+                });
+            return Err(match detail {
+                Some(d) => format!("{} ({status}: {d})", tr("Token-Refresh fehlgeschlagen", "Token refresh failed")),
+                None => format!("{} ({status})", tr("Token-Refresh fehlgeschlagen", "Token refresh failed")),
+            });
         }
 
         let json: Value = resp.json().await.map_err(|e| e.to_string())?;
         let access_token = json["access_token"].as_str().unwrap_or("").to_string();
+        if access_token.is_empty() {
+            return Err(tr(
+                "Token-Refresh hat kein Zugriffstoken zurückgegeben.",
+                "Token refresh didn't return an access token.",
+            ));
+        }
         let expires_in = json["expires_in"].as_i64().unwrap_or(3600);
         let updated = OAuthToken {
             account_id: account_id.to_string(),
@@ -358,65 +414,148 @@ impl GoogleAuth {
                 .map(|s| s.to_string())
                 .unwrap_or(stored.scopes),
         };
+        // Guard against resurrecting tokens if the account was removed while the HTTP request ran.
+        let db = self.db.clone();
+        let acc_check = account_id.to_string();
+        let still_exists = tokio::task::spawn_blocking(move || db.account_kind(&acc_check))
+            .await
+            .map_err(|e| e.to_string())??
+            .is_some();
+        if !still_exists {
+            return Err(tr("Konto wurde entfernt.", "Account was removed."));
+        }
         self.token_store.save(&updated)?;
         self.cache_token(account_id, &access_token, updated.expires_at_unix);
         Ok(access_token)
     }
 
-    pub fn disconnect_account(&self, account_id: &str) -> Result<(), String> {
+    pub async fn disconnect_account(&self, account_id: &str) -> Result<(), String> {
+        // Hold refresh_lock so no in-flight token refresh can resurrect files after deletion.
+        let _guard = self.refresh_lock.lock().await;
+        let revoke_token = self.token_store.load(account_id).ok().flatten().map(|t| t.refresh_token);
         self.access_cache
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(account_id);
         self.token_store.delete(account_id);
-        self.db.delete_account(account_id)
+        let db = self.db.clone();
+        let acc = account_id.to_string();
+        tokio::task::spawn_blocking(move || db.delete_account(&acc))
+            .await
+            .map_err(|e| e.to_string())??;
+        drop(_guard);
+
+        // Best-effort remote revocation; failures (e.g. offline) never block disconnecting.
+        if let Some(tok) = revoke_token.filter(|t| !t.is_empty()) {
+            let http = self.http.clone();
+            tokio::spawn(async move {
+                let _ = http
+                    .post("https://oauth2.googleapis.com/revoke")
+                    .timeout(std::time::Duration::from_secs(5))
+                    .form(&[("token", tok.as_str())])
+                    .send()
+                    .await;
+            });
+        }
+        Ok(())
     }
 }
 
 async fn accept_oauth_callback(listener: TcpListener, expected_state: &str) -> Result<String, String> {
-    loop {
-        let (mut stream, _) = listener.accept().await.map_err(|e| e.to_string())?;
-        let mut buf = vec![0u8; 4096];
-        let n = stream.read(&mut buf).await.unwrap_or(0);
-        if n == 0 {
-            continue;
-        }
-        let req_str = String::from_utf8_lossy(&buf[..n]);
-        let first_line = req_str.lines().next().unwrap_or("");
-        let path = first_line.split_whitespace().nth(1).unwrap_or("/");
+    // Handle each accepted TCP socket concurrently so speculative browser preconnects
+    // (which send no bytes until closed) never stall the real OAuth redirect.
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<String, String>>(1);
+    let expected = Arc::new(expected_state.to_string());
+    let mut handlers = tokio::task::JoinSet::new();
 
-        if !path.starts_with("/?") {
-            let _ = write_http(&mut stream, 404, "Not found").await;
-            continue;
+    let outcome = loop {
+        tokio::select! {
+            res = rx.recv() => {
+                if let Some(result) = res {
+                    break result;
+                }
+                return Err(tr("OAuth-Callback-Server beendet.", "OAuth callback server closed."));
+            }
+            accepted = listener.accept() => {
+                let (stream, _) = accepted.map_err(|e| e.to_string())?;
+                let expected = expected.clone();
+                let tx = tx.clone();
+                handlers.spawn(async move {
+                    if let Some(res) = handle_oauth_connection(stream, &expected).await {
+                        let _ = tx.send(res).await;
+                    }
+                });
+            }
         }
+    };
+    handlers.abort_all();
+    outcome
+}
 
-        let full_url = format!("http://127.0.0.1{}", path);
-        let parsed = url::Url::parse(&full_url).map_err(|e| e.to_string())?;
-        let params: HashMap<String, String> = parsed.query_pairs().into_owned().collect();
-
-        if params.get("state").map(|s| s.as_str()) != Some(expected_state) {
-            let _ = write_http(&mut stream, 400, &tr("Ungültiger OAuth-Status.", "Invalid OAuth state.")).await;
-            continue;
+async fn handle_oauth_connection(
+    mut stream: tokio::net::TcpStream,
+    expected_state: &str,
+) -> Option<Result<String, String>> {
+    let mut buf = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 2048];
+    let read_res = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while buf.len() < 16_384 {
+            let n = stream.read(&mut chunk).await.unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            if buf.windows(2).any(|w| w == b"\r\n") {
+                break;
+            }
         }
-
-        if let Some(err) = params.get("error") {
-            let _ = write_http(&mut stream, 400, &tr("Anmeldung abgebrochen.", "Sign-in canceled.")).await;
-            return Err(format!("{}: {err}", tr("Google-Anmeldung abgelehnt", "Google sign-in rejected")));
-        }
-
-        if let Some(code) = params.get("code") {
-            let _ = write_http(
-                &mut stream,
-                200,
-                &tr(
-                    "XCMail ist verbunden! Du kannst dieses Browserfenster jetzt schließen.",
-                    "XCMail is connected! You can close this browser window now.",
-                ),
-            )
-            .await;
-            return Ok(code.clone());
-        }
+    })
+    .await;
+    if read_res.is_err() || buf.is_empty() {
+        return None;
     }
+
+    let req_str = String::from_utf8_lossy(&buf);
+    let first_line = req_str.lines().next().unwrap_or("");
+    let path = first_line.split_whitespace().nth(1).unwrap_or("/");
+
+    if !path.starts_with("/?") {
+        let _ = write_http(&mut stream, 404, "Not found").await;
+        return None;
+    }
+
+    let full_url = format!("http://127.0.0.1{}", path);
+    let Ok(parsed) = url::Url::parse(&full_url) else {
+        let _ = write_http(&mut stream, 400, &tr("Ungültige Anfrage.", "Invalid request.")).await;
+        return None;
+    };
+    let params: HashMap<String, String> = parsed.query_pairs().into_owned().collect();
+
+    if params.get("state").map(|s| s.as_str()) != Some(expected_state) {
+        let _ = write_http(&mut stream, 400, &tr("Ungültiger OAuth-Status.", "Invalid OAuth state.")).await;
+        return None;
+    }
+
+    if let Some(err) = params.get("error") {
+        let _ = write_http(&mut stream, 400, &tr("Anmeldung abgebrochen.", "Sign-in canceled.")).await;
+        return Some(Err(format!("{}: {err}", tr("Google-Anmeldung abgelehnt", "Google sign-in rejected"))));
+    }
+
+    if let Some(code) = params.get("code") {
+        let _ = write_http(
+            &mut stream,
+            200,
+            &tr(
+                "XCMail ist verbunden! Du kannst dieses Browserfenster jetzt schließen.",
+                "XCMail is connected! You can close this browser window now.",
+            ),
+        )
+        .await;
+        return Some(Ok(code.clone()));
+    }
+
+    let _ = write_http(&mut stream, 400, &tr("Fehlender OAuth-Code.", "Missing OAuth code.")).await;
+    None
 }
 
 async fn write_http(stream: &mut tokio::net::TcpStream, status: u16, msg: &str) -> Result<(), std::io::Error> {
@@ -427,7 +566,11 @@ async fn write_http(stream: &mut tokio::net::TcpStream, status: u16, msg: &str) 
          .card{{background:#292929;padding:28px 36px;border-radius:12px;text-align:center;max-width:420px;}}</style></head>\
          <body><div class='card'><h2>XCMail</h2><p>{msg}</p></div></body></html>"
     );
-    let status_text = if status == 200 { "OK" } else { "Bad Request" };
+    let status_text = match status {
+        200 => "OK",
+        404 => "Not Found",
+        _ => "Bad Request",
+    };
     let resp = format!(
         "HTTP/1.1 {status} {status_text}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()

@@ -112,8 +112,14 @@ pub fn protect(data: &[u8]) -> Result<Vec<u8>, String> {
         return Err(crate::i18n::tr("DPAPI CryptProtectData fehlgeschlagen", "DPAPI CryptProtectData failed"));
     }
 
-    let result = unsafe { std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec() };
-    unsafe { LocalFree(output.pbData as _) };
+    let result = if output.pbData.is_null() || output.cbData == 0 {
+        Vec::new()
+    } else {
+        unsafe { std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec() }
+    };
+    if !output.pbData.is_null() {
+        unsafe { LocalFree(output.pbData as _) };
+    }
     Ok(result)
 }
 
@@ -149,8 +155,14 @@ pub fn unprotect(data: &[u8]) -> Result<Vec<u8>, String> {
         return Err(crate::i18n::tr("DPAPI CryptUnprotectData fehlgeschlagen", "DPAPI CryptUnprotectData failed"));
     }
 
-    let result = unsafe { std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec() };
-    unsafe { LocalFree(output.pbData as _) };
+    let result = if output.pbData.is_null() || output.cbData == 0 {
+        Vec::new()
+    } else {
+        unsafe { std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec() }
+    };
+    if !output.pbData.is_null() {
+        unsafe { LocalFree(output.pbData as _) };
+    }
     Ok(result)
 }
 

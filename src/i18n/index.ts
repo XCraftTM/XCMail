@@ -25,6 +25,9 @@ export function resolveLang(pref: LangPref | string | undefined): Lang {
 }
 
 let current: Lang = systemLang();
+if (typeof document !== "undefined") {
+  document.documentElement.lang = current;
+}
 const listeners = new Set<() => void>();
 
 export function getLang(): Lang {
@@ -34,9 +37,11 @@ export function getLang(): Lang {
 /** Applies the language preference (from AppSettings.language). */
 export function setLanguagePref(pref: LangPref | string | undefined): void {
   const next = resolveLang(pref);
+  if (typeof document !== "undefined") {
+    document.documentElement.lang = next;
+  }
   if (next === current) return;
   current = next;
-  document.documentElement.lang = next;
   listeners.forEach((l) => l());
 }
 

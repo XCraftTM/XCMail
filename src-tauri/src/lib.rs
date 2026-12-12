@@ -12,6 +12,7 @@ pub mod inline_images;
 pub mod models;
 pub mod oauth;
 pub mod paths;
+pub mod window_state;
 
 use calendar::CalendarClient;
 use contacts::ContactsClient;
@@ -38,9 +39,17 @@ pub struct AppState {
     pub contacts: Arc<ContactsClient>,
     /// The shared HTTP client (30 s timeout) the API clients use.
     pub http: reqwest::Client,
-    /// Short-timeout client for remote images in `render_mail_html` (shared so connections
-    /// and TLS sessions are reused).
+    /// Short-timeout client for remote images in `render_mail_html` (no auto-redirect;
+    /// redirects are checked hop-by-hop against private/loopback IPs).
     pub image_http: reqwest::Client,
+    /// Cached settings so reads never race with disk writes.
+    pub settings: std::sync::RwLock<AppSettings>,
+    /// Wakes the background polling loop when `sync_interval_seconds` changes.
+    pub sync_wake: Arc<tokio::sync::Notify>,
+    /// Tray menu items updated live when the language changes.
+    pub tray_items: std::sync::OnceLock<(MenuItem<tauri::Wry>, MenuItem<tauri::Wry>)>,
+    /// URLs already inspected in dark mode that didn't need background removal (avoids re-fetching).
+    pub dark_img_skip: std::sync::Mutex<std::collections::HashSet<String>>,
     pub sync_lock: Arc<tokio::sync::Mutex<()>>,
     /// When calendar + contacts were last synced, per account (see SECONDARY_SYNC_INTERVAL).
     pub last_secondary_sync: std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
@@ -50,6 +59,8 @@ pub struct AppState {
     pub last_imap_poll: std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
     /// Asks for a (debounced) sync of an account; set up in `run` together with IDLE.
     pub imap_resync: std::sync::OnceLock<tokio::sync::mpsc::UnboundedSender<String>>,
+    /// Persists and restores main window position, size, and maximized state.
+    pub window_state: Arc<window_state::WindowStateTracker>,
 }
 
 /// Runs blocking database work on Tokio's blocking pool, so neither the main thread
@@ -69,16 +80,30 @@ where
 
 impl AppState {
     fn load_settings(&self) -> AppSettings {
-        fs::read_to_string(&self.paths.settings_path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+        self.settings.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     fn save_settings(&self, settings: &AppSettings) -> Result<(), String> {
         let json = serde_json::to_string_pretty(settings).map_err(|e| e.to_string())?;
-        fs::write(&self.paths.settings_path, json).map_err(|e| e.to_string())
+        let tmp = self
+            .paths
+            .settings_path
+            .with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
+        fs::write(&tmp, &json).map_err(|e| e.to_string())?;
+        fs::rename(&tmp, &self.paths.settings_path).map_err(|e| {
+            let _ = fs::remove_file(&tmp);
+            e.to_string()
+        })?;
+        *self.settings.write().unwrap_or_else(|e| e.into_inner()) = settings.clone();
+        Ok(())
     }
+}
+
+fn read_settings_file(path: &std::path::Path) -> AppSettings {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
 }
 
 #[tauri::command]
@@ -98,8 +123,11 @@ fn remove_imported_client_config(state: State<'_, AppState>) -> Result<(), Strin
 }
 
 #[tauri::command]
-fn import_client_config(state: State<'_, AppState>, path: String) -> Result<(), String> {
-    state.auth.import_client_config(&path)
+async fn import_client_config(state: State<'_, AppState>, path: String) -> Result<(), String> {
+    let auth = state.auth.clone();
+    tauri::async_runtime::spawn_blocking(move || auth.import_client_config(&path))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -110,8 +138,8 @@ async fn list_accounts(state: State<'_, AppState>) -> Result<Vec<Account>, Strin
 #[tauri::command]
 async fn connect_google_account(state: State<'_, AppState>, login_hint: Option<String>) -> Result<Account, String> {
     let account = state.auth.connect_account(login_hint.as_deref()).await?;
-    // Start (or restart) instant delivery for this account right away.
-    state.idle.kick();
+    // Start (or force-restart) instant delivery for this account right away.
+    state.idle.restart(&account.id);
     Ok(account)
 }
 
@@ -123,10 +151,17 @@ fn get_idle_status(state: State<'_, AppState>) -> Vec<imap_idle::IdleStatus> {
 
 #[tauri::command]
 async fn disconnect_google_account(state: State<'_, AppState>, account_id: String) -> Result<(), String> {
-    let auth = state.auth.clone();
-    let result = tauri::async_runtime::spawn_blocking(move || auth.disconnect_account(&account_id))
-        .await
-        .map_err(|e| e.to_string())?;
+    let result = state.auth.disconnect_account(&account_id).await;
+    state
+        .last_secondary_sync
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&account_id);
+    state
+        .last_imap_poll
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&account_id);
     state.idle.kick();
     result
 }
@@ -156,7 +191,8 @@ async fn search_gmail_remote(
     account_id: String,
     query: String,
 ) -> Result<usize, String> {
-    if imap_context(&state, &account_id).await?.is_some() {
+    let acc_check = account_id.clone();
+    if db_call(&state.db, move |db| db.account_kind(&acc_check)).await? == Some(AccountKind::Imap) {
         // The local search already covers the synced mail of IMAP accounts.
         return Ok(0);
     }
@@ -307,6 +343,142 @@ const MAX_REMOTE_IMAGE_BYTES: usize = 1_500_000;
 /// How many remote images per message get their white background removed.
 const MAX_REMOTE_IMAGES: usize = 8;
 
+fn img_src_re() -> &'static regex::Regex {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    RE.get_or_init(|| {
+        regex::Regex::new(r#"(?i)(<img\b[^>]*?\bsrc\s*=\s*)(["'])(https?://[^"']+)(["'])"#).unwrap()
+    })
+}
+
+fn safe_inline_image_mime(mime: &str) -> &'static str {
+    let base = mime.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    match base.as_str() {
+        "image/png" => "image/png",
+        "image/jpeg" | "image/jpg" => "image/jpeg",
+        "image/gif" => "image/gif",
+        "image/webp" => "image/webp",
+        "image/bmp" => "image/bmp",
+        _ => "image/png",
+    }
+}
+
+fn is_non_public_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || v4.is_documentation()
+                || (a == 100 && (64..=127).contains(&b)) // RFC 6598 CGNAT
+                || a == 0
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_non_public_ip(std::net::IpAddr::V4(mapped));
+            }
+            let seg0 = v6.segments()[0];
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (seg0 & 0xfe00) == 0xfc00 // fc00::/7 unique local
+                || (seg0 & 0xffc0) == 0xfe80 // fe80::/10 link-local
+        }
+    }
+}
+
+async fn check_public_http_url(raw: &str) -> Result<url::Url, String> {
+    let parsed = url::Url::parse(raw).map_err(|e| e.to_string())?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(i18n::tr("Nicht unterstützte Bildquelle", "Unsupported image source"));
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| i18n::tr("Ungültige URL", "Invalid URL"))?;
+    if host.eq_ignore_ascii_case("localhost") || host.ends_with(".localhost") {
+        return Err(i18n::tr("Lokale Netzwerkadressen sind nicht erlaubt.", "Local network addresses aren't allowed."));
+    }
+    if let Ok(ip) = host.trim_matches(|c| c == '[' || c == ']').parse::<std::net::IpAddr>() {
+        if is_non_public_ip(ip) {
+            return Err(i18n::tr("Lokale Netzwerkadressen sind nicht erlaubt.", "Local network addresses aren't allowed."));
+        }
+        return Ok(parsed);
+    }
+    let port = parsed.port_or_known_default().unwrap_or(80);
+    let addrs = tokio::net::lookup_host((host, port))
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut saw_any = false;
+    for addr in addrs {
+        saw_any = true;
+        if is_non_public_ip(addr.ip()) {
+            return Err(i18n::tr("Lokale Netzwerkadressen sind nicht erlaubt.", "Local network addresses aren't allowed."));
+        }
+    }
+    if !saw_any {
+        return Err(i18n::tr("Host konnte nicht aufgelöst werden.", "Couldn't resolve host."));
+    }
+    Ok(parsed)
+}
+
+/// Fetches an external HTTP(S) image while blocking loopback/LAN IPs on both the initial URL
+/// and up to 5 redirects.
+async fn fetch_public_image_bytes(
+    client: &reqwest::Client,
+    raw_url: &str,
+    max_bytes: usize,
+    timeout: std::time::Duration,
+) -> Result<Vec<u8>, String> {
+    let mut current = check_public_http_url(raw_url).await?;
+    let mut resp = None;
+    for _ in 0..=5 {
+        let r = client
+            .get(current.clone())
+            .timeout(timeout)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        if r.status().is_redirection() {
+            let Some(loc) = r.headers().get(reqwest::header::LOCATION).and_then(|v| v.to_str().ok()) else {
+                return Err(format!("HTTP {}", r.status()));
+            };
+            let next = current.join(loc).map_err(|e| e.to_string())?;
+            current = check_public_http_url(next.as_str()).await?;
+            continue;
+        }
+        resp = Some(r);
+        break;
+    }
+    let mut resp = resp.ok_or_else(|| i18n::tr("Zu viele Weiterleitungen", "Too many redirects"))?;
+    if !resp.status().is_success() {
+        return Err(format!("HTTP {}", resp.status()));
+    }
+    if resp.content_length().is_some_and(|n| n > max_bytes as u64) {
+        return Err(i18n::tr("Das Bild ist zu groß.", "The image is too large."));
+    }
+    let mut raw = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+        if raw.len() + chunk.len() > max_bytes {
+            return Err(i18n::tr("Das Bild ist zu groß.", "The image is too large."));
+        }
+        raw.extend_from_slice(&chunk);
+    }
+    Ok(raw)
+}
+
+async fn write_file_atomic(path: &std::path::Path, data: &[u8]) -> Result<(), String> {
+    let tmp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
+    tokio::fs::write(&tmp, data).await.map_err(|e| e.to_string())?;
+    if let Err(e) = tokio::fs::rename(&tmp, path).await {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(e.to_string());
+    }
+    Ok(())
+}
+
 #[tauri::command]
 async fn render_mail_html(
     state: State<'_, AppState>,
@@ -321,50 +493,66 @@ async fn render_mail_html(
         .ok_or_else(|| i18n::tr("Nachricht nicht gefunden", "Message not found"))?;
 
     let mut html = msg.body_html.clone();
+    let has_cid = html.contains("cid:") || html.contains("CID:");
 
     // If HTML references cid: inline images but our cached DB row predates Content-ID extraction,
     // re-fetch once from Gmail to populate content_id & is_inline cleanly.
-    let is_google = imap_context(&state, &account_id).await?.is_none();
-    if is_google && html.contains("cid:") && !msg.attachments.iter().any(|a| a.content_id.is_some()) {
-        if let Ok(Some(fresh)) = state.gmail.get_message(&account_id, &message_id).await {
-            let to_store = fresh.clone();
-            let _ = db_call(&state.db, move |db| db.upsert_messages(&[to_store])).await;
-            msg = fresh;
-            html = msg.body_html.clone();
+    if has_cid && !msg.attachments.iter().any(|a| a.content_id.is_some()) {
+        let acc_check = account_id.clone();
+        let is_google = db_call(&state.db, move |db| db.account_kind(&acc_check)).await? != Some(AccountKind::Imap);
+        if is_google {
+            if let Ok(Some(fresh)) = state.gmail.get_message(&account_id, &message_id).await {
+                let to_store = fresh.clone();
+                let _ = db_call(&state.db, move |db| db.upsert_messages(&[to_store])).await;
+                msg = fresh;
+                html = msg.body_html.clone();
+            }
         }
     }
 
-    if html.contains("cid:") {
+    if html.contains("cid:") || html.contains("CID:") {
         use base64::Engine;
+        use sha2::{Digest, Sha256};
+        // Longest Content-ID first so `cid:img1` cannot corrupt `cid:img10`.
+        let mut cid_atts: Vec<&MailAttachment> = msg
+            .attachments
+            .iter()
+            .filter(|a| a.content_id.is_some())
+            .collect();
+        cid_atts.sort_by(|a, b| {
+            b.content_id
+                .as_deref()
+                .unwrap_or("")
+                .len()
+                .cmp(&a.content_id.as_deref().unwrap_or("").len())
+        });
+
         // IMAP: the raw message is fetched once for all inline images.
         let mut raw_cache: Option<Vec<u8>> = None;
-        for att in &msg.attachments {
+        for att in cid_atts {
             let Some(ref cid) = att.content_id else { continue };
-            let needle = format!("cid:{cid}");
-            if !html.contains(&needle) {
+            let needle_lower = format!("cid:{cid}");
+            let needle_upper = format!("CID:{cid}");
+            if !html.contains(&needle_lower) && !html.contains(&needle_upper) {
                 continue;
             }
-            let cache_key: String = format!("cid_{}_{}", message_id, cid)
-                .chars()
-                .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '_' { c } else { '_' })
-                .collect();
-            let cache_path = state.paths.attachments_dir.join(cache_key);
+            let hash = format!(
+                "{:x}",
+                Sha256::digest(format!("{account_id}\0{message_id}\0{cid}").as_bytes())
+            );
+            let cache_path = state.paths.attachments_dir.join(format!("cid_{}.bin", &hash[..24]));
             let bytes = match tokio::fs::read(&cache_path).await {
                 Ok(b) => Some(b),
                 Err(_) => match attachment_bytes(&state, &account_id, &message_id, &att.id, &mut raw_cache).await {
                     Ok(b) => {
-                        let _ = tokio::fs::write(&cache_path, &b).await;
+                        let _ = write_file_atomic(&cache_path, &b).await;
                         Some(b)
                     }
                     Err(_) => None,
                 },
             };
             if let Some(data) = bytes {
-                let fallback_mime = if att.mime_type.is_empty() {
-                    "image/png".to_string()
-                } else {
-                    att.mime_type.clone()
-                };
+                let fallback_mime = safe_inline_image_mime(&att.mime_type).to_string();
                 let (final_bytes, mime) = if dark_canvas {
                     // Image decoding is CPU-bound; keep it off the async workers.
                     tauri::async_runtime::spawn_blocking(move || match img_bg::adapt_for_dark_canvas(&data) {
@@ -378,106 +566,152 @@ async fn render_mail_html(
                 };
                 let b64 = base64::engine::general_purpose::STANDARD.encode(final_bytes);
                 let data_uri = format!("data:{mime};base64,{b64}");
-                html = html.replace(&needle, &data_uri);
+                html = html.replace(&needle_lower, &data_uri);
+                html = html.replace(&needle_upper, &data_uri);
             }
         }
     }
+
+    // Sanitize FIRST so comments, <noscript>, <template> and <script> are stripped before
+    // dark-mode remote image inspection (prevents fetching hidden/commented URLs).
+    let body_text = msg.body_text;
+    let mut sanitized = tauri::async_runtime::spawn_blocking(move || {
+        html_sanitize::build_sandboxed_html(&html, &body_text, allow_remote_images, dark_canvas)
+    })
+    .await
+    .map_err(|e| e.to_string())?;
 
     // In dark mode with remote images enabled, also process a few remote logo/banner images
     // so white backgrounds around external logos are cleanly stripped via edge-connected BFS.
-    // They are fetched concurrently (each with the shared client's 3 s timeout).
-    if dark_canvas && allow_remote_images && html.contains("<img") {
+    if dark_canvas && allow_remote_images && sanitized.html.contains("<img") {
         use base64::Engine;
-        let img_re = regex::Regex::new(r#"(?i)<img\b[^>]*\bsrc\s*=\s*["'](https?://[^"']+)["']"#).unwrap();
-        let urls: Vec<String> = img_re
-            .captures_iter(&html)
-            .filter_map(|c| c.get(1).map(|m| m.as_str().to_string()))
-            .collect::<std::collections::HashSet<_>>()
-            .into_iter()
-            .take(MAX_REMOTE_IMAGES)
-            .collect();
+        let mut seen = std::collections::HashSet::new();
+        let mut urls = Vec::new();
+        for cap in img_src_re().captures_iter(&sanitized.html) {
+            if let Some(m) = cap.get(3) {
+                let u = m.as_str().to_string();
+                if seen.insert(u.clone()) {
+                    urls.push(u);
+                    if urls.len() >= MAX_REMOTE_IMAGES {
+                        break;
+                    }
+                }
+            }
+        }
 
         let mut tasks = tokio::task::JoinSet::new();
         for url in urls {
+            let already_skipped = state
+                .dark_img_skip
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&url);
+            if already_skipped {
+                continue;
+            }
             let client = state.image_http.clone();
             let dir = state.paths.attachments_dir.clone();
             tasks.spawn(async move {
-                let png = remote_image_without_white_bg(&client, &dir, &url).await;
-                (url, png)
+                let outcome = remote_image_without_white_bg(&client, &dir, &url).await;
+                (url, outcome)
             });
         }
-        let mut processed = Vec::new();
+        let mut processed = std::collections::HashMap::new();
         while let Some(res) = tasks.join_next().await {
-            if let Ok((url, Some(png))) = res {
-                processed.push((url, png));
+            match res {
+                Ok((url, DarkImgOutcome::Adapted(png))) => {
+                    let data_uri = format!(
+                        "data:image/png;base64,{}",
+                        base64::engine::general_purpose::STANDARD.encode(png)
+                    );
+                    processed.insert(url, data_uri);
+                }
+                Ok((url, DarkImgOutcome::Unchanged)) => {
+                    let mut skip = state.dark_img_skip.lock().unwrap_or_else(|e| e.into_inner());
+                    if skip.len() > 2000 {
+                        skip.clear();
+                    }
+                    skip.insert(url);
+                }
+                Ok((_, DarkImgOutcome::Failed)) | Err(_) => {}
             }
         }
-        // Longest URL first, so a URL that is a prefix of another one doesn't break it.
-        processed.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
-        for (url, png_bytes) in processed {
-            let data_uri = format!(
-                "data:image/png;base64,{}",
-                base64::engine::general_purpose::STANDARD.encode(png_bytes)
-            );
-            html = html.replace(&url, &data_uri);
+        if !processed.is_empty() {
+            // Replace ONLY inside `<img ... src="...">`, never corrupting `<a href>` or text.
+            sanitized.html = img_src_re()
+                .replace_all(&sanitized.html, |caps: &regex::Captures| {
+                    let url = &caps[3];
+                    match processed.get(url) {
+                        Some(data_uri) => format!("{}{}{}{}", &caps[1], &caps[2], data_uri, &caps[4]),
+                        None => caps[0].to_string(),
+                    }
+                })
+                .into_owned();
         }
     }
 
-    Ok(html_sanitize::build_sandboxed_html(
-        &html,
-        &msg.body_text,
-        allow_remote_images,
-        dark_canvas,
-    ))
+    Ok(sanitized)
 }
 
-/// Downloads a remote image (at most MAX_REMOTE_IMAGE_BYTES, streamed) and returns it as PNG
-/// prepared for the dark canvas (`img_bg::adapt_for_dark_canvas`), using a disk cache keyed by
-/// the URL. None if it can't be fetched or needs no change.
+enum DarkImgOutcome {
+    Adapted(Vec<u8>),
+    /// Image downloaded cleanly and needs no dark-mode background/inversion change.
+    Unchanged,
+    /// Transient fetch/network error (not cached as negative).
+    Failed,
+}
+
+/// Downloads a remote image (at most MAX_REMOTE_IMAGE_BYTES, streamed, SSRF-checked) and
+/// returns it as PNG prepared for the dark canvas (`img_bg::adapt_for_dark_canvas`), using a
+/// disk cache keyed by the URL.
 async fn remote_image_without_white_bg(
     client: &reqwest::Client,
     cache_dir: &std::path::Path,
     url: &str,
-) -> Option<Vec<u8>> {
+) -> DarkImgOutcome {
     use sha2::{Digest, Sha256};
     let hash = format!("{:x}", Sha256::digest(url.as_bytes()));
     let cache_path = cache_dir.join(format!("dm2_{}.png", &hash[..20]));
     if let Ok(cached) = tokio::fs::read(&cache_path).await {
-        return Some(cached);
+        return DarkImgOutcome::Adapted(cached);
     }
 
     // The URL comes straight from the HTML attribute: "&amp;" there is "&" in the request
     // (signed CDN links fail otherwise).
-    let mut resp = client.get(url.replace("&amp;", "&")).send().await.ok()?;
-    if !resp.status().is_success() {
-        return None;
-    }
-    if resp.content_length().is_some_and(|n| n > MAX_REMOTE_IMAGE_BYTES as u64) {
-        return None;
-    }
-    let mut raw = Vec::new();
-    while let Some(chunk) = resp.chunk().await.ok()? {
-        if raw.len() + chunk.len() > MAX_REMOTE_IMAGE_BYTES {
-            return None;
-        }
-        raw.extend_from_slice(&chunk);
-    }
+    let raw = match fetch_public_image_bytes(
+        client,
+        &url.replace("&amp;", "&"),
+        MAX_REMOTE_IMAGE_BYTES,
+        std::time::Duration::from_secs(3),
+    )
+    .await
+    {
+        Ok(b) => b,
+        Err(_) => return DarkImgOutcome::Failed,
+    };
 
-    let png = tauri::async_runtime::spawn_blocking(move || img_bg::adapt_for_dark_canvas(&raw))
-        .await
-        .ok()??;
-    let _ = tokio::fs::write(&cache_path, &png).await;
-    Some(png)
+    match tauri::async_runtime::spawn_blocking(move || img_bg::adapt_for_dark_canvas(&raw)).await {
+        Ok(Some(png)) => {
+            let _ = write_file_atomic(&cache_path, &png).await;
+            DarkImgOutcome::Adapted(png)
+        }
+        Ok(None) => DarkImgOutcome::Unchanged,
+        Err(_) => DarkImgOutcome::Failed,
+    }
 }
 
 #[tauri::command]
-fn sanitize_mail_html(
+async fn sanitize_mail_html(
     raw_html: String,
     fallback_text: String,
     allow_remote_images: bool,
     dark_canvas: bool,
-) -> SanitizedHtmlResult {
-    html_sanitize::build_sandboxed_html(&raw_html, &fallback_text, allow_remote_images, dark_canvas)
+) -> Result<SanitizedHtmlResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        html_sanitize::build_sandboxed_html(&raw_html, &fallback_text, allow_remote_images, dark_canvas)
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -717,6 +951,28 @@ fn remove_staged_attachments(state: &AppState, paths: &[String]) {
     }
 }
 
+/// Removes one staged attachment when the user removes it from a draft or discards the draft.
+#[tauri::command]
+async fn unstage_attachment(state: State<'_, AppState>, paths: Vec<String>) -> Result<(), String> {
+    let outgoing = outgoing_dir(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let Ok(outgoing) = outgoing.canonicalize() else { return };
+        for p in &paths {
+            let Ok(file) = std::path::Path::new(p).canonicalize() else { continue };
+            if file.starts_with(&outgoing) {
+                let _ = fs::remove_file(&file);
+                if let Some(parent) = file.parent() {
+                    if parent != outgoing {
+                        let _ = fs::remove_dir(parent);
+                    }
+                }
+            }
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 async fn save_gmail_draft(state: State<'_, AppState>, request: ComposeRequest) -> Result<String, String> {
     check_attachment_paths(&state, &request)?;
@@ -748,12 +1004,14 @@ async fn save_gmail_draft(state: State<'_, AppState>, request: ComposeRequest) -
             db_call(&state.db, move |db| db.upsert_imap_config(&to_save)).await?;
         }
         request_imap_resync(&state, &account.id);
+        remove_staged_attachments(&state, &request.attachment_paths);
         return Ok(String::new());
     }
     let msg_id = state
         .gmail
         .create_draft(&account.email, &account.display_name, &request)
         .await?;
+    remove_staged_attachments(&state, &request.attachment_paths);
     if !msg_id.is_empty() {
         if let Ok(Some(msg)) = state.gmail.get_message(&request.account_id, &msg_id).await {
             let _ = db_call(&state.db, move |db| db.upsert_messages(&[msg])).await;
@@ -779,13 +1037,24 @@ async fn download_and_open_attachment(
     }
 
     let bytes = attachment_bytes(&state, &account_id, &message_id, &attachment_id, &mut None).await?;
-    let safe_id: String = message_id.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
-    let target = state.paths.attachments_dir.join(format!("{safe_id}_{safe_name}"));
-    fs::write(&target, bytes).map_err(|e| e.to_string())?;
-    mark_as_downloaded_from_internet(&target);
+    use sha2::{Digest, Sha256};
+    let hash = format!(
+        "{:x}",
+        Sha256::digest(format!("{account_id}\0{message_id}\0{attachment_id}").as_bytes())
+    );
+    let dir = state.paths.attachments_dir.join(format!("att_{}", &hash[..16]));
+    tokio::fs::create_dir_all(&dir).await.map_err(|e| e.to_string())?;
+    let target = dir.join(&safe_name);
+    tokio::fs::write(&target, bytes).await.map_err(|e| e.to_string())?;
     let path_str = target.to_string_lossy().to_string();
-
-    tauri_plugin_opener::open_path(&path_str, None::<&str>).map_err(|e| e.to_string())?;
+    let open_target = target.clone();
+    let open_str = path_str.clone();
+    tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
+        mark_as_downloaded_from_internet(&open_target);
+        tauri_plugin_opener::open_path(&open_str, None::<&str>).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
 
     Ok(path_str)
 }
@@ -804,7 +1073,17 @@ fn sanitize_file_name(name: &str) -> String {
     // Windows silently drops trailing dots and spaces, which would change the extension.
     let trimmed = cleaned.trim().trim_end_matches(['.', ' ']).to_string();
     if trimmed.is_empty() {
-        "anhang".to_string()
+        return "anhang".to_string();
+    }
+    let stem = trimmed.split('.').next().unwrap_or("").to_ascii_uppercase();
+    let reserved = matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL"
+            | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9"
+            | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9"
+    );
+    if reserved {
+        format!("_{trimmed}")
     } else {
         trimmed
     }
@@ -817,6 +1096,8 @@ fn is_dangerous_file(name: &str) -> bool {
         "dll", "scf", "inf", "sct", "chm", "iso", "img", "vhd", "vhdx", "appx", "appxbundle", "msix",
         "msixbundle", "appref-ms", "application", "gadget", "xll", "library-ms", "settingcontent-ms",
         "diagcab", "search-ms", "website", "ade", "adp", "mde", "accde",
+        "docm", "xlsm", "pptm", "dotm", "xltm", "potm", "xlam", "ppam", "xlsb",
+        "one", "svg", "html", "htm", "mht", "mhtml", "py", "pyw", "jnlp", "theme", "themepack",
     ];
     name.rsplit_once('.')
         .map(|(_, ext)| DANGEROUS.contains(&ext.to_ascii_lowercase().as_str()))
@@ -838,10 +1119,16 @@ fn mark_as_downloaded_from_internet(path: &std::path::Path) {
 
 #[tauri::command]
 fn open_external_url(url: String) -> Result<(), String> {
-    if !url.starts_with("http://") && !url.starts_with("https://") && !url.starts_with("mailto:") {
+    let lower = url.trim().to_ascii_lowercase();
+    let allowed = lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("mailto:")
+        || lower.starts_with("tel:")
+        || lower.starts_with("sms:");
+    if !allowed {
         return Err(i18n::tr("Ungültige URL", "Invalid URL"));
     }
-    tauri_plugin_opener::open_url(&url, None::<&str>).map_err(|e| e.to_string())
+    tauri_plugin_opener::open_url(url.trim(), None::<&str>).map_err(|e| e.to_string())
 }
 
 /// Largest image "Bild speichern unter…" writes.
@@ -873,36 +1160,21 @@ async fn save_image_from_src(state: State<'_, AppState>, src: String, target_pat
             .decode(b64.trim())
             .map_err(|e| e.to_string())?
     } else if src.starts_with("http://") || src.starts_with("https://") {
-        let mut resp = state
-            .http
-            .get(&src)
-            .timeout(std::time::Duration::from_secs(20))
-            .send()
-            .await
-            .map_err(|e| load_failed(format!(": {e}")))?;
-        if !resp.status().is_success() {
-            return Err(load_failed(format!(" ({})", resp.status())));
-        }
-        if resp.content_length().is_some_and(|n| n > MAX_SAVED_IMAGE_BYTES as u64) {
-            return Err(too_large());
-        }
-        let mut raw = Vec::new();
-        while let Some(chunk) = resp
-            .chunk()
-            .await
-            .map_err(|e| load_failed(format!(": {e}")))?
-        {
-            if raw.len() + chunk.len() > MAX_SAVED_IMAGE_BYTES {
-                return Err(too_large());
-            }
-            raw.extend_from_slice(&chunk);
-        }
-        raw
+        fetch_public_image_bytes(
+            &state.image_http,
+            &src,
+            MAX_SAVED_IMAGE_BYTES,
+            std::time::Duration::from_secs(20),
+        )
+        .await
+        .map_err(|e| load_failed(format!(": {e}")))?
     } else {
         return Err(i18n::tr("Nicht unterstützte Bildquelle", "Unsupported image source"));
     };
 
-    tokio::fs::write(&target, bytes).await.map_err(|e| e.to_string())
+    tokio::fs::write(&target, bytes).await.map_err(|e| e.to_string())?;
+    mark_as_downloaded_from_internet(&target);
+    Ok(())
 }
 
 /// How much of a raw source "Original anzeigen" shows. Attachments make sources huge; the
@@ -1021,16 +1293,29 @@ async fn sync_calendar_now(state: State<'_, AppState>, account_id: Option<String
     for acc_id in target_accounts {
         match state.calendar.list_calendars(&acc_id).await {
             Ok(cals) => {
+                let keep_ids: std::collections::HashSet<String> = cals.iter().map(|c| c.id.clone()).collect();
                 let to_store = cals.clone();
-                db_call(&state.db, move |db| db.upsert_calendars(&to_store)).await?;
+                let acc_prune = acc_id.clone();
+                db_call(&state.db, move |db| {
+                    db.upsert_calendars(&to_store)?;
+                    db.prune_calendars_except(&acc_prune, &keep_ids)
+                })
+                .await?;
                 for cal in cals {
-                    if let Ok(n) = sync_calendar_into_db(&state, &acc_id, &cal.id).await {
-                        total += n;
+                    match sync_calendar_into_db(&state, &acc_id, &cal.id).await {
+                        Ok(n) => total += n,
+                        Err(e) => last_err = Some(e),
                     }
                 }
             }
             Err(err) => {
-                if let Ok(n) = sync_calendar_into_db(&state, &acc_id, "primary").await {
+                let acc_p = acc_id.clone();
+                let cal_id = db_call(&state.db, move |db| db.primary_calendar_id(&acc_p))
+                    .await
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| "primary".to_string());
+                if let Ok(n) = sync_calendar_into_db(&state, &acc_id, &cal_id).await {
                     total += n;
                 }
                 last_err = Some(err);
@@ -1060,7 +1345,13 @@ async fn upsert_calendar_event(
     request: UpsertEventRequest,
 ) -> Result<CalendarEvent, String> {
     require_google(&state, &request.account_id).await?;
-    let ev = state.calendar.upsert_event(&request).await?;
+    let mut ev = state.calendar.upsert_event(&request).await?;
+    if ev.calendar_id == "primary" {
+        let acc = request.account_id.clone();
+        if let Ok(Some(real_id)) = db_call(&state.db, move |db| db.primary_calendar_id(&acc)).await {
+            ev.calendar_id = real_id;
+        }
+    }
     let to_store = ev.clone();
     db_call(&state.db, move |db| db.upsert_events(&[to_store])).await?;
     Ok(ev)
@@ -1117,10 +1408,28 @@ fn get_settings(state: State<'_, AppState>) -> AppSettings {
     state.load_settings()
 }
 
+fn apply_window_theme(app: &AppHandle, pref: &str) {
+    if let Some(window) = app.get_webview_window("main") {
+        let theme = match pref {
+            "light" => Some(tauri::Theme::Light),
+            "dark" => Some(tauri::Theme::Dark),
+            _ => None,
+        };
+        let _ = window.set_theme(theme);
+    }
+}
+
 #[tauri::command]
-fn save_settings(state: State<'_, AppState>, settings: AppSettings) -> Result<(), String> {
+fn save_settings(app: AppHandle, state: State<'_, AppState>, settings: AppSettings) -> Result<(), String> {
     i18n::set_language(&settings.language);
-    state.save_settings(&settings)
+    if let Some((open_i, quit_i)) = state.tray_items.get() {
+        let _ = open_i.set_text(i18n::tr("XCMail öffnen", "Open XCMail"));
+        let _ = quit_i.set_text(i18n::tr("Beenden", "Quit"));
+    }
+    apply_window_theme(&app, &settings.theme);
+    state.save_settings(&settings)?;
+    state.sync_wake.notify_one();
+    Ok(())
 }
 
 #[tauri::command]
@@ -1203,8 +1512,8 @@ async fn sync_single_account(
                 let acc_id = account.id.clone();
                 let added_ids = added.clone();
                 let (already_stored, known_changed, unknown_changed) = db_call(&state.db, move |db| {
-                    for del_id in &deleted {
-                        let _ = db.delete_message(&acc_id, del_id);
+                    if !deleted.is_empty() {
+                        let _ = db.delete_messages(&acc_id, &deleted);
                     }
                     // Only notify about mail we have never stored. A sync that is retried
                     // after a partial failure sees the same "added" IDs again.
@@ -1226,7 +1535,7 @@ async fn sync_single_account(
                 let (label_sets, label_failed) = state.gmail.fetch_label_sets(&account.id, known_changed).await;
                 failed.extend(label_failed);
 
-                let mut newly_seen: Vec<MailMessage> = fetched
+                let newly_seen: Vec<MailMessage> = fetched
                     .iter()
                     .filter(|m| {
                         added_set.contains(m.id.as_str())
@@ -1242,15 +1551,13 @@ async fn sync_single_account(
                     let acc_id = account.id.clone();
                     db_call(&state.db, move |db| {
                         db.upsert_messages(&fetched)?;
-                        for (id, labels) in &label_sets {
-                            db.update_message_labels(&acc_id, id, labels)?;
-                        }
+                        db.update_message_labels_batch(&acc_id, &label_sets)?;
                         Ok(())
                     })
                     .await?;
                 }
                 new_inbox_count += newly_seen.len();
-                if let Some(m) = newly_seen.pop() {
+                if let Some(m) = newly_seen.into_iter().max_by_key(|m| m.date_unix_ms) {
                     latest_new = Some(m);
                 }
                 if !failed.is_empty() {
@@ -1294,8 +1601,14 @@ async fn sync_single_account(
     if run_secondary {
         match state.calendar.list_calendars(&account.id).await {
             Ok(cals) => {
+                let keep_ids: std::collections::HashSet<String> = cals.iter().map(|c| c.id.clone()).collect();
                 let to_store = cals.clone();
-                let _ = db_call(&state.db, move |db| db.upsert_calendars(&to_store)).await;
+                let acc_prune = account.id.clone();
+                let _ = db_call(&state.db, move |db| {
+                    db.upsert_calendars(&to_store)?;
+                    db.prune_calendars_except(&acc_prune, &keep_ids)
+                })
+                .await;
                 for cal in cals {
                     if let Ok(n) = sync_calendar_into_db(state, &account.id, &cal.id).await {
                         updated_events += n;
@@ -1303,7 +1616,13 @@ async fn sync_single_account(
                 }
             }
             Err(_) => {
-                if let Ok(n) = sync_calendar_into_db(state, &account.id, "primary").await {
+                let acc_p = account.id.clone();
+                let cal_id = db_call(&state.db, move |db| db.primary_calendar_id(&acc_p))
+                    .await
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| "primary".to_string());
+                if let Ok(n) = sync_calendar_into_db(state, &account.id, &cal_id).await {
                     updated_events = n;
                 }
             }
@@ -1321,20 +1640,28 @@ async fn sync_single_account(
         if let Ok((mut cons, mut del, mut next_st, expired)) =
             state.contacts.sync_contacts(&account.id, con_cursor.as_deref()).await
         {
+            let mut full_resync = false;
             if expired {
                 if let Ok((c2, d2, st2, _)) = state.contacts.sync_contacts(&account.id, None).await {
                     cons = c2;
                     del = d2;
                     next_st = st2;
+                    full_resync = true;
                 }
             }
             updated_contacts = cons.len();
             let acc_id = account.id.clone();
             let _ = db_call(&state.db, move |db| {
-                let _ = db.delete_contacts(&acc_id, &del);
-                let _ = db.upsert_contacts(&cons);
+                if full_resync {
+                    let keep: std::collections::HashSet<String> =
+                        cons.iter().map(|c| c.resource_name.clone()).collect();
+                    db.prune_contacts_except(&acc_id, &keep)?;
+                } else if !del.is_empty() {
+                    db.delete_contacts(&acc_id, &del)?;
+                }
+                db.upsert_contacts(&cons)?;
                 if let Some(st) = next_st {
-                    let _ = db.set_sync_cursor(&acc_id, "contacts", &st);
+                    db.set_sync_cursor(&acc_id, "contacts", &st)?;
                 }
                 Ok(())
             })
@@ -1446,17 +1773,21 @@ async fn full_initial_mail_sync(state: &AppState, account_id: &str) -> Result<()
     }
     let (messages, failed) = state.gmail.fetch_messages(account_id, ids).await;
 
-    // The window each label was re-listed for: from its oldest fetched message on. Local
-    // messages with that label inside the window that weren't fetched again are gone on the
-    // server (this matters after expired history, when deletions were never reported).
+    // The window each label was re-listed for: from its oldest fetched message on (or i64::MIN
+    // if fewer than the requested limit came back, including an empty inbox/sent folder). Local
+    // messages with that label inside the window that weren't fetched again either lost the
+    // label (e.g. archived) or were deleted on the server while history was unavailable.
     let fetched: HashSet<String> = messages.iter().map(|m| m.id.clone()).collect();
-    let windows: Vec<(&'static str, i64)> = [("INBOX", &inbox_ids), ("SENT", &sent_ids)]
+    let windows: Vec<(&'static str, i64)> = [("INBOX", &inbox_ids, 50usize), ("SENT", &sent_ids, 15usize)]
         .into_iter()
-        .filter_map(|(label, listed)| {
-            let listed: HashSet<&str> = listed.iter().map(String::as_str).collect();
+        .filter_map(|(label, listed, limit)| {
+            if listed.len() < limit {
+                return Some((label, i64::MIN));
+            }
+            let listed_set: HashSet<&str> = listed.iter().map(String::as_str).collect();
             messages
                 .iter()
-                .filter(|m| listed.contains(m.id.as_str()))
+                .filter(|m| listed_set.contains(m.id.as_str()))
                 .map(|m| m.date_unix_ms)
                 .min()
                 .map(|oldest| (label, oldest))
@@ -1469,10 +1800,37 @@ async fn full_initial_mail_sync(state: &AppState, account_id: &str) -> Result<()
         // starting incremental sync with holes in the mailbox.
         return Err(messages_not_loaded(failed.len()));
     }
+
+    // Re-check stale window IDs via Gmail minimal metadata before deleting, so archived or
+    // starred mail keeps its local copy and only genuinely deleted messages are removed.
+    let acc_stale = account_id.to_string();
+    let windows_for_stale = windows.clone();
+    let stale_ids: Vec<String> = db_call(&state.db, move |db| {
+        let mut all = HashSet::new();
+        for (label, oldest) in &windows_for_stale {
+            for id in db.stale_ids_in_label_window(&acc_stale, label, *oldest, &fetched)? {
+                all.insert(id);
+            }
+        }
+        Ok(all.into_iter().collect())
+    })
+    .await?;
+
+    let (still_alive_labels, check_failed) = state.gmail.fetch_label_sets(account_id, stale_ids.clone()).await;
+    let alive_set: HashSet<String> = still_alive_labels.iter().map(|(id, _)| id.clone()).collect();
+    let failed_set: HashSet<String> = check_failed.into_iter().collect();
+    let confirmed_deleted: Vec<String> = stale_ids
+        .into_iter()
+        .filter(|id| !alive_set.contains(id) && !failed_set.contains(id))
+        .collect();
+
     let acc_id = account_id.to_string();
     db_call(&state.db, move |db| {
-        for (label, oldest) in &windows {
-            db.prune_label_window(&acc_id, label, *oldest, &fetched)?;
+        if !confirmed_deleted.is_empty() {
+            db.delete_messages(&acc_id, &confirmed_deleted)?;
+        }
+        if !still_alive_labels.is_empty() {
+            db.update_message_labels_batch(&acc_id, &still_alive_labels)?;
         }
         db.set_sync_cursor(&acc_id, "mail", &history_id)
     })
@@ -1664,6 +2022,9 @@ fn validate_imap_request(request: &ImapAccountRequest) -> Result<(), String> {
     if !email.contains('@') || email.starts_with('@') || email.ends_with('@') {
         return Err(i18n::tr("Bitte eine gültige E-Mail-Adresse angeben.", "Please enter a valid email address."));
     }
+    if request.username.trim().is_empty() {
+        return Err(i18n::tr("Bitte den Benutzernamen angeben.", "Please enter the username."));
+    }
     if request.password.is_empty() {
         return Err(i18n::tr("Bitte das Passwort angeben.", "Please enter the password."));
     }
@@ -1684,7 +2045,7 @@ fn validate_imap_request(request: &ImapAccountRequest) -> Result<(), String> {
 }
 
 /// Logs in to both servers (in parallel) and reads the folder list.
-async fn run_imap_test(request: &ImapAccountRequest) -> ImapTestResult {
+async fn run_imap_test_with_delimiter(request: &ImapAccountRequest) -> (ImapTestResult, Option<String>) {
     let imap = async {
         let mut session = imap::connect::open(&request.imap, &request.username, &request.password)
             .await
@@ -1692,15 +2053,27 @@ async fn run_imap_test(request: &ImapAccountRequest) -> ImapTestResult {
         let result = imap::sync::list_folders(&mut session).await;
         let _ = session.logout().await;
         let (list, delimiter) = result?;
-        Ok::<_, String>(imap::folders::detect_roles(&list, delimiter.as_deref()))
+        let roles = imap::folders::detect_roles(&list, delimiter.as_deref());
+        Ok::<_, String>((roles, delimiter))
     };
     let smtp = imap::smtp::test(&request.smtp, &request.username, &request.password);
     let (imap, smtp) = tokio::join!(imap, smtp);
-    ImapTestResult {
-        folders: imap.as_ref().cloned().unwrap_or_default(),
-        imap_error: imap.err(),
-        smtp_error: smtp.err(),
-    }
+    let (folders, delimiter, imap_error) = match imap {
+        Ok((roles, delim)) => (roles, delim, None),
+        Err(e) => (FolderRoles::default(), None, Some(e)),
+    };
+    (
+        ImapTestResult {
+            folders,
+            imap_error,
+            smtp_error: smtp.err(),
+        },
+        delimiter,
+    )
+}
+
+async fn run_imap_test(request: &ImapAccountRequest) -> ImapTestResult {
+    run_imap_test_with_delimiter(request).await.0
 }
 
 /// Finds the mail servers of an address's domain (for "Anderer Anbieter").
@@ -1721,7 +2094,7 @@ async fn test_imap_account(request: ImapAccountRequest) -> Result<ImapTestResult
 #[tauri::command]
 async fn add_imap_account(state: State<'_, AppState>, request: ImapAccountRequest) -> Result<Account, String> {
     validate_imap_request(&request)?;
-    let test = run_imap_test(&request).await;
+    let (test, delimiter) = run_imap_test_with_delimiter(&request).await;
     let errors: Vec<String> = [test.imap_error.clone(), test.smtp_error.clone()].into_iter().flatten().collect();
     if !errors.is_empty() {
         return Err(errors.join("\n"));
@@ -1751,17 +2124,22 @@ async fn add_imap_account(state: State<'_, AppState>, request: ImapAccountReques
         provider: request.provider.clone(),
         folders: test.folders,
         server_saves_sent: request.server_saves_sent,
-        delimiter: None,
+        delimiter,
     };
-    state.auth.save_password(&id, &request.password)?;
     let (to_store, cfg) = (account.clone(), config);
     db_call(&state.db, move |db| {
         db.upsert_account(&to_store)?;
         db.upsert_imap_config(&cfg)
     })
     .await?;
-    // Start instant delivery for it right away (or reconnect with the new password).
-    state.idle.kick();
+    let auth = state.auth.clone();
+    let pw_id = id.clone();
+    let pw = request.password.clone();
+    tauri::async_runtime::spawn_blocking(move || auth.save_password(&pw_id, &pw))
+        .await
+        .map_err(|e| e.to_string())??;
+    // Start instant delivery for it right away (or force-reconnect with the new password/server).
+    state.idle.restart(&id);
     Ok(account)
 }
 
@@ -1804,12 +2182,35 @@ async fn require_google(state: &AppState, account_id: &str) -> Result<(), String
     }
 }
 
+/// Brings the main window to the foreground (from the tray, a notification tap, or a second
+/// launch). Avoids calling `unminimize()` unless actually minimized (on Windows, `SW_RESTORE`
+/// would otherwise un-maximize a maximized window) and applies any deferred maximize state.
+fn show_main_window(app: &AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        let st = app.state::<AppState>();
+        if w.is_minimized().unwrap_or(false) {
+            let _ = w.unminimize();
+        }
+        if st.window_state.take_pending_maximize() {
+            let _ = w.maximize();
+        }
+        let _ = w.show();
+        let _ = w.set_focus();
+    }
+}
+
 /// Command-line flag of the autostart launch: start in the tray without showing the window.
 const START_MINIMIZED_ARG: &str = "--minimized";
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let paths = AppPaths::new(None).expect("AppPaths konnte nicht initialisiert werden");
+    // Language of notifications, tray menu and messages, before anything opens the DB or shows text.
+    let initial_settings = read_settings_file(&paths.settings_path);
+    i18n::set_language(&initial_settings.language);
+    // Clean up any leftover drag-and-drop staged attachments from a previous session.
+    let _ = fs::remove_dir_all(paths.attachments_dir.join("outgoing"));
+
     let db = Arc::new(Database::open(&paths.db_path).expect("SQLite Datenbank konnte nicht geöffnet werden"));
     let http = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(30))
@@ -1819,19 +2220,14 @@ pub fn run() {
     let gmail = Arc::new(GmailClient::new(http.clone(), auth.clone()));
     let calendar = Arc::new(CalendarClient::new(http.clone(), auth.clone()));
     let contacts = Arc::new(ContactsClient::new(http.clone(), auth.clone()));
+    // No automatic redirects so every redirect hop can be SSRF-checked against private/loopback IPs.
     let image_http = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(3))
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .expect("HTTP Client Fehler");
 
-    // Language of notifications, tray menu and messages, before anything shows text.
-    if let Ok(raw) = fs::read_to_string(&paths.settings_path) {
-        if let Ok(settings) = serde_json::from_str::<AppSettings>(&raw) {
-            i18n::set_language(&settings.language);
-        }
-    } else {
-        i18n::set_language("system");
-    }
+    let window_state = Arc::new(window_state::WindowStateTracker::new(paths.window_state_path.clone()));
 
     let app_state = AppState {
         paths,
@@ -1842,11 +2238,16 @@ pub fn run() {
         contacts,
         http,
         image_http,
+        settings: std::sync::RwLock::new(initial_settings),
+        sync_wake: Arc::new(tokio::sync::Notify::new()),
+        tray_items: std::sync::OnceLock::new(),
+        dark_img_skip: std::sync::Mutex::new(std::collections::HashSet::new()),
         sync_lock: Arc::new(tokio::sync::Mutex::new(())),
         last_secondary_sync: std::sync::Mutex::new(std::collections::HashMap::new()),
         idle: Arc::new(imap_idle::IdleHub::default()),
         last_imap_poll: std::sync::Mutex::new(std::collections::HashMap::new()),
         imap_resync: std::sync::OnceLock::new(),
+        window_state,
     };
 
     tauri::Builder::default()
@@ -1860,11 +2261,7 @@ pub fn run() {
             if args.iter().any(|a| a == START_MINIMIZED_ARG) {
                 return;
             }
-            if let Some(window) = app.get_webview_window("main") {
-                let _ = window.unminimize();
-                let _ = window.show();
-                let _ = window.set_focus();
-            }
+            show_main_window(app);
         }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
@@ -1888,11 +2285,15 @@ pub fn run() {
             // start shows it; the autostart launch at Windows login stays in the tray, so sync
             // and notifications run without a window popping up. Opening XCMail again shows
             // the window (single-instance callback above).
+            // Apply saved window theme and position/size/maximized state before showing so the
+            // native titlebar and placement match right away without jumping.
+            apply_window_theme(app.handle(), &app.state::<AppState>().load_settings().theme);
             let start_minimized = std::env::args().any(|a| a == START_MINIMIZED_ARG);
-            if !start_minimized {
+            {
+                let ws = app.state::<AppState>().window_state.clone();
+                ws.spawn_saver();
                 if let Some(window) = app.get_webview_window("main") {
-                    let _ = window.show();
-                    let _ = window.set_focus();
+                    ws.restore(&window, start_minimized);
                 }
             }
 
@@ -1904,11 +2305,7 @@ pub fn run() {
                 if performed.action_id() != "tap" {
                     return;
                 }
-                if let Some(w) = notify_handle.get_webview_window("main") {
-                    let _ = w.unminimize();
-                    let _ = w.show();
-                    let _ = w.set_focus();
-                }
+                show_main_window(&notify_handle);
                 let extra = performed.notification().map(|n| n.extra());
                 let field = |key: &str| extra.and_then(|e| e.get(key)).and_then(|v| v.as_str()).map(str::to_string);
                 if let (Some(account_id), Some(thread_id)) = (field("accountId"), field("threadId")) {
@@ -1923,19 +2320,22 @@ pub fn run() {
             let open_i = MenuItem::with_id(app, "open", i18n::tr("XCMail öffnen", "Open XCMail"), true, None::<&str>)?;
             let quit_i = MenuItem::with_id(app, "quit", i18n::tr("Beenden", "Quit"), true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&open_i, &quit_i])?;
+            let _ = app.state::<AppState>().tray_items.set((open_i, quit_i));
 
             let _tray = TrayIconBuilder::new()
                 .icon(app.default_window_icon().unwrap().clone())
                 .menu(&menu)
                 .tooltip("XCMail")
                 .on_menu_event(|app, event| match event.id.as_ref() {
-                    "open" => {
+                    "open" => show_main_window(app),
+                    "quit" => {
+                        let st = app.state::<AppState>();
                         if let Some(w) = app.get_webview_window("main") {
-                            let _ = w.show();
-                            let _ = w.set_focus();
+                            st.window_state.capture_webview(&w);
                         }
+                        st.window_state.flush();
+                        app.exit(0);
                     }
-                    "quit" => app.exit(0),
                     _ => {}
                 })
                 .on_tray_icon_event(|tray, event| {
@@ -1945,10 +2345,7 @@ pub fn run() {
                         ..
                     } = event
                     {
-                        if let Some(w) = tray.app_handle().get_webview_window("main") {
-                            let _ = w.show();
-                            let _ = w.set_focus();
-                        }
+                        show_main_window(tray.app_handle());
                     }
                 })
                 .build(app)?;
@@ -1970,8 +2367,8 @@ pub fn run() {
                         ids.insert(id);
                     }
                     let st = idle_handle.state::<AppState>();
-                    let Ok(accounts) = db_call(&st.db, |db| db.list_accounts()).await else { continue };
                     let _guard = st.sync_lock.lock().await;
+                    let Ok(accounts) = db_call(&st.db, |db| db.list_accounts()).await else { continue };
                     let mut results = Vec::new();
                     for acc in accounts.iter().filter(|a| ids.contains(&a.id)) {
                         results.push(sync_single_account(&idle_handle, &st, acc, false).await);
@@ -1986,15 +2383,18 @@ pub fn run() {
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 loop {
-                    let interval = {
+                    let (interval, wake) = {
                         let st = handle.state::<AppState>();
-                        st.load_settings().sync_interval_seconds.max(15)
+                        (st.load_settings().sync_interval_seconds.max(15), st.sync_wake.clone())
                     };
-                    tokio::time::sleep(std::time::Duration::from_secs(interval)).await;
+                    tokio::select! {
+                        _ = tokio::time::sleep(std::time::Duration::from_secs(interval)) => {}
+                        _ = wake.notified() => continue,
+                    }
                     let st = handle.state::<AppState>();
+                    let _guard = st.sync_lock.lock().await;
                     if let Ok(accounts) = db_call(&st.db, |db| db.list_accounts()).await {
                         if !accounts.is_empty() {
-                            let _guard = st.sync_lock.lock().await;
                             let mut results = Vec::new();
                             for acc in accounts {
                                 if !imap_poll_due(&st, &acc) {
@@ -2002,7 +2402,9 @@ pub fn run() {
                                 }
                                 results.push(sync_single_account(&handle, &st, &acc, false).await);
                             }
-                            let _ = handle.emit("sync-completed", &results);
+                            if !results.is_empty() {
+                                let _ = handle.emit("sync-completed", &results);
+                            }
                         }
                     }
                 }
@@ -2011,12 +2413,30 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
-            if let WindowEvent::CloseRequested { api, .. } = event {
-                let st = window.app_handle().state::<AppState>();
-                if st.load_settings().minimize_to_tray {
-                    api.prevent_close();
-                    let _ = window.hide();
+            if window.label() != "main" {
+                return;
+            }
+            let st = window.app_handle().state::<AppState>();
+            match event {
+                WindowEvent::Moved(_) | WindowEvent::Resized(_) => {
+                    st.window_state.capture_window(window);
                 }
+                WindowEvent::CloseRequested { api, .. } => {
+                    st.window_state.capture_window(window);
+                    st.window_state.flush();
+                    if st.load_settings().minimize_to_tray {
+                        api.prevent_close();
+                        // Remember if the window was maximized when hiding to tray, so restoring
+                        // from the tray keeps it maximized even if Win32 clears it on hide/show.
+                        st.window_state
+                            .set_pending_maximize(window.is_maximized().unwrap_or(false));
+                        let _ = window.hide();
+                    }
+                }
+                WindowEvent::Destroyed => {
+                    st.window_state.flush();
+                }
+                _ => {}
             }
         })
         .invoke_handler(tauri::generate_handler![
@@ -2053,6 +2473,7 @@ pub fn run() {
             get_raw_message,
             save_raw_message,
             stage_attachment,
+            unstage_attachment,
             list_calendars,
             set_calendar_visibility,
             sync_calendar_now,
@@ -2109,12 +2530,28 @@ mod tests {
         assert_eq!(sanitize_file_name("rechnung\u{202E}fdp.exe"), "rechnungfdp.exe");
         assert_eq!(sanitize_file_name("a/b:c.pdf. . "), "a_b_c.pdf");
         assert_eq!(sanitize_file_name("..."), "anhang");
+        assert_eq!(sanitize_file_name("CON.txt"), "_CON.txt");
+        assert_eq!(sanitize_file_name("nul"), "_nul");
         assert!(is_dangerous_file("Rechnung.PDF.exe"));
         assert!(is_dangerous_file("setup.msi"));
         assert!(is_dangerous_file("link.lnk"));
+        assert!(is_dangerous_file("invoice.xlsm"));
+        assert!(is_dangerous_file("diagram.svg"));
+        assert!(is_dangerous_file("page.html"));
         assert!(!is_dangerous_file("Rechnung.pdf"));
         assert!(!is_dangerous_file("foto.jpg"));
         assert!(!is_dangerous_file("README"));
+    }
+
+    #[test]
+    fn blocks_loopback_and_private_ips_for_remote_image_fetches() {
+        use std::net::IpAddr;
+        for ip in ["127.0.0.1", "10.0.0.1", "172.16.5.1", "192.168.1.1", "169.254.169.254", "::1", "fc00::1", "fe80::1"] {
+            assert!(is_non_public_ip(ip.parse::<IpAddr>().unwrap()), "{ip} should be blocked");
+        }
+        for ip in ["1.1.1.1", "8.8.8.8", "2606:4700:4700::1111"] {
+            assert!(!is_non_public_ip(ip.parse::<IpAddr>().unwrap()), "{ip} should be allowed");
+        }
     }
 
     #[test]

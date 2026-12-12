@@ -5,9 +5,12 @@ import { Marked } from "marked";
 import { markedHighlight } from "marked-highlight";
 import markedFootnote from "marked-footnote";
 import hljs from "highlight.js/lib/common";
+import powershell from "highlight.js/lib/languages/powershell";
 import TurndownService from "turndown";
 import { getPref } from "../prefs";
 import { composeText } from "../i18n/messages/compose";
+
+hljs.registerLanguage("powershell", powershell);
 
 export type ComposeFormat = "rich" | "markdown" | "html";
 
@@ -118,6 +121,17 @@ function appendStyle(el: Element, style: string) {
   el.setAttribute("style", existing ? `${style}${existing}` : style);
 }
 
+/** Appends a style declaration at the end so it overrides defaults like `text-align:left;`. */
+function overrideStyle(el: Element, style: string) {
+  const existing = el.getAttribute("style")?.trim() ?? "";
+  if (!existing) {
+    el.setAttribute("style", style);
+    return;
+  }
+  const sep = existing.endsWith(";") ? "" : ";";
+  el.setAttribute("style", `${existing}${sep}${style}`);
+}
+
 /**
  * Renders Markdown (GitHub Flavored: tables, task lists, strikethrough, autolinks, fenced code
  * with syntax highlighting, footnotes; single line breaks become <br>) into a self-contained,
@@ -146,7 +160,7 @@ export function markdownToEmailHtml(markdown: string, options: { wrap?: boolean 
     }
     if (tag === "td" || tag === "th") {
       const align = el.getAttribute("align");
-      if (align) appendStyle(el, `text-align:${align};`);
+      if (align) overrideStyle(el, `text-align:${align};`);
     }
     const hl = [...el.classList].filter((c) => c.startsWith("hljs-"));
     if (hl.length > 0) {
@@ -188,12 +202,14 @@ export function htmlToPlainText(html: string): string {
       return;
     }
     if (tag === "pre") {
-      out.push("\n" + (el.textContent ?? "") + "\n");
+      // Mark preformatted lines so leading indentation survives the line trim below.
+      const preLines = (el.textContent ?? "").split("\n").map((l) => `\u0000${l}`);
+      out.push("\n" + preLines.join("\n") + "\n");
       return;
     }
     if (tag === "li") out.push("\n• ");
     else if (BLOCK_TAGS.has(tag)) out.push("\n");
-    if (tag === "td" || tag === "th") out.push(" ");
+    if (tag === "td" || tag === "th") out.push("\t");
     el.childNodes.forEach(walk);
     if (tag === "a") {
       const href = el.getAttribute("href");
@@ -205,7 +221,7 @@ export function htmlToPlainText(html: string): string {
   return out
     .join("")
     .split("\n")
-    .map((l) => l.trim())
+    .map((l) => (l.startsWith("\u0000") ? l.slice(1) : l.trim()))
     .join("\n")
     .replace(/\n{3,}/g, "\n\n")
     .trim();
@@ -218,6 +234,44 @@ const turndown = new TurndownService({
   emDelimiter: "*",
 });
 
+turndown.addRule("strikethrough", {
+  filter: ["del", "s"],
+  replacement: (content) => (content ? `~~${content}~~` : ""),
+});
+
+turndown.addRule("gfmTable", {
+  filter: "table",
+  replacement: (_content, node) => {
+    const el = node as HTMLTableElement;
+    const rows = Array.from(el.querySelectorAll("tr")).map((tr) =>
+      Array.from(tr.children)
+        .filter((c) => c.tagName === "TH" || c.tagName === "TD")
+        .map((cell) => ({
+          text: (cell.textContent ?? "").replace(/\s+/g, " ").trim().replace(/\|/g, "\\|"),
+          align:
+            cell.getAttribute("align") ||
+            /text-align:\s*(left|center|right)/i.exec(cell.getAttribute("style") ?? "")?.[1]?.toLowerCase() ||
+            "",
+        }))
+    ).filter((r) => r.length > 0);
+    if (rows.length === 0) return "";
+    const cols = Math.max(...rows.map((r) => r.length));
+    const padRow = (r: { text: string; align: string }[]) =>
+      Array.from({ length: cols }, (_, i) => r[i]?.text ?? "");
+    const header = padRow(rows[0]);
+    const sep = Array.from({ length: cols }, (_, i) => {
+      const a = rows[0][i]?.align ?? "";
+      return a === "center" ? ":---:" : a === "right" ? "---:" : "---";
+    });
+    const lines = [
+      `| ${header.join(" | ")} |`,
+      `| ${sep.join(" | ")} |`,
+      ...rows.slice(1).map((r) => `| ${padRow(r).join(" | ")} |`),
+    ];
+    return `\n\n${lines.join("\n")}\n\n`;
+  },
+});
+
 /** HTML (rich editor content or HTML source) → Markdown, when switching formats. */
 export function htmlToMarkdown(html: string): string {
   // The rich editor wraps lines in <div>/<br>, which turndown turns into runs of blank
@@ -227,18 +281,38 @@ export function htmlToMarkdown(html: string): string {
 
 /**
  * Makes HTML safe to put into the in-app rich editor (contentEditable in the app's own
- * document): no scripts, frames, event handlers or javascript: URLs.
+ * document): no scripts, frames, SVG/MathML, event handlers or unsafe URLs.
  */
 export function sanitizeForEditor(html: string): string {
   const doc = new DOMParser().parseFromString(html, "text/html");
-  doc.querySelectorAll("script, iframe, frame, object, embed, link, meta, style, base, form").forEach((n) => n.remove());
+  doc.querySelectorAll("script, iframe, frame, object, embed, link, meta, style, base, form, svg, math").forEach((n) => n.remove());
   doc.querySelectorAll("*").forEach((el) => {
     for (const attr of [...el.attributes]) {
       const name = attr.name.toLowerCase();
-      const value = attr.value.trim().toLowerCase();
-      if (name.startsWith("on")) el.removeAttribute(attr.name);
-      else if ((name === "href" || name === "src" || name === "xlink:href") && (value.startsWith("javascript:") || value.startsWith("vbscript:"))) {
+      // Strip ASCII whitespace/control characters so "java\tscript:" cannot slip past checks.
+      const normalized = attr.value.replace(/[\u0000-\u0020]+/g, "").toLowerCase();
+      if (name.startsWith("on")) {
         el.removeAttribute(attr.name);
+      } else if (name === "href" || name === "xlink:href") {
+        const safeHref =
+          normalized.startsWith("http://") ||
+          normalized.startsWith("https://") ||
+          normalized.startsWith("mailto:") ||
+          normalized.startsWith("tel:") ||
+          normalized.startsWith("#");
+        if (!safeHref) el.removeAttribute(attr.name);
+      } else if (name === "src") {
+        const safeSrc =
+          normalized.startsWith("data:image/png;") ||
+          normalized.startsWith("data:image/jpeg;") ||
+          normalized.startsWith("data:image/jpg;") ||
+          normalized.startsWith("data:image/gif;") ||
+          normalized.startsWith("data:image/webp;") ||
+          normalized.startsWith("data:image/bmp;") ||
+          normalized.startsWith("cid:") ||
+          normalized.startsWith("http://") ||
+          normalized.startsWith("https://");
+        if (!safeSrc) el.removeAttribute(attr.name);
       }
     }
   });
@@ -359,7 +433,7 @@ export function previewDocument(bodyHtml: string, dark = false): string {
   const darkCss = dark
     ? "html{filter:invert(0.84) hue-rotate(180deg);} img,picture,video,svg{filter:invert(1) hue-rotate(180deg);}"
     : "";
-  return `<!doctype html><html><head><meta charset="utf-8"><style>
+  return `<!doctype html><html><head><meta charset="utf-8"><meta name="referrer" content="no-referrer"><style>
     html,body{margin:0;background:#ffffff;color:#1f2328;}
     body{padding:${dark ? "12px 4px" : "12px 14px"};font-family:${FONT_STACK};font-size:14px;}
     ${darkCss}

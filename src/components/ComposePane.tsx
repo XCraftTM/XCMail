@@ -57,6 +57,7 @@ import {
   COMPOSE_FORMAT_LABELS,
   extractDataImages,
   htmlToMarkdown,
+  htmlToPlainText,
   type ComposeFormat,
   type InlineImage,
   MAX_INLINE_IMAGE_BYTES,
@@ -116,8 +117,16 @@ export interface ComposeDraftTab {
   source?: string;
   /** Images embedded in the text (referenced as cid:<id> in Markdown/HTML source). */
   inlineImages?: InlineImage[];
-  /** Body as the draft started (signature, quote): unchanged, it doesn't count as edited. */
-  baseline?: { bodyText: string; source: string };
+  /** Initial draft content (signature, quote, reply headers): unchanged, it doesn't count as edited. */
+  baseline?: {
+    bodyText: string;
+    bodyHtml?: string;
+    source: string;
+    to?: string[];
+    cc?: string[];
+    bcc?: string[];
+    subject?: string;
+  };
 }
 
 type SourceView = "edit" | "preview" | "split";
@@ -238,6 +247,7 @@ export function ComposePane({ tab, accounts, appTheme = "dark", onChange, onSent
   const [showCcBcc, setShowCcBcc] = useState(tab.cc.length > 0 || tab.bcc.length > 0);
   const [sending, setSending] = useState(false);
   const [savingDraft, setSavingDraft] = useState(false);
+  const busyRef = useRef(false);
   const [error, setError] = useState("");
   const [fmt, setFmt] = useState({ bold: false, italic: false, underline: false, list: false });
   const [fileDragActive, setFileDragActive] = useState(false);
@@ -325,7 +335,7 @@ export function ComposePane({ tab, accounts, appTheme = "dark", onChange, onSent
     const updated: ComposeDraftTab = { ...tab, format: next, source: nextSource, inlineImages: nextImages };
     if (richHtml !== null) {
       updated.bodyHtml = richHtml;
-      updated.bodyText = "";
+      updated.bodyText = htmlToPlainText(richHtml);
       richLoadedFor.current = null; // reload the editor with the converted content
     }
     onChange(updated);
@@ -359,9 +369,12 @@ export function ComposePane({ tab, accounts, appTheme = "dark", onChange, onSent
 
   // ---- Inline images ------------------------------------------------------------------------
 
-  /** Embeds images into the text at the cursor (rich: at the drop point when given). */
+  /** Embeds raster images into the text at the cursor (rich: at the drop point when given). */
   const insertImages = async (files: File[], dropPoint?: { x: number; y: number }) => {
-    const accepted = files.filter((f) => f.type.startsWith("image/"));
+    const isRaster = (f: File) => /^image\/(png|jpe?g|gif|webp|bmp)$/i.test(f.type);
+    const nonRaster = files.filter((f) => f.type.startsWith("image/") && !isRaster(f));
+    if (nonRaster.length > 0) attachDroppedFiles(nonRaster);
+    const accepted = files.filter(isRaster);
     const tooBig = accepted.filter((f) => f.size > MAX_INLINE_IMAGE_BYTES);
     if (tooBig.length > 0) {
       notify({ intent: "warning", title: t.imageTooLarge, body: t.imageTooLargeBody(tooBig.map((f) => f.name).join(", ")) });
@@ -378,6 +391,7 @@ export function ComposePane({ tab, accounts, appTheme = "dark", onChange, onSent
       return;
     }
     const current = tabRef.current;
+    const escAttr = (s: string) => s.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 
     if ((current.format ?? "rich") === "rich") {
       const editor = editorRef.current;
@@ -392,7 +406,7 @@ export function ComposePane({ tab, accounts, appTheme = "dark", onChange, onSent
         }
       }
       const html = added
-        .map((img) => `<img src="${img.dataUrl}" alt="${img.name.replace(/"/g, "")}" style="max-width:100%;height:auto;">`)
+        .map((img) => `<img src="${img.dataUrl}" alt="${escAttr(img.name)}" style="max-width:100%;height:auto;">`)
         .join("<br>");
       document.execCommand("insertHTML", false, html);
       syncBody();
@@ -403,16 +417,25 @@ export function ComposePane({ tab, accounts, appTheme = "dark", onChange, onSent
       .map((img) =>
         (current.format ?? "rich") === "markdown"
           ? `![${img.name.replace(/[[\]]/g, "")}](cid:${img.id})`
-          : `<img src="cid:${img.id}" alt="${img.name.replace(/"/g, "")}" style="max-width:100%;height:auto;">`
+          : `<img src="cid:${img.id}" alt="${escAttr(img.name)}" style="max-width:100%;height:auto;">`
       )
       .join("\n");
     // Register the images first, then insert the references (own lines) via the textarea so
-    // the insertion is undoable; its input event updates the source.
+    // the insertion is undoable; if the user is in Preview-only mode, append directly to source.
     const el = sourceRef.current;
-    const withImages = { ...current, inlineImages: [...(current.inlineImages ?? []), ...added] };
-    tabRef.current = withImages;
-    onChange(withImages);
-    if (el) insertBlock(el, el.selectionStart, el.selectionEnd, refs);
+    const nextImages = [...(current.inlineImages ?? []), ...added];
+    if (el) {
+      const withImages = { ...current, inlineImages: nextImages };
+      tabRef.current = withImages;
+      onChange(withImages);
+      insertBlock(el, el.selectionStart, el.selectionEnd, refs);
+    } else {
+      const base = current.source ?? "";
+      const sep = !base ? "" : base.endsWith("\n") ? "\n" : "\n\n";
+      const withImages = { ...current, source: `${base}${sep}${refs}\n`, inlineImages: nextImages };
+      tabRef.current = withImages;
+      onChange(withImages);
+    }
   };
 
   // ---- Attachments ----------------------------------------------------------------------------
@@ -463,10 +486,22 @@ export function ComposePane({ tab, accounts, appTheme = "dark", onChange, onSent
 
   const handlePaste = (e: React.ClipboardEvent) => {
     const files = Array.from(e.clipboardData.files).filter((f) => f.type.startsWith("image/"));
-    if (files.length === 0) return;
-    // Screenshots etc.: embed as image instead of the browser's default.
-    e.preventDefault();
-    insertImages(files);
+    if (files.length > 0) {
+      // Screenshots etc.: embed as image instead of the browser's default.
+      e.preventDefault();
+      insertImages(files);
+      return;
+    }
+    // In Rich mode, sanitize pasted HTML so scripts, event handlers or unsafe URLs never enter
+    // the main WebView DOM while keeping normal formatting (bold, links, lists) intact.
+    if (format === "rich") {
+      const html = e.clipboardData.getData("text/html");
+      if (html) {
+        e.preventDefault();
+        document.execCommand("insertHTML", false, sanitizeForEditor(html));
+        syncBody();
+      }
+    }
   };
 
   // ---- Sending ----------------------------------------------------------------------------------
@@ -495,6 +530,7 @@ export function ComposePane({ tab, accounts, appTheme = "dark", onChange, onSent
   };
 
   const handleSend = async () => {
+    if (busyRef.current) return;
     const current = tabRef.current;
     if (current.to.length === 0 && current.cc.length === 0 && current.bcc.length === 0) {
       setError(t.needRecipient);
@@ -504,6 +540,7 @@ export function ComposePane({ tab, accounts, appTheme = "dark", onChange, onSent
       setError(t.attachmentsPending);
       return;
     }
+    busyRef.current = true;
     setSending(true);
     setError("");
     try {
@@ -513,11 +550,14 @@ export function ComposePane({ tab, accounts, appTheme = "dark", onChange, onSent
     } catch (e) {
       setError(errorText(e));
     } finally {
+      busyRef.current = false;
       setSending(false);
     }
   };
 
   const handleSaveDraft = async () => {
+    if (busyRef.current) return;
+    busyRef.current = true;
     setSavingDraft(true);
     setError("");
     try {
@@ -527,6 +567,7 @@ export function ComposePane({ tab, accounts, appTheme = "dark", onChange, onSent
     } catch (e) {
       setError(errorText(e));
     } finally {
+      busyRef.current = false;
       setSavingDraft(false);
     }
   };
@@ -538,12 +579,21 @@ export function ComposePane({ tab, accounts, appTheme = "dark", onChange, onSent
   const sendRef = useRef(handleSend);
   sendRef.current = handleSend;
 
+  // Debounce live preview rendering so typing in Markdown/HTML doesn't reload the iframe on
+  // every single keystroke.
+  const [debouncedSource, setDebouncedSource] = useState(source);
+  useEffect(() => {
+    if (format === "rich") return;
+    const timer = window.setTimeout(() => setDebouncedSource(source), 180);
+    return () => window.clearTimeout(timer);
+  }, [source, format]);
+
   // Preview of Markdown/HTML, rendered in a sandboxed iframe (no scripts, no app access).
   const previewHtml = useMemo(() => {
     if (format === "rich") return "";
-    const html = format === "markdown" ? (source.trim() ? markdownToEmailHtml(source) : "") : source;
+    const html = format === "markdown" ? (debouncedSource.trim() ? markdownToEmailHtml(debouncedSource) : "") : debouncedSource;
     return previewDocument(resolveInlineImages(html, images), surfaceDark);
-  }, [format, source, images, surfaceDark]);
+  }, [format, debouncedSource, images, surfaceDark]);
 
   // ---- Context menu of the Markdown/HTML editor -------------------------------------------
   // Replaces the native menu, so it also carries the usual text actions (undo, cut, copy,
@@ -727,6 +777,7 @@ export function ComposePane({ tab, accounts, appTheme = "dark", onChange, onSent
       className="compose-preview"
       sandbox=""
       srcDoc={previewHtml}
+      style={fileDragActive ? { pointerEvents: "none" } : undefined}
     />
   );
 
@@ -737,7 +788,13 @@ export function ComposePane({ tab, accounts, appTheme = "dark", onChange, onSent
       onKeyDown={(e) => {
         // Strg+Enter sends from anywhere in the compose pane (fields or body) — but not from
         // its dialogs (table/code/link), whose events also bubble here through the portal.
-        if (e.key === "Enter" && (e.ctrlKey || e.metaKey) && !sending && !(e.target as HTMLElement).closest?.("[role=dialog]")) {
+        if (
+          e.key === "Enter" &&
+          (e.ctrlKey || e.metaKey) &&
+          !e.repeat &&
+          !busyRef.current &&
+          !(e.target as HTMLElement).closest?.("[role=dialog]")
+        ) {
           e.preventDefault();
           requestAnimationFrame(() => sendRef.current());
         }
@@ -986,7 +1043,10 @@ export function ComposePane({ tab, accounts, appTheme = "dark", onChange, onSent
                   type="button"
                   aria-label={t.removeAttachmentNamed(p.split(/[\\/]/).pop() ?? "")}
                   title={t.removeAttachment}
-                  onClick={() => onChange({ ...tabRef.current, attachments: tabRef.current.attachments.filter((x) => x !== p) })}
+                  onClick={() => {
+                    onChange({ ...tabRef.current, attachments: tabRef.current.attachments.filter((x) => x !== p) });
+                    api.unstageAttachment([p]).catch(() => {});
+                  }}
                   style={{ background: "transparent", border: "none", cursor: "pointer", color: "inherit", display: "flex" }}
                 >
                   <Dismiss16Regular />

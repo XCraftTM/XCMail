@@ -15,7 +15,8 @@ export const appText = defineMessages({
     clearSearch: "Suche löschen",
     clearSearchTitle: "Suche löschen (Esc)",
     searchAria: "In E-Mails suchen",
-    searchPlaceholder: "In E-Mails suchen (Strg+F · Enter für Gmail-Suche)...",
+    searchPlaceholder: "In E-Mails suchen (Strg+F · Enter für Gmail-Suche)…",
+    searchPlaceholderLocal: "In E-Mails suchen (Strg+F)…",
     syncTooltip: "Synchronisieren (F5)",
 
     // Update banner
@@ -24,6 +25,7 @@ export const appText = defineMessages({
       `Du nutzt ${current}. Das Update wird heruntergeladen, geprüft und installiert; XCMail startet danach neu.`,
     downloading: "Update wird heruntergeladen…",
     downloadingPercent: (percent: number) => `Update wird heruntergeladen… ${percent} %`,
+    installing: "Update wird installiert…",
     later: "Später",
     updateNow: "Jetzt aktualisieren",
 
@@ -43,7 +45,7 @@ export const appText = defineMessages({
     // Close-draft dialog
     unsentTitle: "Nachricht nicht gesendet",
     unsentBody:
-      "Diese Nachricht wurde noch nicht gesendet oder gespeichert. Möchtest du sie als Entwurf in Gmail speichern oder verwerfen?",
+      "Diese Nachricht wurde noch nicht gesendet oder gespeichert. Möchtest du sie als Entwurf speichern oder verwerfen?",
     cancel: "Abbrechen",
     discard: "Verwerfen",
     saving: "Speichere...",
@@ -60,7 +62,8 @@ export const appText = defineMessages({
     clearSearch: "Clear search",
     clearSearchTitle: "Clear search (Esc)",
     searchAria: "Search emails",
-    searchPlaceholder: "Search emails (Ctrl+F · Enter to search Gmail)...",
+    searchPlaceholder: "Search emails (Ctrl+F · Enter to search Gmail)…",
+    searchPlaceholderLocal: "Search emails (Ctrl+F)…",
     syncTooltip: "Sync (F5)",
 
     updateAvailable: (version: string) => `XCMail ${version} is available`,
@@ -68,6 +71,7 @@ export const appText = defineMessages({
       `You're using ${current}. The update is downloaded, verified and installed; XCMail then restarts.`,
     downloading: "Downloading update…",
     downloadingPercent: (percent: number) => `Downloading update… ${percent}%`,
+    installing: "Installing update…",
     later: "Later",
     updateNow: "Update now",
 
@@ -83,7 +87,7 @@ export const appText = defineMessages({
     navSettings: "Accounts & settings",
 
     unsentTitle: "Message not sent",
-    unsentBody: "This message hasn't been sent or saved yet. Do you want to save it as a draft in Gmail or discard it?",
+    unsentBody: "This message hasn't been sent or saved yet. Do you want to save it as a draft or discard it?",
     cancel: "Cancel",
     discard: "Discard",
     saving: "Saving...",

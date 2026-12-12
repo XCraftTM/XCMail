@@ -88,14 +88,10 @@ impl GmailClient {
     }
 
     pub async fn get_message(&self, account_id: &str, message_id: &str) -> Result<Option<MailMessage>, String> {
-        let token = self.auth.get_valid_access_token(account_id).await?;
+        let url = format!("{GMAIL_ROOT}/messages/{}?format=full", encode_path(message_id));
         let resp = self
-            .http
-            .get(format!("{GMAIL_ROOT}/messages/{message_id}?format=full"))
-            .bearer_auth(token)
-            .send()
-            .await
-            .map_err(|e| e.to_string())?;
+            .get_with_backoff(account_id, &url, "Gmail Fehler", "Gmail error")
+            .await?;
 
         if resp.status().as_u16() == 404 {
             return Ok(None);
@@ -122,7 +118,7 @@ impl GmailClient {
             let mut url = format!("{GMAIL_ROOT}/history?startHistoryId={start_history_id}&maxResults=100");
             if let Some(ref pt) = page_token {
                 url.push_str("&pageToken=");
-                url.push_str(pt);
+                url.push_str(&encode_path(pt));
             }
             let resp = self.get_with_backoff(account_id, &url, "Gmail History Fehler", "Gmail history error").await?;
             if resp.status().as_u16() == 404 {
@@ -185,7 +181,7 @@ impl GmailClient {
         let token = self.auth.get_valid_access_token(account_id).await?;
         let resp = self
             .http
-            .post(format!("{GMAIL_ROOT}/messages/{message_id}/modify"))
+            .post(format!("{GMAIL_ROOT}/messages/{}/modify", encode_path(message_id)))
             .bearer_auth(token)
             .json(&json!({ "addLabelIds": add, "removeLabelIds": remove }))
             .send()
@@ -201,7 +197,7 @@ impl GmailClient {
         let token = self.auth.get_valid_access_token(account_id).await?;
         let resp = self
             .http
-            .post(format!("{GMAIL_ROOT}/messages/{message_id}/trash"))
+            .post(format!("{GMAIL_ROOT}/messages/{}/trash", encode_path(message_id)))
             .bearer_auth(token)
             .json(&json!({}))
             .send()
@@ -222,7 +218,11 @@ impl GmailClient {
         let json = self
             .get_json(
                 account_id,
-                &format!("{GMAIL_ROOT}/messages/{message_id}/attachments/{attachment_id}"),
+                &format!(
+                    "{GMAIL_ROOT}/messages/{}/attachments/{}",
+                    encode_path(message_id),
+                    encode_path(attachment_id)
+                ),
             )
             .await?;
         let data = json["data"].as_str().unwrap_or("");
@@ -333,14 +333,10 @@ impl GmailClient {
 
     /// Current label IDs of a message (`format=minimal`, no body); None if it no longer exists.
     pub async fn get_message_labels(&self, account_id: &str, message_id: &str) -> Result<Option<Vec<String>>, String> {
-        let token = self.auth.get_valid_access_token(account_id).await?;
+        let url = format!("{GMAIL_ROOT}/messages/{}?format=minimal", encode_path(message_id));
         let resp = self
-            .http
-            .get(format!("{GMAIL_ROOT}/messages/{}?format=minimal", encode_path(message_id)))
-            .bearer_auth(token)
-            .send()
-            .await
-            .map_err(|e| e.to_string())?;
+            .get_with_backoff(account_id, &url, "Gmail Fehler", "Gmail error")
+            .await?;
         if resp.status().as_u16() == 404 {
             return Ok(None);
         }
@@ -561,13 +557,15 @@ pub fn build_mime_raw(from_email: &str, from_name: &str, req: &ComposeRequest) -
         return Err(tr("Betreff darf keine Zeilenumbrüche enthalten.", "The subject can't contain line breaks."));
     }
 
-    let from_mb: Mailbox = if from_name.is_empty() {
-        from_email.parse().map_err(|e| invalid_sender(&e))?
-    } else {
-        format!("\"{}\" <{}>", from_name.replace('"', ""), from_email)
-            .parse()
-            .map_err(|e| invalid_sender(&e))?
-    };
+    let from_addr: lettre::Address = from_email.parse().map_err(|e| invalid_sender(&e))?;
+    let clean_from_name: String = from_name
+        .chars()
+        .filter(|c| !matches!(c, '\r' | '\n'))
+        .collect();
+    let from_mb = Mailbox::new(
+        (!clean_from_name.trim().is_empty()).then_some(clean_from_name),
+        from_addr,
+    );
 
     // keep_bcc: lettre drops the Bcc header by default (it only goes into the SMTP envelope).
     // The Gmail API takes no envelope and reads the recipients from the headers, so without it
@@ -661,7 +659,8 @@ pub fn build_mime_raw(from_email: &str, from_name: &str, req: &ComposeRequest) -
                 .and_then(|n| n.to_str())
                 .unwrap_or("anhang.bin")
                 .to_string();
-            let ct = lettre::message::header::ContentType::parse("application/octet-stream").unwrap();
+            let ct = lettre::message::header::ContentType::parse(mime_type_for_filename(&file_name))
+                .unwrap_or_else(|_| lettre::message::header::ContentType::parse("application/octet-stream").unwrap());
             mixed = mixed.singlepart(Attachment::new(file_name).body(bytes, ct));
         }
         builder.multipart(mixed).map_err(|e| e.to_string())?
@@ -952,6 +951,45 @@ fn parse_from_header(raw: &str) -> (String, String) {
 /// Percent-encodes a single URL path segment (Gmail IDs are hex, but never trust that).
 fn encode_path(segment: &str) -> String {
     url::form_urlencoded::byte_serialize(segment.as_bytes()).collect()
+}
+
+fn mime_type_for_filename(name: &str) -> &'static str {
+    let ext = name
+        .rsplit_once('.')
+        .map(|(_, e)| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "pdf" => "application/pdf",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "bmp" => "image/bmp",
+        "svg" => "image/svg+xml",
+        "txt" | "log" | "md" => "text/plain",
+        "csv" => "text/csv",
+        "html" | "htm" => "text/html",
+        "json" => "application/json",
+        "xml" => "application/xml",
+        "zip" => "application/zip",
+        "gz" | "tgz" => "application/gzip",
+        "7z" => "application/x-7z-compressed",
+        "doc" => "application/msword",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "xls" => "application/vnd.ms-excel",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "ppt" => "application/vnd.ms-powerpoint",
+        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "odt" => "application/vnd.oasis.opendocument.text",
+        "ods" => "application/vnd.oasis.opendocument.spreadsheet",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "mp4" => "video/mp4",
+        "eml" => "message/rfc822",
+        "ics" => "text/calendar",
+        "vcf" => "text/vcard",
+        _ => "application/octet-stream",
+    }
 }
 
 /// Extracts the `charset` parameter from a Content-Type header value,

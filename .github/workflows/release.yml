@@ -36,9 +36,6 @@ jobs:
 
       - run: npm ci
 
-      - name: Run Rust tests
-        run: cargo test --manifest-path src-tauri/Cargo.toml
-
       - name: Embed the Google OAuth client
         shell: pwsh
         env:
@@ -46,6 +43,9 @@ jobs:
         run: |
           if (-not $env:CLIENT_JSON) { throw "Secret XCMAIL_GOOGLE_CLIENT_JSON fehlt" }
           [IO.File]::WriteAllText("$PWD/src-tauri/google-client.embedded.json", $env:CLIENT_JSON)
+
+      - name: Run Rust tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml
 
       - uses: tauri-apps/tauri-action@v1
         env:

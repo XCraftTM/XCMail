@@ -23,8 +23,10 @@ export const contactsText = defineMessages({
     organization: "Organisation / Firma",
     notes: "Notizen",
     save: "Speichern",
+    saving: "Speichere...",
     sendEmail: "E-Mail schreiben",
     delete: "Löschen",
+    deleting: "Lösche...",
     cancel: "Abbrechen",
 
     copyEmail: "E-Mail-Adresse kopieren",
@@ -61,8 +63,10 @@ export const contactsText = defineMessages({
     organization: "Organization / Company",
     notes: "Notes",
     save: "Save",
+    saving: "Saving...",
     sendEmail: "Send email",
     delete: "Delete",
+    deleting: "Deleting...",
     cancel: "Cancel",
 
     copyEmail: "Copy email address",

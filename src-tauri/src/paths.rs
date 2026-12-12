@@ -10,6 +10,7 @@ pub struct AppPaths {
     pub attachments_dir: PathBuf,
     pub google_client_config: PathBuf,
     pub settings_path: PathBuf,
+    pub window_state_path: PathBuf,
 }
 
 impl AppPaths {
@@ -34,6 +35,7 @@ impl AppPaths {
             attachments_dir,
             google_client_config: root.join("google-client.json"),
             settings_path: root.join("settings_v2.json"),
+            window_state_path: root.join("window_state.json"),
             root,
         })
     }
@@ -169,7 +171,7 @@ fn data_dir_error() -> String {
 /// without `..`. Rejected on Windows: UNC paths (`\\server\share`; opening one makes Windows
 /// authenticate to that server), `\\?\` and `\\.\` verbatim/device paths, and drive- or
 /// root-relative paths.
-fn check_local_absolute(path: &Path) -> Result<(), String> {
+pub(crate) fn check_local_absolute(path: &Path) -> Result<(), String> {
     if !path.is_absolute() {
         return Err(tr("Pfad muss absolut sein.", "The path must be absolute."));
     }

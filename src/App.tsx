@@ -47,6 +47,7 @@ import { getPref, getSignature } from "./prefs";
 import { setLanguagePref } from "./i18n";
 import { appText } from "./i18n/messages/app";
 import { checkForUpdate, installUpdate, UPDATE_CHECK_INTERVAL_MS, type Update } from "./updater";
+import { useStableCallback } from "./hooks/useStableCallback";
 import { CalendarView } from "./views/CalendarView";
 import { ContactsView } from "./views/ContactsView";
 import { MailView } from "./views/MailView";
@@ -63,17 +64,25 @@ function splitAddresses(raw?: string | null): string[] {
 }
 
 const normalizeBody = (s: string) => s.replace(/\s+/g, " ").trim();
+const sameList = (a: string[], b: string[]) => a.length === b.length && a.every((v, i) => v === b[i]);
 
 function isDraftDirty(tab: ComposeDraftTab): boolean {
-  const base = tab.baseline ?? { bodyText: "", source: "" };
+  const base = tab.baseline ?? { bodyText: "", bodyHtml: "", source: "", to: [], cc: [], bcc: [], subject: "" };
+  const format = tab.format ?? "rich";
+  const content = format === "rich" ? tab.bodyHtml : tab.source ?? "";
+  const activeImages = pruneInlineImages(content, tab.inlineImages ?? []);
+  const richHtmlChanged =
+    format === "rich" &&
+    normalizeBody(tab.bodyHtml) !== normalizeBody(base.bodyHtml ?? "");
   return (
-    tab.to.length > 0 ||
-    tab.cc.length > 0 ||
-    tab.bcc.length > 0 ||
-    tab.subject.trim().length > 0 ||
+    !sameList(tab.to, base.to ?? []) ||
+    !sameList(tab.cc, base.cc ?? []) ||
+    !sameList(tab.bcc, base.bcc ?? []) ||
+    tab.subject.trim() !== (base.subject ?? "").trim() ||
     normalizeBody(tab.bodyText) !== normalizeBody(base.bodyText) ||
+    richHtmlChanged ||
     normalizeBody(tab.source ?? "") !== normalizeBody(base.source) ||
-    (tab.inlineImages ?? []).length > 0 ||
+    activeImages.length > 0 ||
     tab.attachments.length > 0
   );
 }
@@ -158,17 +167,23 @@ export function App() {
   const [pendingCloseTabId, setPendingCloseTabId] = useState<string | null>(null);
   const [savingDraftOnClose, setSavingDraftOnClose] = useState(false);
   const [prefillMail, setPrefillMail] = useState<MailMessage | null>(null);
-  // Banner under the top bar when a sync failed or the computer is offline.
-  const [syncProblem, setSyncProblem] = useState<string | null>(null);
+  // Banner under the top bar when a sync failed (tracked per account) or the computer is offline.
+  const [syncErrors, setSyncErrors] = useState<Record<string, string>>({});
   const [offline, setOffline] = useState(() => !navigator.onLine);
+  const syncProblem = Object.values(syncErrors).filter(Boolean).join(" · ") || null;
   // Sections are mounted on first visit and then kept (hidden), so the mail view keeps its
   // folder, selection and scroll position and the calendar doesn't re-sync on every visit.
   const [visitedSections, setVisitedSections] = useState<Set<Section>>(() => new Set(["mail"]));
 
   // A newer version found on GitHub Releases (banner under the top bar).
   const [update, setUpdate] = useState<Update | null>(null);
-  const [updateDismissed, setUpdateDismissed] = useState(false);
+  const [dismissedUpdateVersion, setDismissedUpdateVersion] = useState<string | null>(null);
   const [updateProgress, setUpdateProgress] = useState<number | null | undefined>(undefined);
+  const [updateInstalling, setUpdateInstalling] = useState(false);
+
+  useEffect(() => {
+    document.documentElement.style.colorScheme = resolvedTheme;
+  }, [resolvedTheme]);
 
   // Calendar and contacts exist only for Google accounts (plain mail accounts have neither).
   const googleAccounts = accounts.filter((a) => a.kind !== "imap");
@@ -185,16 +200,32 @@ export function App() {
     setVisitedSections((prev) => (prev.has(section) ? prev : new Set(prev).add(section)));
   }, [section]);
 
+  const onReconnectSync = useStableCallback(() => {
+    setSyncErrors({});
+    if (accounts.length > 0 && !syncing) triggerSync();
+  });
+
   useEffect(() => {
-    const goOnline = () => setOffline(false);
-    const goOffline = () => setOffline(true);
+    let reconnectTimer: number | null = null;
+    const goOnline = () => {
+      setOffline(false);
+      reconnectTimer = window.setTimeout(() => onReconnectSync(), 1500);
+    };
+    const goOffline = () => {
+      if (reconnectTimer !== null) {
+        window.clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+      setOffline(true);
+    };
     window.addEventListener("online", goOnline);
     window.addEventListener("offline", goOffline);
     return () => {
+      if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
       window.removeEventListener("online", goOnline);
       window.removeEventListener("offline", goOffline);
     };
-  }, []);
+  }, [onReconnectSync]);
 
   const loadAccounts = async () => {
     const list = await api.listAccounts();
@@ -210,20 +241,24 @@ export function App() {
   };
 
   useEffect(() => {
+    let alive = true;
     (async () => {
-      const s = await api.getSettings();
-      setSettings(s);
-      setLanguagePref(s.language);
-      // First run of the installed app: "Mit Windows starten" on (can be turned off in the settings).
-      applyAutostartDefault();
-      const list = await loadAccounts();
-      if (list.length > 0) {
-        triggerSync();
+      try {
+        const s = await api.getSettings();
+        if (!alive) return;
+        setSettings(s);
+        setLanguagePref(s.language);
+        // First run of the installed app: "Mit Windows starten" on (can be turned off in the settings).
+        applyAutostartDefault();
+        const list = await loadAccounts();
+        if (alive && list.length > 0) {
+          triggerSync();
+        }
+      } catch (e) {
+        if (alive) setSyncErrors({ _init: errorText(e) });
       }
     })();
 
-    // Every sync (background or started here) ends with this event; it is the one place
-    // that refreshes accounts and views after a sync.
     // A clicked new-mail notification (the backend already brought the window up).
     const unlistenOpen = listen<{ accountId: string; threadId: string }>("open-thread", (event) => {
       setSection("mail");
@@ -231,14 +266,27 @@ export function App() {
       setOpenThreadRequest({ ...event.payload });
     });
 
+    // Every sync (background or started here) ends with this event; update errors per account
+    // so a single-account IDLE sync never erases an active error from another account.
     const unlistenPromise = listen<SyncResult[]>("sync-completed", (event) => {
-      loadAccounts();
+      loadAccounts().catch(() => {});
       setRefreshTick((t) => t + 1);
-      const failed = (event.payload ?? []).filter((r) => r.error);
-      setSyncProblem(failed.length > 0 ? failed.map((r) => r.error).join(" · ") : null);
+      const payload = event.payload ?? [];
+      if (payload.length === 0) return;
+      setSyncErrors((prev) => {
+        const next = { ...prev };
+        delete next._sync;
+        delete next._init;
+        for (const r of payload) {
+          if (r.error) next[r.accountId] = r.error;
+          else delete next[r.accountId];
+        }
+        return next;
+      });
     });
 
     return () => {
+      alive = false;
       unlistenPromise.then((fn) => fn());
       unlistenOpen.then((fn) => fn());
     };
@@ -251,7 +299,11 @@ export function App() {
       if (!getPref("autoUpdateCheck")) return;
       checkForUpdate()
         .then((u) => {
-          if (u) setUpdate(u);
+          if (!u) return;
+          setUpdate((prev) => {
+            if (prev && prev !== u) prev.close().catch(() => {});
+            return u;
+          });
         })
         .catch(() => {});
     };
@@ -264,23 +316,26 @@ export function App() {
   }, []);
 
   const startUpdate = async () => {
-    if (!update) return;
+    if (!update || updateProgress !== undefined) return;
     setUpdateProgress(null);
+    setUpdateInstalling(false);
     try {
-      await installUpdate(update, setUpdateProgress);
+      await installUpdate(update, setUpdateProgress, () => setUpdateInstalling(true));
     } catch (e) {
       setUpdateProgress(undefined);
+      setUpdateInstalling(false);
       notify({ intent: "error", title: t.updateFailed, body: errorText(e) });
     }
   };
 
   const triggerSync = async () => {
+    if (syncing || offline || accounts.length === 0) return;
     setSyncing(true);
     try {
       // The refresh (and the error banner) happens in the "sync-completed" listener.
       await api.syncAllAccounts();
     } catch (e) {
-      setSyncProblem(errorText(e));
+      setSyncErrors((prev) => ({ ...prev, _sync: errorText(e) }));
     } finally {
       setSyncing(false);
     }
@@ -290,6 +345,7 @@ export function App() {
   const searchGmail = async () => {
     const query = searchQuery.trim();
     if (!activeAccount || !query) return;
+    if (activeAccount.kind === "imap") return;
     setSyncing(true);
     try {
       const found = await api.searchGmailRemote(activeAccount.id, query);
@@ -310,7 +366,10 @@ export function App() {
       setSearchQuery("");
       return;
     }
-    if (e.key === "Enter") searchGmail();
+    if (e.key === "Enter") {
+      if (section !== "mail") setSection("mail");
+      if (activeAccount?.kind !== "imap") searchGmail();
+    }
   };
 
   const openComposeTab = (template?: Partial<ComposeRequest>) => {
@@ -324,17 +383,29 @@ export function App() {
     const signature = getSignature(accId);
     const rich = withSignature(template?.bodyText ?? "", template?.bodyHtml ?? "", signature);
     const source = initialSource(format, template?.bodyText ?? "", signature);
+    const initialTo = splitAddresses(template?.to);
+    const initialCc = splitAddresses(template?.cc);
+    const initialBcc = splitAddresses(template?.bcc);
+    const initialSubject = template?.subject ?? "";
     const newTab: ComposeDraftTab = {
       format,
       source,
-      baseline: { bodyText: rich.text, source },
+      baseline: {
+        bodyText: rich.text,
+        bodyHtml: rich.html,
+        source,
+        to: initialTo,
+        cc: initialCc,
+        bcc: initialBcc,
+        subject: initialSubject,
+      },
       inlineImages: [],
       id,
       accountId: accId,
-      to: splitAddresses(template?.to),
-      cc: splitAddresses(template?.cc),
-      bcc: splitAddresses(template?.bcc),
-      subject: template?.subject ?? "",
+      to: initialTo,
+      cc: initialCc,
+      bcc: initialBcc,
+      subject: initialSubject,
       bodyText: rich.text,
       bodyHtml: rich.html,
       attachments: template?.attachmentPaths ?? [],
@@ -351,7 +422,11 @@ export function App() {
     setComposeTabs((prev) => prev.map((t) => (t.id === updated.id ? updated : t)));
   };
 
-  const forceCloseComposeTab = (tabId: string) => {
+  const forceCloseComposeTab = (tabId: string, cleanupStaged = false) => {
+    const closing = composeTabsRef.current.find((t) => t.id === tabId);
+    if (cleanupStaged && closing && closing.attachments.length > 0) {
+      api.unstageAttachment(closing.attachments).catch(() => {});
+    }
     // Uses the latest tabs and the *current* active tab (functional update). Before, a send
     // that finished after the user switched tabs read a stale active tab and jumped away.
     const remaining = composeTabsRef.current.filter((t) => t.id !== tabId);
@@ -360,10 +435,10 @@ export function App() {
   };
 
   const requestCloseComposeTab = (tabId: string) => {
-    const tab = composeTabs.find((t) => t.id === tabId);
+    const tab = composeTabsRef.current.find((t) => t.id === tabId);
     if (!tab) return;
     if (!isDraftDirty(tab)) {
-      forceCloseComposeTab(tabId);
+      forceCloseComposeTab(tabId, true);
       return;
     }
     setPendingCloseTabId(tabId);
@@ -415,53 +490,77 @@ export function App() {
     setRefreshTick((t) => t + 1);
   };
 
-  // Global desktop keyboard shortcuts (disable browser Find / Print / Close-Window)
+  // Global desktop keyboard shortcuts (disable browser Find / Print / Close-Window).
+  // Uses a stable callback so typing in ComposePane doesn't re-bind the window listener.
+  const handleGlobalKeyDown = useStableCallback((e: KeyboardEvent) => {
+    const ctrl = e.ctrlKey || e.metaKey;
+    const key = e.key.toLowerCase();
+
+    if (ctrl && key === "p") {
+      e.preventDefault();
+      return;
+    }
+
+    if (e.key === "F5" || (ctrl && key === "r")) {
+      e.preventDefault();
+      if (!syncing && !offline && accounts.length > 0) triggerSync();
+      return;
+    }
+
+    // Do not steal focus or trigger navigation while a modal dialog is open.
+    if (document.querySelector("[role='dialog'], [role='alertdialog']")) {
+      return;
+    }
+
+    if (ctrl && key === "f") {
+      e.preventDefault();
+      if (section !== "mail") setSection("mail");
+      searchInputRef.current?.focus();
+      searchInputRef.current?.select();
+      return;
+    }
+
+    if (ctrl && key === "n") {
+      e.preventDefault();
+      openComposeTab();
+      return;
+    }
+
+    if (ctrl && key === "w") {
+      e.preventDefault();
+      if (section === "mail" && activeRightTabId !== "reader") {
+        requestCloseComposeTab(activeRightTabId);
+      }
+    }
+  });
+
   useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      const ctrl = e.ctrlKey || e.metaKey;
-      const key = e.key.toLowerCase();
+    window.addEventListener("keydown", handleGlobalKeyDown, true);
+    return () => window.removeEventListener("keydown", handleGlobalKeyDown, true);
+  }, [handleGlobalKeyDown]);
 
-      if (ctrl && key === "f") {
-        e.preventDefault();
-        searchInputRef.current?.focus();
-        searchInputRef.current?.select();
-        return;
-      }
-
-      if (ctrl && key === "p") {
-        e.preventDefault();
-        return;
-      }
-
-      if (e.key === "F5" || (ctrl && key === "r")) {
-        e.preventDefault();
-        if (!syncing && accounts.length > 0) triggerSync();
-        return;
-      }
-
-      if (ctrl && key === "n") {
-        e.preventDefault();
-        openComposeTab();
-        return;
-      }
-
-      if (ctrl && key === "w") {
-        e.preventDefault();
-        if (section === "mail" && activeRightTabId !== "reader") {
-          requestCloseComposeTab(activeRightTabId);
-        }
-      }
-    };
-
-    window.addEventListener("keydown", onKeyDown, true);
-    return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [section, activeRightTabId, composeTabs, syncing, accounts, activeAccount]);
-
-  // "Konto hinzufügen" in the account switcher opens the dialog in Einstellungen → Konten.
+  // "Konto hinzufügen" / "Konten verwalten" in the account switcher target Einstellungen → Konten.
   const [addAccountRequest, setAddAccountRequest] = useState(0);
+  const [settingsInitialSection, setSettingsInitialSection] = useState<"accounts" | "general" | undefined>(undefined);
   const handleAddAccountFromSwitcher = () => {
+    setSettingsInitialSection("accounts");
     setSection("settings");
     setAddAccountRequest((n) => n + 1);
+  };
+  const handleManageAccountsFromSwitcher = () => {
+    setSettingsInitialSection("accounts");
+    setSection("settings");
+  };
+  const handleAccountDisconnected = (accountId: string) => {
+    setSyncErrors((prev) => {
+      if (!(accountId in prev)) return prev;
+      const next = { ...prev };
+      delete next[accountId];
+      return next;
+    });
+    // Close any open compose tabs belonging to the removed account.
+    const orphaned = composeTabsRef.current.filter((t) => t.accountId === accountId);
+    for (const tab of orphaned) forceCloseComposeTab(tab.id, true);
   };
 
 
@@ -472,12 +571,13 @@ export function App() {
         onContextMenu={(e) => {
           const target = e.target as HTMLElement | null;
           if (target?.closest("input, textarea, [contenteditable='true']")) return;
+          if (window.getSelection()?.toString()) return;
           e.preventDefault();
         }}
       >
         {/* Top Outlook/Gmail Hybrid Header */}
         <header className="top-bar">
-          <div style={{ display: "flex", alignItems: "center", gap: 10, width: 220 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
             <Text size={400} weight="semibold" style={{ letterSpacing: "-0.01em" }}>
               XCMail
             </Text>
@@ -502,20 +602,20 @@ export function App() {
               ) : undefined
             }
             aria-label={t.searchAria}
-            placeholder={t.searchPlaceholder}
+            placeholder={activeAccount?.kind === "imap" ? t.searchPlaceholderLocal : t.searchPlaceholder}
             value={searchQuery}
             onChange={(_, d) => setSearchQuery(d.value)}
             onKeyDown={handleRemoteSearch}
             style={{ width: 460, maxWidth: "48vw", borderRadius: 20 }}
           />
 
-          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "flex-end", gap: 8 }}>
             <Tooltip content={t.syncTooltip} relationship="label">
               <Button
                 appearance="subtle"
                 icon={syncing ? <Spinner size="tiny" /> : <ArrowSync20Regular />}
                 onClick={triggerSync}
-                disabled={syncing}
+                disabled={syncing || offline || accounts.length === 0}
               />
             </Tooltip>
 
@@ -524,20 +624,22 @@ export function App() {
               activeAccount={activeAccount}
               onSelectAccount={(acc) => setActiveAccount(acc)}
               onAddAccount={handleAddAccountFromSwitcher}
-              onOpenSettings={() => setSection("settings")}
+              onOpenSettings={handleManageAccountsFromSwitcher}
             />
           </div>
         </header>
 
-        {update && !updateDismissed && (
+        {update && dismissedUpdateVersion !== update.version && (
           <MessageBar intent="info" layout="singleline" style={{ borderRadius: 0, flexShrink: 0 }}>
             <MessageBarBody>
               <MessageBarTitle>{t.updateAvailable(update.version)}</MessageBarTitle>
               {updateProgress === undefined
                 ? t.updateBody(update.currentVersion)
-                : updateProgress === null
-                  ? t.downloading
-                  : t.downloadingPercent(updateProgress)}
+                : updateInstalling
+                  ? t.installing
+                  : updateProgress === null
+                    ? t.downloading
+                    : t.downloadingPercent(updateProgress)}
             </MessageBarBody>
             <MessageBarActions
               containerAction={
@@ -547,7 +649,7 @@ export function App() {
                   icon={<Dismiss16Regular />}
                   aria-label={t.later}
                   disabled={updateProgress !== undefined}
-                  onClick={() => setUpdateDismissed(true)}
+                  onClick={() => setDismissedUpdateVersion(update.version)}
                 />
               }
             >
@@ -572,7 +674,7 @@ export function App() {
                     size="small"
                     icon={<Dismiss16Regular />}
                     aria-label={t.dismiss}
-                    onClick={() => setSyncProblem(null)}
+                    onClick={() => setSyncErrors({})}
                   />
                 }
               >
@@ -586,9 +688,11 @@ export function App() {
 
         {/* Body: Compact Left Rail + Active View */}
         <div className="workspace">
-          <nav className="nav-rail">
+          <nav className="nav-rail" aria-label="XCMail">
             <Tooltip content={t.navMail} relationship="label" positioning="after">
               <button
+                type="button"
+                aria-current={section === "mail" ? "page" : undefined}
                 className={`nav-rail-btn ${section === "mail" ? "active" : ""}`}
                 onClick={() => {
                   if (section === "mail") setMailSidebarOpen((v) => !v);
@@ -600,6 +704,8 @@ export function App() {
             </Tooltip>
             <Tooltip content={t.navCalendar} relationship="label" positioning="after">
               <button
+                type="button"
+                aria-current={section === "calendar" ? "page" : undefined}
                 className={`nav-rail-btn ${section === "calendar" ? "active" : ""}`}
                 onClick={() => {
                   if (section === "calendar") setCalendarSidebarOpen((v) => !v);
@@ -611,6 +717,8 @@ export function App() {
             </Tooltip>
             <Tooltip content={t.navContacts} relationship="label" positioning="after">
               <button
+                type="button"
+                aria-current={section === "contacts" ? "page" : undefined}
                 className={`nav-rail-btn ${section === "contacts" ? "active" : ""}`}
                 onClick={() => setSection("contacts")}
               >
@@ -621,8 +729,13 @@ export function App() {
             <div style={{ marginTop: "auto" }}>
               <Tooltip content={t.navSettings} relationship="label" positioning="after">
                 <button
+                  type="button"
+                  aria-current={section === "settings" ? "page" : undefined}
                   className={`nav-rail-btn ${section === "settings" ? "active" : ""}`}
-                  onClick={() => setSection("settings")}
+                  onClick={() => {
+                    setSettingsInitialSection(undefined);
+                    setSection("settings");
+                  }}
                 >
                   <Settings24Regular />
                 </button>
@@ -657,6 +770,7 @@ export function App() {
               }}
               onAccountsUpdated={loadAccounts}
               openThreadRequest={openThreadRequest}
+              onConsumeOpenThread={() => setOpenThreadRequest(null)}
             />
           </div>
 
@@ -670,6 +784,10 @@ export function App() {
                 refreshTick={refreshTick}
                 prefillMail={prefillMail}
                 onConsumePrefill={() => setPrefillMail(null)}
+                onAccountsChanged={() => {
+                  loadAccounts().catch(() => {});
+                  setRefreshTick((t) => t + 1);
+                }}
               />
             </div>
           )}
@@ -686,10 +804,13 @@ export function App() {
             <SettingsView
               accounts={accounts}
               settings={settings}
+              initialSection={settingsInitialSection}
               addAccountRequest={addAccountRequest}
+              onConsumeAddAccountRequest={() => setAddAccountRequest(0)}
+              onAccountDisconnected={handleAccountDisconnected}
               onSettingsChanged={setSettings}
               onAccountsChanged={() => {
-                loadAccounts();
+                loadAccounts().catch(() => {});
                 setRefreshTick((t) => t + 1);
               }}
             />
@@ -722,7 +843,7 @@ export function App() {
                   icon={<Delete20Regular />}
                   disabled={savingDraftOnClose}
                   onClick={() => {
-                    if (pendingCloseTabId) forceCloseComposeTab(pendingCloseTabId);
+                    if (pendingCloseTabId) forceCloseComposeTab(pendingCloseTabId, true);
                     setPendingCloseTabId(null);
                   }}
                 >

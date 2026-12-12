@@ -1,6 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type ReactElement, type ReactNode } from "react";
 import {
-  Avatar,
   Badge,
   Button,
   Dialog,
@@ -106,7 +105,78 @@ import {
 
 /** Email addresses in a raw header value like `"Doe, J." <j@x.de>, k@y.de`. */
 function extractAddresses(raw: string): string[] {
-  return raw.match(/[^\s<>,;"']+@[^\s<>,;"']+/g) ?? [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const add = (addr: string) => {
+    const trimmed = addr.trim();
+    const key = trimmed.toLowerCase();
+    if (!trimmed || seen.has(key)) return;
+    seen.add(key);
+    out.push(trimmed);
+  };
+  let cur = "";
+  let inQuotes = false;
+  let escaped = false;
+  const parts: string[] = [];
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (escaped) {
+      cur += ch;
+      escaped = false;
+    } else if (ch === "\\" && inQuotes) {
+      cur += ch;
+      escaped = true;
+    } else if (ch === '"') {
+      inQuotes = !inQuotes;
+      cur += ch;
+    } else if ((ch === "," || ch === ";") && !inQuotes) {
+      parts.push(cur);
+      cur = "";
+    } else {
+      cur += ch;
+    }
+  }
+  if (cur) parts.push(cur);
+  for (const part of parts) {
+    const angle = part.match(/<\s*([^\s<>,;"']+@[^\s<>,;"']+)\s*>/);
+    if (angle) {
+      add(angle[1]);
+    } else {
+      const bare = part.match(/[^\s<>,;"']+@[^\s<>,;"']+/);
+      if (bare) add(bare[0]);
+    }
+  }
+  return out;
+}
+
+function safeDecode(s: string, plusAsSpace = false): string {
+  try {
+    return decodeURIComponent(plusAsSpace ? s.replace(/\+/g, " ") : s);
+  } catch {
+    return s;
+  }
+}
+
+function parseMailtoHref(href: string): Partial<ComposeRequest> {
+  const rest = href.replace(/^mailto:/i, "");
+  const qIdx = rest.indexOf("?");
+  const rawTo = qIdx >= 0 ? rest.slice(0, qIdx) : rest;
+  const query = qIdx >= 0 ? rest.slice(qIdx + 1) : "";
+  const out: Partial<ComposeRequest> = { to: safeDecode(rawTo) };
+  if (query) {
+    for (const pair of query.split("&")) {
+      if (!pair) continue;
+      const eq = pair.indexOf("=");
+      const key = (eq >= 0 ? pair.slice(0, eq) : pair).toLowerCase();
+      const val = safeDecode(eq >= 0 ? pair.slice(eq + 1) : "", true);
+      if (key === "to" && val) out.to = out.to ? `${out.to}, ${val}` : val;
+      else if (key === "cc" && val) out.cc = val;
+      else if (key === "bcc" && val) out.bcc = val;
+      else if (key === "subject") out.subject = val;
+      else if (key === "body") out.bodyText = val;
+    }
+  }
+  return out;
 }
 
 /** Display names of IMAP folder labels ("FOLDER:<name>"), filled when their folders load. */
@@ -132,7 +202,7 @@ function isTypingTarget(target: EventTarget | null): boolean {
 const THREAD_PAGE_SIZE = 100;
 
 /** Folders that only show mail with the INBOX label (archiving removes a thread from them). */
-const INBOX_FOLDERS = new Set(["ALL_INBOXES", "PRIMARY", "CATEGORY_PROMOTIONS", "CATEGORY_SOCIAL", "CATEGORY_UPDATES"]);
+const INBOX_FOLDERS = new Set(["ALL_INBOXES", "INBOX", "PRIMARY", "CATEGORY_PROMOTIONS", "CATEGORY_SOCIAL", "CATEGORY_UPDATES"]);
 /** Inbox tabs a conversation can be moved between (drag onto a folder, "Verschieben nach"). */
 const CATEGORY_FOLDERS = new Set(["PRIMARY", "CATEGORY_PROMOTIONS", "CATEGORY_SOCIAL", "CATEGORY_UPDATES"]);
 
@@ -161,6 +231,7 @@ interface Props {
   onAccountsUpdated: () => void;
   /** Conversation to open (clicked new-mail notification); a new object opens it again. */
   openThreadRequest: { accountId: string; threadId: string } | null;
+  onConsumeOpenThread?: () => void;
 }
 
 interface FolderDef {
@@ -283,7 +354,7 @@ interface MessageCardProps {
   onReplyAll: (m: MailMessage) => void;
   onForward: (m: MailMessage) => void;
   /** A mailto: link in the mail was clicked. */
-  onMailto: (address: string) => void;
+  onMailto: (template: Partial<ComposeRequest>) => void;
   onOpenContextMenu: (menu: ContextMenuState) => void;
 }
 
@@ -345,6 +416,30 @@ function ThreadMessageCard({
   }, [expanded, message.id, message.accountId, allowRemoteImages, darkCanvas]);
 
   const observerRef = useRef<ResizeObserver | null>(null);
+  const cardPropsRef = useRef({
+    message,
+    darkCanvas,
+    onToggleDarkCanvas,
+    onReply,
+    onReplyAll,
+    onForward,
+    onMailto,
+    onOpenContextMenu,
+  });
+  cardPropsRef.current = {
+    message,
+    darkCanvas,
+    onToggleDarkCanvas,
+    onReply,
+    onReplyAll,
+    onForward,
+    onMailto,
+    onOpenContextMenu,
+  };
+
+  useEffect(() => {
+    if (!expanded) observerRef.current?.disconnect();
+  }, [expanded]);
 
   useEffect(() => {
     return () => observerRef.current?.disconnect();
@@ -357,8 +452,9 @@ function ThreadMessageCard({
     const root = doc.getElementById("xc-root") ?? doc.body;
     if (!root) return;
     // Content height only — not max() with the frame's own box, and no extra margin: both
-    // fed the iframe's size back into the measurement.
-    const h = Math.ceil(root.scrollHeight);
+    // fed the iframe's size back into the measurement. Reserve 16px if a horizontal scrollbar appears.
+    const extra = root.scrollWidth > root.clientWidth + 1 ? 16 : 0;
+    const h = Math.ceil(Math.max(root.scrollHeight, root.offsetHeight)) + extra;
     if (h > 0) setFrameHeight((prev) => (Math.abs(prev - h) > 1 ? h : prev));
   };
 
@@ -413,20 +509,25 @@ function ThreadMessageCard({
     ro.observe(root);
     observerRef.current = ro;
 
-    // Link clicks go through the app: http(s) via open_external_url (which checks the
-    // scheme), mailto: opens a compose tab. Without this the WebView handled them as popups
-    // outside the sandbox and without any check.
+    // Link clicks go through the app: http(s)/tel/sms via open_external_url (which checks the
+    // scheme), mailto: opens a compose tab, #anchors scroll inside the message.
     doc.addEventListener("click", (ev) => {
       const link = (ev.target as HTMLElement | null)?.closest("a") as HTMLAnchorElement | null;
       if (!link) return;
       ev.preventDefault();
       const href = link.getAttribute("href")?.trim() ?? "";
       if (/^mailto:/i.test(href)) {
-        onMailto(decodeURIComponent(href.slice(7).split("?")[0]));
-      } else if (/^https?:\/\//i.test(href)) {
+        cardPropsRef.current.onMailto(parseMailtoHref(href));
+      } else if (/^(https?:\/\/|tel:|sms:)/i.test(href)) {
         api.openExternalUrl(href).catch(() => {});
+      } else if (href.startsWith("#") && href.length > 1) {
+        const id = safeDecode(href.slice(1));
+        const anchorTarget =
+          doc.getElementById(id) ??
+          doc.querySelector<HTMLElement>(`[name="${CSS.escape(id)}"]`);
+        anchorTarget?.scrollIntoView({ behavior: "smooth", block: "start" });
       }
-      // Anything else (anchors, cid:, javascript:, …) is ignored.
+      // Anything else (cid:, javascript:, …) is ignored.
     });
 
     // Keys pressed while the mail has focus are handed to the app, so shortcuts work there
@@ -459,49 +560,62 @@ function ThreadMessageCard({
       const selection = doc.getSelection()?.toString().trim() ?? "";
 
       const items: ContextMenuEntry[] = [];
-      // Read at click time: this listener lives as long as the document, across language changes.
+      // Read at click time: this listener lives as long as the document, across language/prop changes.
       const tx = mailText.get();
+      const props = cardPropsRef.current;
 
       if (img?.src) {
         const imgSrc = img.src;
-        if (imgSrc.startsWith("http://") || imgSrc.startsWith("https://")) {
+        if (/^https?:\/\//i.test(imgSrc)) {
           items.push({
             label: tx.openImageInBrowser,
             icon: <Open20Regular />,
-            onClick: () => api.openExternalUrl(imgSrc),
+            onClick: () => {
+              api.openExternalUrl(imgSrc).catch(() => {});
+            },
           });
           items.push({
             label: tx.copyImageAddress,
             icon: <Link20Regular />,
-            onClick: () => navigator.clipboard.writeText(imgSrc),
+            onClick: () => {
+              navigator.clipboard.writeText(imgSrc).catch(() => {});
+            },
           });
         }
         items.push({
           label: tx.saveImageAs,
           icon: <Save20Regular />,
           onClick: async () => {
-            const path = await save({
-              title: tx.saveImageTitle,
-              defaultPath: tx.saveImageDefaultName,
-              filters: [{ name: tx.imageFilterName, extensions: ["png", "jpg", "jpeg", "gif", "webp"] }],
-            });
-            if (path) await api.saveImageFromSrc(imgSrc, path);
+            try {
+              const path = await save({
+                title: tx.saveImageTitle,
+                defaultPath: tx.saveImageDefaultName,
+                filters: [{ name: tx.imageFilterName, extensions: ["png", "jpg", "jpeg", "gif", "webp"] }],
+              });
+              if (path) await api.saveImageFromSrc(imgSrc, path);
+            } catch {}
           },
         });
         items.push({ type: "separator" });
       }
 
-      if (link?.href && (link.href.startsWith("http://") || link.href.startsWith("https://") || link.href.startsWith("mailto:"))) {
+      if (link?.href && /^(https?:\/\/|mailto:)/i.test(link.href)) {
         const href = link.href;
+        const isMailto = /^mailto:/i.test(href);
         items.push({
-          label: tx.openLinkInBrowser,
-          icon: <Open20Regular />,
-          onClick: () => api.openExternalUrl(href),
+          label: isMailto ? tx.composeNew : tx.openLinkInBrowser,
+          icon: isMailto ? <Edit20Regular /> : <Open20Regular />,
+          onClick: () => {
+            if (isMailto) props.onMailto(parseMailtoHref(href));
+            else api.openExternalUrl(href).catch(() => {});
+          },
         });
         items.push({
           label: tx.copyLinkAddress,
           icon: <Link20Regular />,
-          onClick: () => navigator.clipboard.writeText(href),
+          onClick: () => {
+            navigator.clipboard.writeText(href).catch(() => {});
+          },
         });
         items.push({ type: "separator" });
       }
@@ -510,7 +624,9 @@ function ThreadMessageCard({
         items.push({
           label: tx.copy,
           icon: <Copy20Regular />,
-          onClick: () => navigator.clipboard.writeText(selection),
+          onClick: () => {
+            navigator.clipboard.writeText(selection).catch(() => {});
+          },
         });
       }
 
@@ -528,25 +644,25 @@ function ThreadMessageCard({
         },
       });
       items.push({
-        label: darkCanvas ? tx.lightMailView : tx.darkMailView,
-        icon: darkCanvas ? <WeatherSunny20Regular /> : <WeatherMoon20Regular />,
-        onClick: onToggleDarkCanvas,
+        label: props.darkCanvas ? tx.lightMailView : tx.darkMailView,
+        icon: props.darkCanvas ? <WeatherSunny20Regular /> : <WeatherMoon20Regular />,
+        onClick: () => props.onToggleDarkCanvas(),
       });
       items.push({ type: "separator" });
       items.push({
         label: tx.reply,
         icon: <ArrowReply20Regular />,
-        onClick: () => onReply(message),
+        onClick: () => props.onReply(props.message),
       });
       items.push({
         label: tx.replyAll,
         icon: <ArrowReplyAll20Regular />,
-        onClick: () => onReplyAll(message),
+        onClick: () => props.onReplyAll(props.message),
       });
       items.push({
         label: tx.forward,
         icon: <ArrowForward20Regular />,
-        onClick: () => onForward(message),
+        onClick: () => props.onForward(props.message),
       });
       items.push({ type: "separator" });
       items.push({
@@ -555,7 +671,7 @@ function ThreadMessageCard({
         onClick: () => setRawSourceOpen(true),
       });
 
-      onOpenContextMenu({ x, y, items });
+      props.onOpenContextMenu({ x, y, items });
     });
     return true;
   };
@@ -569,7 +685,7 @@ function ThreadMessageCard({
   // Set up as soon as the new document is parsed instead of waiting for `load`, so the mail
   // shows at its real height right away. Polls a few frames until the srcdoc is in place.
   useEffect(() => {
-    if (!renderedHtml) return;
+    if (!expanded || !renderedHtml) return;
     setFrameHeight(0);
     let frames = 0;
     let handle = 0;
@@ -581,7 +697,7 @@ function ThreadMessageCard({
     };
     handle = requestAnimationFrame(poll);
     return () => cancelAnimationFrame(handle);
-  }, [renderedHtml]);
+  }, [expanded, renderedHtml]);
 
   // Rendered outside the clickable card/header: React events bubble out of the dialog's
   // portal to its React parents, so a click inside it would toggle the card.
@@ -657,9 +773,14 @@ function ThreadMessageCard({
                 {formatMailDate(message.dateUnixMs, lang)}
               </Text>
             </div>
-            <Text size={200} style={{ opacity: 0.65 }} block truncate>
+            <Text size={200} style={{ opacity: 0.65 }} block truncate title={message.toRaw}>
               {txt.toPrefix} {message.toRaw}
             </Text>
+            {message.ccRaw.trim() && (
+              <Text size={200} style={{ opacity: 0.65 }} block truncate title={message.ccRaw}>
+                {txt.ccPrefix} {message.ccRaw}
+              </Text>
+            )}
           </div>
 
           <div style={{ display: "flex", gap: 2 }} onClick={(e) => e.stopPropagation()}>
@@ -740,6 +861,7 @@ function ThreadMessageCard({
               title={txt.messageFrameTitle(message.fromName, message.subject)}
               className="email-iframe"
               scrolling="no"
+              referrerPolicy="no-referrer"
               style={{ height: frameHeight, overflow: "hidden", display: "block" }}
               sandbox="allow-same-origin"
               srcDoc={renderedHtml}
@@ -775,6 +897,7 @@ export function MailView({
   onCreateEventFromMail,
   onAccountsUpdated,
   openThreadRequest,
+  onConsumeOpenThread,
 }: Props) {
   const [folder, setFolder] = useState("PRIMARY");
   const [countsByAccount, setCountsByAccount] = useState<Record<string, FolderCounts>>({});
@@ -824,6 +947,41 @@ export function MailView({
   const [sidebarPrefs, setSidebarPrefs] = useState<SidebarPrefs>(() => loadSidebarPrefs());
   const [folderWidth, setFolderWidth] = useState(() => loadPaneWidth("mail.folder", 232, 170, 360));
   const [threadWidth, setThreadWidth] = useState(() => loadPaneWidth("mail.thread", 368, 270, 560));
+  const mailLayoutRef = useRef<HTMLDivElement>(null);
+  const [layoutWidth, setLayoutWidth] = useState(0);
+
+  useEffect(() => {
+    const el = mailLayoutRef.current;
+    if (!el) return;
+    const update = () => setLayoutWidth(el.clientWidth);
+    update();
+    const ro = new ResizeObserver(update);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  // Dynamically clamp pane widths on narrow windows so the reading pane keeps at least 320px,
+  // while preserving the user's saved widths when the window expands again.
+  let effectiveFolderWidth = folderWidth;
+  let effectiveThreadWidth = threadWidth;
+  if (layoutWidth > 0) {
+    const handles = sidebarOpen ? 8 : 4;
+    const avail = Math.max(0, layoutWidth - 320 - handles);
+    if (sidebarOpen) {
+      const maxThread = Math.max(220, avail - effectiveFolderWidth);
+      if (effectiveThreadWidth > maxThread) effectiveThreadWidth = Math.max(220, Math.min(effectiveThreadWidth, maxThread));
+      const maxFolder = Math.max(150, avail - effectiveThreadWidth);
+      if (effectiveFolderWidth > maxFolder) effectiveFolderWidth = Math.max(150, Math.min(effectiveFolderWidth, maxFolder));
+    } else {
+      effectiveThreadWidth = Math.min(effectiveThreadWidth, Math.max(220, avail));
+    }
+  }
+  const folderMaxWidth =
+    layoutWidth > 0 ? Math.max(170, Math.min(360, layoutWidth - 320 - effectiveThreadWidth - 8)) : 360;
+  const threadMaxWidth =
+    layoutWidth > 0
+      ? Math.max(270, Math.min(560, layoutWidth - 320 - (sidebarOpen ? effectiveFolderWidth + 8 : 4)))
+      : 560;
 
   const updateSidebarPrefs = (updater: (prev: SidebarPrefs) => SidebarPrefs) => {
     setSidebarPrefs((prev) => {
@@ -835,16 +993,30 @@ export function MailView({
     });
   };
 
-  // Seed default favorite (Primary inbox of first account) once if empty and accounts exist
+  // Seed default favorite (Primary/Inbox of first account) once if empty and accounts exist
   useEffect(() => {
     if (accounts.length > 0 && sidebarPrefs.favorites.length === 0 && !localStorage.getItem(SIDEBAR_PREFS_KEY)) {
-      // (IMAP accounts: "PRIMARY" shows as their Posteingang, see findFolderDef.)
       updateSidebarPrefs((prev) => ({
         ...prev,
-        favorites: [{ accountId: accounts[0].id, folderId: "PRIMARY" }],
+        favorites: [{ accountId: accounts[0].id, folderId: accounts[0].kind === "imap" ? "INBOX" : "PRIMARY" }],
       }));
     }
   }, [accounts.length]);
+
+  // Keep the selected folder valid when switching accounts via the top-bar AccountSwitcher.
+  useEffect(() => {
+    if (!activeAccount || folder === "ALL_INBOXES") return;
+    if (activeAccount.kind === "imap") {
+      if (folder === "PRIMARY" || folder.startsWith("CATEGORY_") || folder === "IMPORTANT") {
+        setFolder("INBOX");
+      } else if (folder.startsWith("FOLDER:")) {
+        const known = imapFolders[activeAccount.id];
+        if (known && !known.some((f) => f.label === folder)) setFolder("INBOX");
+      }
+    } else if (folder === "INBOX" || folder.startsWith("FOLDER:")) {
+      setFolder("PRIMARY");
+    }
+  }, [activeAccount?.id, activeAccount?.kind]);
 
   const orderedFolders = useMemo(() => {
     const map = new Map<string, FolderDef>(DEFAULT_FOLDER_DEFS.map((f) => [f.id, labeled(f, fnames)]));
@@ -1057,9 +1229,10 @@ export function MailView({
     const seq = ++threadsRequestSeq.current;
     const { folder: f, accountId, search, limit } = loadInputs.current;
     const viewKey = `${f}|${f === "ALL_INBOXES" ? "" : accountId}|${search}`;
+    const queryFolder = search.trim() && f !== "TRASH" && f !== "SPAM" ? "ALL" : f;
     setLoadingThreads(true);
     try {
-      const list = await api.listThreads(f === "ALL_INBOXES" ? null : accountId, f, search, limit);
+      const list = await api.listThreads(f === "ALL_INBOXES" ? null : accountId, queryFolder, search, limit);
       if (seq === threadsRequestSeq.current) {
         setThreads(list);
         setListError(null);
@@ -1128,6 +1301,8 @@ export function MailView({
   // Infinite scroll: near the end of the list, show more of the stored threads; once all of
   // them are shown, fetch older mail of this folder from the server.
   const olderViewKey = `${folder}|${folder === "ALL_INBOXES" ? "" : activeAccount?.id ?? ""}`;
+  const olderViewKeyRef = useRef(olderViewKey);
+  olderViewKeyRef.current = olderViewKey;
   const searching = debouncedSearch.trim() !== "";
   const loadingOlder = olderLoadingKey === olderViewKey;
   const olderDone = olderExhausted.has(olderViewKey);
@@ -1139,13 +1314,16 @@ export function MailView({
     setOlderError(null);
     try {
       const added = await api.loadOlderMail(accountId, folder);
-      if (added === 0) setOlderExhausted((prev) => new Set(prev).add(key));
-      else {
-        setThreadLimit((l) => l + THREAD_PAGE_SIZE);
-        await loadThreads();
+      if (added === 0) {
+        setOlderExhausted((prev) => new Set(prev).add(key));
+      } else {
+        if (olderViewKeyRef.current === key) {
+          setThreadLimit((l) => l + THREAD_PAGE_SIZE);
+        }
+        void loadCounts();
       }
     } catch (e) {
-      setOlderError(errorText(e));
+      if (olderViewKeyRef.current === key) setOlderError(errorText(e));
     } finally {
       setOlderLoadingKey((k) => (k === key ? null : k));
     }
@@ -1173,12 +1351,14 @@ export function MailView({
     const t = want && list.find((x) => x.accountId === want.accountId && x.threadId === want.threadId);
     if (!t) return;
     pendingOpen.current = null;
+    onConsumeOpenThread?.();
     selectThreadRow(t);
   };
   useEffect(() => {
     if (!openThreadRequest) return;
     pendingOpen.current = openThreadRequest;
-    setFolder("ALL_INBOXES");
+    if (folder !== "ALL_INBOXES") setFolder("ALL_INBOXES");
+    else void loadThreads();
     openPendingIfListed(threads);
   }, [openThreadRequest]);
   useEffect(() => {
@@ -1190,9 +1370,24 @@ export function MailView({
     loadCounts();
   }, [accounts.length, refreshTick]);
 
+  const markReadTimerRef = useRef<number | null>(null);
+  const clearMarkReadTimer = () => {
+    if (markReadTimerRef.current !== null) {
+      window.clearTimeout(markReadTimerRef.current);
+      markReadTimerRef.current = null;
+    }
+  };
+  const activeStateRef = useRef({ active, activeRightTabId });
+  activeStateRef.current = { active, activeRightTabId };
+
+  useEffect(() => {
+    if (!active || activeRightTabId !== "reader") clearMarkReadTimer();
+  }, [active, activeRightTabId]);
+
   useEffect(() => {
     // Clear the previous conversation right away: otherwise toolbar actions would still hit
     // thread A while thread B is already highlighted and loading.
+    clearMarkReadTimer();
     setMessages([]);
     setExpandedIds({});
     setShowMiddleMessages(false);
@@ -1203,7 +1398,6 @@ export function MailView({
     }
     setMessagesLoading(true);
     let cancelled = false;
-    let markReadTimer: number | undefined;
     (async () => {
       let msgs: MailMessage[];
       try {
@@ -1228,20 +1422,63 @@ export function MailView({
       if (msgs.some((m) => m.isUnread) && markRead !== "manual") {
         const { accountId, threadId } = selectedThread;
         const apply = async () => {
-          if (cancelled) return;
+          markReadTimerRef.current = null;
+          if (cancelled || !activeStateRef.current.active || activeStateRef.current.activeRightTabId !== "reader") {
+            return;
+          }
           await api.modifyThreadLabels(accountId, threadId, [], ["UNREAD"]).catch(() => {});
           loadData();
           onAccountsUpdated();
         };
-        if (markRead === "delay") markReadTimer = window.setTimeout(apply, MARK_READ_DELAY_MS);
+        if (markRead === "delay") markReadTimerRef.current = window.setTimeout(apply, MARK_READ_DELAY_MS);
         else await apply();
       }
     })();
     return () => {
       cancelled = true;
-      if (markReadTimer !== undefined) window.clearTimeout(markReadTimer);
+      clearMarkReadTimer();
     };
   }, [selectedThread?.threadId, selectedThread?.accountId, messagesReload]);
+
+  // Silently refresh messages in the currently open conversation when a sync completes so
+  // incoming replies appear without resetting scroll/expansion state.
+  const openThreadRef = useRef<{ accountId: string; threadId: string } | null>(null);
+  openThreadRef.current = selectedThread
+    ? { accountId: selectedThread.accountId, threadId: selectedThread.threadId }
+    : null;
+  useEffect(() => {
+    if (refreshTick === 0 || !openThreadRef.current) return;
+    const { accountId, threadId } = openThreadRef.current;
+    let cancelled = false;
+    api
+      .getThreadMessages(accountId, threadId)
+      .then((msgs) => {
+        if (cancelled) return;
+        if (openThreadRef.current?.accountId !== accountId || openThreadRef.current?.threadId !== threadId) return;
+        setMessages((prev) => {
+          if (
+            prev.length === msgs.length &&
+            prev.every((p, i) => p.id === msgs[i].id && p.isUnread === msgs[i].isUnread && p.isStarred === msgs[i].isStarred)
+          ) {
+            return prev;
+          }
+          const prevIds = new Set(prev.map((p) => p.id));
+          const addedIds = msgs.filter((m) => !prevIds.has(m.id)).map((m) => m.id);
+          if (addedIds.length > 0) {
+            setExpandedIds((e) => {
+              const next = { ...e };
+              for (const id of addedIds) next[id] = true;
+              return next;
+            });
+          }
+          return msgs;
+        });
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [refreshTick]);
 
   const groupedThreads = useMemo(() => {
     const groups: { label: string; items: MailThreadSummary[] }[] = [];
@@ -1264,6 +1501,9 @@ export function MailView({
     setThreads((prev) =>
       prev.map((x) => (x.accountId === t.accountId && x.threadId === t.threadId ? { ...x, ...patch } : x))
     );
+    setSelectedThread((prev) =>
+      prev && prev.accountId === t.accountId && prev.threadId === t.threadId ? { ...prev, ...patch } : prev
+    );
   };
 
   // Star/read toggles update the row at once and only roll back if Gmail rejects the change;
@@ -1275,6 +1515,9 @@ export function MailView({
       if (t.isStarred) {
         // Unstar the whole conversation; otherwise an older starred message keeps it starred.
         await api.modifyThreadLabels(t.accountId, t.threadId, [], ["STARRED"]);
+        if (loadInputs.current.folder === "STARRED") {
+          setThreads((prev) => prev.filter((x) => !(x.accountId === t.accountId && x.threadId === t.threadId)));
+        }
       } else {
         // Like Gmail: starring marks the newest message.
         await api.modifyMessageLabels(t.accountId, t.latestMessageId, ["STARRED"], []);
@@ -1289,6 +1532,9 @@ export function MailView({
 
   const toggleUnread = async (e: React.MouseEvent | null, t: MailThreadSummary) => {
     e?.stopPropagation();
+    if (selectedThread?.accountId === t.accountId && selectedThread?.threadId === t.threadId) {
+      clearMarkReadTimer();
+    }
     patchThread(t, { isUnread: !t.isUnread });
     try {
       if (t.isUnread) {
@@ -1385,6 +1631,13 @@ export function MailView({
 
   // Stable handlers for the memoized ThreadRow (they always see the current state).
   const selectThreadRow = useStableCallback((t: MailThreadSummary) => {
+    if (
+      pendingOpen.current &&
+      (pendingOpen.current.accountId !== t.accountId || pendingOpen.current.threadId !== t.threadId)
+    ) {
+      pendingOpen.current = null;
+      onConsumeOpenThread?.();
+    }
     setSelectedThread(t);
     onSelectRightTab("reader");
   });
@@ -1437,7 +1690,7 @@ export function MailView({
   const ownAddresses = useMemo(() => new Set(accounts.map((a) => a.email.toLowerCase())), [accounts]);
 
   const openReply = (m: MailMessage, to: string[], cc: string[]) => {
-    const subj = m.subject.toLowerCase().startsWith("re:") ? m.subject : `Re: ${m.subject}`;
+    const subj = /^(re|aw|sv|antw):\s*/i.test(m.subject) ? m.subject : `Re: ${m.subject}`;
     onOpenCompose({
       accountId: m.accountId,
       to: to.join(", "),
@@ -1474,8 +1727,8 @@ export function MailView({
     openReply(m, to.length > 0 ? to : [m.fromEmail], cc);
   };
 
-  const handleMailto = (address: string) => {
-    onOpenCompose({ accountId: selectedThread?.accountId ?? activeAccount?.id, to: address });
+  const handleMailto = (template: Partial<ComposeRequest>) => {
+    onOpenCompose({ accountId: selectedThread?.accountId ?? activeAccount?.id, ...template });
   };
 
   // The selected thread as currently shown in the list (star/unread may have changed since).
@@ -1504,7 +1757,7 @@ export function MailView({
   };
 
   const handleShortcut = useStableCallback((e: KeyboardEvent) => {
-    if (!active || e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey) return;
+    if (!active || activeRightTabId !== "reader" || e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey) return;
     if (isTypingTarget(e.target) || isTypingTarget(document.activeElement)) return;
     const inList = Boolean(document.activeElement?.closest(".thread-list"));
     const t = selectedSummary;
@@ -1568,7 +1821,7 @@ export function MailView({
 
   const handleForward = (m: MailMessage | null) => {
     if (!m) return;
-    const subj = m.subject.toLowerCase().startsWith("fwd:") ? m.subject : `Fwd: ${m.subject}`;
+    const subj = /^(fwd|fw|wg):\s*/i.test(m.subject) ? m.subject : `Fwd: ${m.subject}`;
     onOpenCompose({
       accountId: m.accountId,
       to: "",
@@ -1642,6 +1895,7 @@ export function MailView({
         ? accCounts[f.countKey] ?? 0
         : 0;
     const pinned = isFavorite(acc.id, f.id);
+    const canReorder = inFavorites || acc.kind !== "imap";
     const isDropTarget =
       acc.kind === "imap"
         ? isImapFolderLabel(f.id)
@@ -1654,6 +1908,7 @@ export function MailView({
     return (
       <button
         key={key}
+        type="button"
         className={[
           "folder-item",
           isActive ? "active" : "",
@@ -1662,7 +1917,7 @@ export function MailView({
           draggingKey === key ? "dragging" : "",
         ].join(" ")}
         draggable
-        title={inFavorites ? undefined : txt.dragToReorder}
+        title={inFavorites || !canReorder ? undefined : txt.dragToReorder}
         onDragStart={(e) => {
           if (inFavorites) {
             e.dataTransfer.setData(DND_FAVORITE, `${acc.id}:${f.id}`);
@@ -1676,7 +1931,7 @@ export function MailView({
         onDragEnd={clearDragState}
         onKeyDown={(e) => {
           // Keyboard alternative to dragging: Alt+↑ / Alt+↓ moves the focused folder.
-          if (!e.altKey || (e.key !== "ArrowUp" && e.key !== "ArrowDown")) return;
+          if (!canReorder || !e.altKey || (e.key !== "ArrowUp" && e.key !== "ArrowDown")) return;
           e.preventDefault();
           const delta = e.key === "ArrowUp" ? -1 : 1;
           if (inFavorites) moveFavoriteStep(acc.id, f.id, delta);
@@ -1695,39 +1950,43 @@ export function MailView({
                 icon: pinned ? <Pin16Filled /> : <Pin16Regular />,
                 onClick: () => toggleFavorite(acc.id, f.id),
               },
-              { type: "separator" },
-              {
-                label: txt.moveUp,
-                icon: <ArrowUp16Regular />,
-                onClick: () =>
-                  inFavorites ? moveFavoriteStep(acc.id, f.id, -1) : moveFolderStep(f.id, -1),
-              },
-              {
-                label: txt.moveDown,
-                icon: <ArrowDown16Regular />,
-                onClick: () =>
-                  inFavorites ? moveFavoriteStep(acc.id, f.id, 1) : moveFolderStep(f.id, 1),
-              },
-              ...(inFavorites
-                ? []
-                : [
+              ...(canReorder
+                ? [
                     { type: "separator" as const },
                     {
-                      label: txt.resetFolderOrder,
-                      icon: <ArrowResetRegular />,
-                      onClick: resetFolderOrder,
+                      label: txt.moveUp,
+                      icon: <ArrowUp16Regular />,
+                      onClick: () =>
+                        inFavorites ? moveFavoriteStep(acc.id, f.id, -1) : moveFolderStep(f.id, -1),
                     },
-                  ]),
+                    {
+                      label: txt.moveDown,
+                      icon: <ArrowDown16Regular />,
+                      onClick: () =>
+                        inFavorites ? moveFavoriteStep(acc.id, f.id, 1) : moveFolderStep(f.id, 1),
+                    },
+                    ...(inFavorites
+                      ? []
+                      : [
+                          { type: "separator" as const },
+                          {
+                            label: txt.resetFolderOrder,
+                            icon: <ArrowResetRegular />,
+                            onClick: resetFolderOrder,
+                          },
+                        ]),
+                  ]
+                : []),
             ],
           });
         }}
         onDragOver={(e) => {
           const types = Array.from(e.dataTransfer.types);
           // Favorites accept favorites (reorder) and account folders (pin at this spot);
-          // account folders accept account folders (reorder).
+          // Google account folders accept account folders (reorder).
           const isReorder =
             (inFavorites && (types.includes(DND_FAVORITE) || types.includes(DND_FOLDER))) ||
-            (!inFavorites && types.includes(DND_FOLDER));
+            (!inFavorites && canReorder && types.includes(DND_FOLDER));
           if (isReorder) {
             e.preventDefault();
             e.dataTransfer.dropEffect = "move";
@@ -1765,7 +2024,7 @@ export function MailView({
             try {
               const dragged = JSON.parse(folderRaw) as FavoriteFolderRef;
               if (inFavorites) addFavoriteAt(dragged, `${acc.id}:${f.id}`, position);
-              else reorderFolderOrder(dragged.folderId, f.id, position);
+              else if (canReorder) reorderFolderOrder(dragged.folderId, f.id, position);
             } catch {}
             return;
           }
@@ -1774,7 +2033,7 @@ export function MailView({
           if (isDropTarget && threadRaw) {
             try {
               const payload = JSON.parse(threadRaw) as { accountId: string; threadId: string };
-              if (acc.kind === "imap" && payload.accountId !== acc.id) {
+              if (payload.accountId !== acc.id) {
                 notify({ intent: "info", title: txt.onlyWithinAccount });
               } else if (f.id === "TRASH") {
                 await trashThread(payload.accountId, payload.threadId);
@@ -1831,12 +2090,17 @@ export function MailView({
   const shouldCollapseMiddle = !showMiddleMessages && messages.length >= 4;
   const hiddenMiddleCount = shouldCollapseMiddle ? messages.length - 3 : 0;
 
+  const activeComposeId =
+    activeRightTabId !== "reader" && composeTabs.some((t) => t.id === activeRightTabId)
+      ? activeRightTabId
+      : null;
+
   return (
-    <div className="mail-layout">
+    <div className="mail-layout" ref={mailLayoutRef}>
       {/* Pane 1: Outlook/Gmail Multi-Account Collapsible Folder Tree + Favorites */}
       {sidebarOpen && (
         <>
-          <aside className="folder-pane" style={{ width: folderWidth }}>
+          <aside className="folder-pane" style={{ width: effectiveFolderWidth }}>
             <Button
               appearance="primary"
               icon={<Edit20Regular />}
@@ -1937,9 +2201,9 @@ export function MailView({
             </div>
           </aside>
           <ResizeHandle
-            width={folderWidth}
+            width={effectiveFolderWidth}
             min={170}
-            max={360}
+            max={folderMaxWidth}
             onChange={(w) => {
               setFolderWidth(w);
               savePaneWidth("mail.folder", w);
@@ -1949,7 +2213,7 @@ export function MailView({
       )}
 
       {/* Pane 2: Outlook + Gmail Thread List */}
-      <section className="thread-pane" style={{ width: threadWidth }}>
+      <section className="thread-pane" style={{ width: effectiveThreadWidth }}>
         <div
           style={{
             height: 46,
@@ -2013,7 +2277,7 @@ export function MailView({
             </Skeleton>
           )}
 
-          {threads.length === 0 && !loadingThreads && !listError && (searching || olderDone || olderError) && (
+          {threads.length === 0 && !loadingThreads && !loadingOlder && !listError && (searching || olderDone || olderError || (!activeAccount && folder !== "ALL_INBOXES")) && (
             <div
               style={{
                 display: "flex",
@@ -2034,9 +2298,11 @@ export function MailView({
                   <Text size={200} align="center" style={{ opacity: 0.6 }}>
                     {txt.searchedSyncedOnly}
                   </Text>
-                  <Button appearance="primary" size="small" icon={<Search20Regular />} onClick={onSearchGmail} disabled={!activeAccount}>
-                    {txt.searchInGmail}
-                  </Button>
+                  {activeAccount && activeAccount.kind !== "imap" && (
+                    <Button appearance="primary" size="small" icon={<Search20Regular />} onClick={onSearchGmail}>
+                      {txt.searchInGmail}
+                    </Button>
+                  )}
                 </>
               ) : (
                 <>
@@ -2104,9 +2370,9 @@ export function MailView({
       </section>
 
       <ResizeHandle
-        width={threadWidth}
+        width={effectiveThreadWidth}
         min={270}
-        max={560}
+        max={threadMaxWidth}
         onChange={(w) => {
           setThreadWidth(w);
           savePaneWidth("mail.thread", w);
@@ -2160,19 +2426,32 @@ export function MailView({
           </div>
         )}
 
-        {activeRightTabId !== "reader" && composeTabs.some((t) => t.id === activeRightTabId) ? (
-          // key: each compose tab gets its own pane state ("Sende...", errors, Cc/Bcc open).
-          <ComposePane
-            key={activeRightTabId}
-            tab={composeTabs.find((t) => t.id === activeRightTabId)!}
-            accounts={accounts}
-            appTheme={appTheme}
-            onChange={onUpdateComposeTab}
-            onSent={onComposeSent}
-            onSavedDraft={onComposeSent}
-            onDiscard={onCloseComposeTab}
-          />
-        ) : selectedThread && (messagesLoading || messagesError) ? (
+        {/* Keep compose panes mounted while hidden so undo history, cursor position, and in-flight
+            sending state survive switching back to the reader or another draft tab. */}
+        {composeTabs.map((ct) => (
+          <div
+            key={ct.id}
+            style={{
+              display: activeComposeId === ct.id ? "flex" : "none",
+              flexDirection: "column",
+              flex: 1,
+              minHeight: 0,
+              overflow: "hidden",
+            }}
+          >
+            <ComposePane
+              tab={ct}
+              accounts={accounts}
+              appTheme={appTheme}
+              onChange={onUpdateComposeTab}
+              onSent={onComposeSent}
+              onSavedDraft={onComposeSent}
+              onDiscard={onCloseComposeTab}
+            />
+          </div>
+        ))}
+
+        {activeComposeId !== null ? null : selectedThread && (messagesLoading || messagesError) ? (
           <div style={{ flex: 1, display: "flex", alignItems: "center", justifyContent: "center", padding: 24 }}>
             {messagesError ? (
               <MessageBar intent="error">

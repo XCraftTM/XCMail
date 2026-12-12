@@ -83,6 +83,7 @@ export const mailText = defineMessages({
     darkMailView: "Dunkle E-Mail-Ansicht",
     showOriginal: "Original anzeigen",
     toPrefix: "An:",
+    ccPrefix: "Cc:",
     remoteImagesBlocked: "Externe Bilder wurden aus Datenschutzgründen blockiert.",
     loadImages: "Bilder laden",
     renderFailed: (error: string) => `Die E-Mail konnte nicht angezeigt werden: ${error}`,
@@ -153,7 +154,8 @@ export const mailText = defineMessages({
     event: "Termin",
     moreActions: "Weitere Aktionen",
     shortcutsWithKey: "Tastenkürzel (?)",
-    showMoreMessages: (count: number) => `${count} weitere Nachrichten anzeigen`,
+    showMoreMessages: (count: number) =>
+      count === 1 ? "1 weitere Nachricht anzeigen" : `${count} weitere Nachrichten anzeigen`,
 
     // Keyboard shortcuts dialog
     shortcutsTitle: "Tastenkürzel",
@@ -217,6 +219,7 @@ export const mailText = defineMessages({
     darkMailView: "Dark message view",
     showOriginal: "Show original",
     toPrefix: "To:",
+    ccPrefix: "Cc:",
     remoteImagesBlocked: "External images were blocked to protect your privacy.",
     loadImages: "Load images",
     renderFailed: (error: string) => `The message couldn't be displayed: ${error}`,
@@ -282,7 +285,8 @@ export const mailText = defineMessages({
     event: "Event",
     moreActions: "More actions",
     shortcutsWithKey: "Keyboard shortcuts (?)",
-    showMoreMessages: (count: number) => `Show ${count} more messages`,
+    showMoreMessages: (count: number) =>
+      count === 1 ? "Show 1 more message" : `Show ${count} more messages`,
 
     shortcutsTitle: "Keyboard shortcuts",
     close: "Close",

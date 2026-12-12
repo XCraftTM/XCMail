@@ -222,7 +222,7 @@ impl Database {
 
         let read = Connection::open_with_flags(
             path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_URI,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
         .map_err(|e| e.to_string())?;
         read.busy_timeout(std::time::Duration::from_secs(10))
@@ -287,19 +287,36 @@ impl Database {
     }
 
     pub fn get_account(&self, account_id: &str) -> Result<Option<Account>, String> {
-        Ok(self
-            .list_accounts()?
-            .into_iter()
-            .find(|a| a.id == account_id))
+        let conn = self.reader()?;
+        conn.query_row(
+            "SELECT id, email, display_name, avatar_url, granted_scopes, is_default, kind
+             FROM accounts WHERE id = ?1",
+            params![account_id],
+            |r| {
+                Ok(Account {
+                    id: r.get(0)?,
+                    email: r.get(1)?,
+                    display_name: r.get(2)?,
+                    avatar_url: r.get(3)?,
+                    granted_scopes: r.get(4)?,
+                    is_default: r.get::<_, i64>(5)? != 0,
+                    kind: AccountKind::from_db(&r.get::<_, String>(6)?),
+                    unread_count: 0,
+                })
+            },
+        )
+        .optional()
+        .map_err(|e| e.to_string())
     }
 
     pub fn upsert_account(&self, account: &Account) -> Result<(), String> {
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
         if account.is_default {
-            conn.execute("UPDATE accounts SET is_default = 0 WHERE id <> ?1", params![account.id])
+            tx.execute("UPDATE accounts SET is_default = 0 WHERE id <> ?1", params![account.id])
                 .map_err(|e| e.to_string())?;
         }
-        conn.execute(
+        tx.execute(
             "INSERT INTO accounts (id, email, display_name, avatar_url, granted_scopes, is_default, kind)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
              ON CONFLICT(id) DO UPDATE SET
@@ -320,15 +337,31 @@ impl Database {
             ],
         )
         .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
         Ok(())
     }
 
     pub fn delete_account(&self, account_id: &str) -> Result<(), String> {
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
         // Messages and contacts go by ON DELETE CASCADE; their FTS rows by the
         // AFTER DELETE triggers (see `migrate`).
-        conn.execute("DELETE FROM accounts WHERE id = ?1", params![account_id])
+        tx.execute("DELETE FROM accounts WHERE id = ?1", params![account_id])
             .map_err(|e| e.to_string())?;
+        let has_default: bool = tx
+            .query_row("SELECT EXISTS(SELECT 1 FROM accounts WHERE is_default = 1)", [], |r| {
+                Ok(r.get::<_, i64>(0)? != 0)
+            })
+            .map_err(|e| e.to_string())?;
+        if !has_default {
+            tx.execute(
+                "UPDATE accounts SET is_default = 1
+                 WHERE id = (SELECT id FROM accounts ORDER BY email ASC LIMIT 1)",
+                [],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        tx.commit().map_err(|e| e.to_string())?;
         Ok(())
     }
 
@@ -535,7 +568,7 @@ impl Database {
 
             for att in &msg.attachments {
                 tx.prepare_cached(
-                    "INSERT INTO attachments (account_id, message_id, id, file_name, mime_type, size_bytes, content_id, is_inline)
+                    "INSERT OR REPLACE INTO attachments (account_id, message_id, id, file_name, mime_type, size_bytes, content_id, is_inline)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 )
                 .and_then(|mut st| st.execute(params![
@@ -671,17 +704,23 @@ impl Database {
 
     /// Marks stored messages as shown in Gmail's Primary tab (older mail loaded for it).
     pub fn mark_gmail_primary(&self, account_id: &str, ids: &[String]) -> Result<(), String> {
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        let mut insert = conn
-            .prepare_cached(
-                "INSERT OR IGNORE INTO gmail_primary (account_id, message_id)
-                 SELECT account_id, id FROM messages WHERE account_id = ?1 AND id = ?2",
-            )
-            .map_err(|e| e.to_string())?;
-        for id in ids {
-            insert.execute(params![account_id, id]).map_err(|e| e.to_string())?;
+        if ids.is_empty() {
+            return Ok(());
         }
-        Ok(())
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        {
+            let mut insert = tx
+                .prepare_cached(
+                    "INSERT OR IGNORE INTO gmail_primary (account_id, message_id)
+                     SELECT account_id, id FROM messages WHERE account_id = ?1 AND id = ?2",
+                )
+                .map_err(|e| e.to_string())?;
+            for id in ids {
+                insert.execute(params![account_id, id]).map_err(|e| e.to_string())?;
+            }
+        }
+        tx.commit().map_err(|e| e.to_string())
     }
 
     /// The ids among `ids` that are already stored for the account.
@@ -702,17 +741,19 @@ impl Database {
     /// Locally stored messages of one IMAP folder as (id, uid_validity, uid). Message ids are
     /// `<folder>/<uidvalidity>/<uid>` (see `imap::folders::message_id`).
     pub fn imap_message_ids_in_folder(&self, account_id: &str, folder: &str) -> Result<Vec<(String, u32, u32)>, String> {
-        let escaped = folder.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
+        // Range query uses the primary-key index `(account_id, id)` directly (`'0'` is `'/' + 1`).
+        let lower = format!("{folder}/");
+        let upper = format!("{folder}0");
         let conn = self.reader()?;
         let mut stmt = conn
-            .prepare("SELECT id FROM messages WHERE account_id = ?1 AND id LIKE ?2 ESCAPE '\\'")
+            .prepare("SELECT id FROM messages WHERE account_id = ?1 AND id >= ?2 AND id < ?3")
             .map_err(|e| e.to_string())?;
         let ids = stmt
-            .query_map(params![account_id, format!("{escaped}/%")], |r| r.get::<_, String>(0))
+            .query_map(params![account_id, lower, upper], |r| r.get::<_, String>(0))
             .map_err(|e| e.to_string())?
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| e.to_string())?;
-        // The LIKE prefix also matches subfolders ("Projekte" vs "Projekte/2026/…"): keep exact ones.
+        // The prefix range also matches subfolders ("Projekte" vs "Projekte/2026/…"): keep exact ones.
         Ok(ids
             .into_iter()
             .filter_map(|id| {
@@ -798,6 +839,10 @@ impl Database {
             }
             out
         };
+        let drops_primary = add.iter().any(|l| is_category_tab(l))
+            || remove.iter().any(|l| l == "INBOX" || l == "CATEGORY_PERSONAL");
+        let adds_primary = add.iter().any(|l| l == "CATEGORY_PERSONAL")
+            && !add.iter().any(|l| is_category_tab(l));
         for (id, labels_json) in rows {
             let mut labels: Vec<String> = serde_json::from_str(&labels_json).unwrap_or_default();
             labels.retain(|l| !remove.contains(l));
@@ -807,9 +852,49 @@ impl Database {
                 }
             }
             write_labels(&tx, account_id, &id, &labels)?;
+            if drops_primary {
+                tx.prepare_cached("DELETE FROM gmail_primary WHERE account_id = ?1 AND message_id = ?2")
+                    .and_then(|mut st| st.execute(params![account_id, id]))
+                    .map_err(|e| e.to_string())?;
+            } else if adds_primary {
+                tx.prepare_cached("INSERT OR IGNORE INTO gmail_primary (account_id, message_id) VALUES (?1, ?2)")
+                    .and_then(|mut st| st.execute(params![account_id, id]))
+                    .map_err(|e| e.to_string())?;
+            }
         }
         tx.commit().map_err(|e| e.to_string())?;
         Ok(())
+    }
+
+    /// Local messages with `label` newer than `after_ms` that aren't in `keep_ids`.
+    /// Used after expired history so callers can verify via Gmail whether they were archived
+    /// (label removed) or deleted on the server instead of blindly deleting local messages.
+    pub fn stale_ids_in_label_window(
+        &self,
+        account_id: &str,
+        label: &str,
+        after_ms: i64,
+        keep_ids: &std::collections::HashSet<String>,
+    ) -> Result<Vec<String>, String> {
+        let conn = self.reader()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT m.id FROM messages m
+                 INNER JOIN message_labels ml ON ml.account_id = m.account_id AND ml.message_id = m.id AND ml.label_id = ?2
+                 WHERE m.account_id = ?1 AND m.date_unix_ms > ?3",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![account_id, label, after_ms], |r| r.get::<_, String>(0))
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for row in rows {
+            let id = row.map_err(|e| e.to_string())?;
+            if !keep_ids.contains(&id) {
+                out.push(id);
+            }
+        }
+        Ok(out)
     }
 
     /// After a full mail resync that re-listed the newest messages of `label`, removes local
@@ -866,6 +951,23 @@ impl Database {
         let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
         let tx = conn.transaction().map_err(|e| e.to_string())?;
         write_labels(&tx, account_id, message_id, label_ids)?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn update_message_labels_batch(
+        &self,
+        account_id: &str,
+        updates: &[(String, Vec<String>)],
+    ) -> Result<(), String> {
+        if updates.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        for (message_id, label_ids) in updates {
+            write_labels(&tx, account_id, message_id, label_ids)?;
+        }
         tx.commit().map_err(|e| e.to_string())?;
         Ok(())
     }
@@ -1112,28 +1214,45 @@ impl Database {
 
         let mut list = Vec::new();
         for row in rows {
-            let mut msg = row.map_err(|e| e.to_string())?;
+            list.push(row.map_err(|e| e.to_string())?);
+        }
+        if !list.is_empty() {
             let mut astmt = conn
-                .prepare("SELECT id, file_name, mime_type, size_bytes, content_id, is_inline FROM attachments WHERE account_id = ?1 AND message_id = ?2")
+                .prepare(
+                    "SELECT a.message_id, a.id, a.file_name, a.mime_type, a.size_bytes, a.content_id, a.is_inline
+                     FROM attachments a
+                     INNER JOIN messages m ON m.account_id = a.account_id AND m.id = a.message_id
+                     WHERE a.account_id = ?1 AND m.thread_id = ?2",
+                )
                 .map_err(|e| e.to_string())?;
             let arows = astmt
-                .query_map(params![account_id, msg.id], |ar| {
-                    Ok(MailAttachment {
-                        id: ar.get(0)?,
-                        message_id: msg.id.clone(),
-                        account_id: account_id.to_string(),
-                        file_name: ar.get(1)?,
-                        mime_type: ar.get(2)?,
-                        size_bytes: ar.get(3)?,
-                        content_id: ar.get(4)?,
-                        is_inline: ar.get::<_, i64>(5).unwrap_or(0) != 0,
-                    })
+                .query_map(params![account_id, thread_id], |ar| {
+                    let message_id: String = ar.get(0)?;
+                    Ok((
+                        message_id.clone(),
+                        MailAttachment {
+                            id: ar.get(1)?,
+                            message_id,
+                            account_id: account_id.to_string(),
+                            file_name: ar.get(2)?,
+                            mime_type: ar.get(3)?,
+                            size_bytes: ar.get(4)?,
+                            content_id: ar.get(5)?,
+                            is_inline: ar.get::<_, i64>(6).unwrap_or(0) != 0,
+                        },
+                    ))
                 })
                 .map_err(|e| e.to_string())?;
+            let mut by_msg: std::collections::HashMap<String, Vec<MailAttachment>> = std::collections::HashMap::new();
             for a in arows {
-                msg.attachments.push(a.map_err(|e| e.to_string())?);
+                let (mid, att) = a.map_err(|e| e.to_string())?;
+                by_msg.entry(mid).or_default().push(att);
             }
-            list.push(msg);
+            for msg in &mut list {
+                if let Some(atts) = by_msg.remove(&msg.id) {
+                    msg.attachments = atts;
+                }
+            }
         }
         Ok(list)
     }
@@ -1231,9 +1350,64 @@ impl Database {
                 ],
             )
             .map_err(|e| e.to_string())?;
+            if c.is_primary && c.id != "primary" {
+                // Normalize any legacy/fallback events saved with literal "primary" to the real ID.
+                tx.execute(
+                    "UPDATE calendar_events SET calendar_id = ?2 WHERE account_id = ?1 AND calendar_id = 'primary'",
+                    params![c.account_id, c.id],
+                )
+                .map_err(|e| e.to_string())?;
+            }
         }
         tx.commit().map_err(|e| e.to_string())?;
         Ok(())
+    }
+
+    /// Removes calendars (and their cached events) that are no longer in Google's calendar list.
+    pub fn prune_calendars_except(
+        &self,
+        account_id: &str,
+        keep_ids: &std::collections::HashSet<String>,
+    ) -> Result<(), String> {
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let existing: Vec<String> = {
+            let mut stmt = tx
+                .prepare("SELECT id FROM calendars WHERE account_id = ?1")
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![account_id], |r| r.get::<_, String>(0))
+                .map_err(|e| e.to_string())?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r.map_err(|e| e.to_string())?);
+            }
+            out
+        };
+        for id in existing.into_iter().filter(|id| !keep_ids.contains(id)) {
+            tx.execute(
+                "DELETE FROM calendar_events WHERE account_id = ?1 AND calendar_id = ?2",
+                params![account_id, id],
+            )
+            .map_err(|e| e.to_string())?;
+            tx.execute(
+                "DELETE FROM calendars WHERE account_id = ?1 AND id = ?2",
+                params![account_id, id],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        tx.commit().map_err(|e| e.to_string())
+    }
+
+    pub fn primary_calendar_id(&self, account_id: &str) -> Result<Option<String>, String> {
+        let conn = self.reader()?;
+        conn.query_row(
+            "SELECT id FROM calendars WHERE account_id = ?1 AND is_primary = 1 LIMIT 1",
+            params![account_id],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())
     }
 
     pub fn list_calendars(&self, account_id: Option<&str>) -> Result<Vec<CalendarInfo>, String> {
@@ -1292,6 +1466,7 @@ impl Database {
                     start_unix_ms, end_unix_ms, is_all_day, attendees_json, recurrence_rule, status
                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
                 ON CONFLICT(account_id, id) DO UPDATE SET
+                    calendar_id = excluded.calendar_id,
                     title = excluded.title,
                     description = excluded.description,
                     location = excluded.location,
@@ -1366,15 +1541,20 @@ impl Database {
     }
 
     pub fn delete_events(&self, account_id: &str, ids: &[String]) -> Result<(), String> {
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        for id in ids {
-            conn.execute(
-                "DELETE FROM calendar_events WHERE account_id = ?1 AND id = ?2",
-                params![account_id, id],
-            )
-            .map_err(|e| e.to_string())?;
+        if ids.is_empty() {
+            return Ok(());
         }
-        Ok(())
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        {
+            let mut stmt = tx
+                .prepare("DELETE FROM calendar_events WHERE account_id = ?1 AND id = ?2")
+                .map_err(|e| e.to_string())?;
+            for id in ids {
+                stmt.execute(params![account_id, id]).map_err(|e| e.to_string())?;
+            }
+        }
+        tx.commit().map_err(|e| e.to_string())
     }
 
     pub fn list_events(&self, account_id: Option<&str>, start_ms: i64, end_ms: i64) -> Result<Vec<CalendarEvent>, String> {
@@ -1494,16 +1674,53 @@ impl Database {
     }
 
     pub fn delete_contacts(&self, account_id: &str, resource_names: &[String]) -> Result<(), String> {
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        for res in resource_names {
-            // The FTS row is removed by the contacts_fts_ad trigger.
-            conn.execute(
-                "DELETE FROM contacts WHERE account_id = ?1 AND resource_name = ?2",
-                params![account_id, res],
-            )
-            .map_err(|e| e.to_string())?;
+        if resource_names.is_empty() {
+            return Ok(());
         }
-        Ok(())
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        {
+            let mut stmt = tx
+                .prepare("DELETE FROM contacts WHERE account_id = ?1 AND resource_name = ?2")
+                .map_err(|e| e.to_string())?;
+            for res in resource_names {
+                // The FTS row is removed by the contacts_fts_ad trigger.
+                stmt.execute(params![account_id, res]).map_err(|e| e.to_string())?;
+            }
+        }
+        tx.commit().map_err(|e| e.to_string())
+    }
+
+    /// Removes local contacts absent from a full People API resync (e.g. after expired syncToken).
+    pub fn prune_contacts_except(
+        &self,
+        account_id: &str,
+        keep_resources: &std::collections::HashSet<String>,
+    ) -> Result<(), String> {
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let existing: Vec<String> = {
+            let mut stmt = tx
+                .prepare("SELECT resource_name FROM contacts WHERE account_id = ?1")
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![account_id], |r| r.get::<_, String>(0))
+                .map_err(|e| e.to_string())?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r.map_err(|e| e.to_string())?);
+            }
+            out
+        };
+        {
+            let mut del = tx
+                .prepare("DELETE FROM contacts WHERE account_id = ?1 AND resource_name = ?2")
+                .map_err(|e| e.to_string())?;
+            for res in existing.into_iter().filter(|r| !keep_resources.contains(r)) {
+                del.execute(params![account_id, res]).map_err(|e| e.to_string())?;
+            }
+        }
+        tx.commit().map_err(|e| e.to_string())
     }
 
     pub fn search_contacts(&self, account_id: &str, query: Option<&str>, limit: i64) -> Result<Vec<Contact>, String> {
@@ -1569,9 +1786,11 @@ fn migrate(conn: &Connection) -> Result<(), String> {
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .map_err(|e| e.to_string())?;
     if version > SCHEMA_VERSION {
-        return Err(format!(
-            "Die Datenbank stammt von einer neueren XCMail-Version (Schema {version}, erwartet {SCHEMA_VERSION})."
-        ));
+        return Err(if crate::i18n::is_en() {
+            format!("The database is from a newer version of XCMail (schema {version}, expected {SCHEMA_VERSION}).")
+        } else {
+            format!("Die Datenbank stammt von einer neueren XCMail-Version (Schema {version}, erwartet {SCHEMA_VERSION}).")
+        });
     }
 
     if version < 1 {
@@ -2373,6 +2592,79 @@ mod tests {
         assert!(db.list_threads(Some("u1"), "INBOX", None, 10).unwrap().is_empty());
         assert_eq!(db.list_threads(Some("u1"), "STARRED", None, 10).unwrap().len(), 1);
 
+        drop(db);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn opens_database_in_path_with_hash_and_percent() {
+        let dir = std::env::temp_dir().join(format!("xcmail#test%20_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("xcmail#v2.db");
+        let db = Database::open(&path).unwrap();
+        assert!(db.list_accounts().unwrap().is_empty());
+        drop(db);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn moving_out_of_primary_drops_gmail_primary_mark() {
+        let (path, dir) = temp_db_path();
+        let db = Database::open(&path).unwrap();
+        db.upsert_account(&account("u1")).unwrap();
+        let mut m = msg("u1", "m1", "Alert", "Body");
+        m.label_ids = vec!["INBOX".into(), "CATEGORY_UPDATES".into()];
+        db.upsert_messages(&[m]).unwrap();
+        db.mark_gmail_primary("u1", &["m1".into()]).unwrap();
+        assert_eq!(db.list_threads(Some("u1"), "PRIMARY", None, 10).unwrap().len(), 1);
+        assert_eq!(db.list_threads(Some("u1"), "CATEGORY_PROMOTIONS", None, 10).unwrap().len(), 0);
+
+        db.apply_label_delta(
+            "u1",
+            None,
+            Some("m1"),
+            &["CATEGORY_PROMOTIONS".into()],
+            &["CATEGORY_PERSONAL".into(), "CATEGORY_UPDATES".into()],
+        )
+        .unwrap();
+        assert_eq!(db.list_threads(Some("u1"), "PRIMARY", None, 10).unwrap().len(), 0);
+        assert_eq!(db.list_threads(Some("u1"), "CATEGORY_PROMOTIONS", None, 10).unwrap().len(), 1);
+        drop(db);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn deleting_default_account_promotes_another() {
+        let (path, dir) = temp_db_path();
+        let db = Database::open(&path).unwrap();
+        let mut a1 = account("u1");
+        a1.is_default = true;
+        let mut a2 = account("u2");
+        a2.is_default = false;
+        db.upsert_account(&a1).unwrap();
+        db.upsert_account(&a2).unwrap();
+        db.delete_account("u1").unwrap();
+        let remaining = db.list_accounts().unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert!(remaining[0].is_default);
+        drop(db);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn imap_folder_range_query_matches_exact_folder_only() {
+        let (path, dir) = temp_db_path();
+        let db = Database::open(&path).unwrap();
+        db.upsert_account(&account("imap:1")).unwrap();
+        db.upsert_messages(&[
+            msg("imap:1", "Projekte/1/10", "A", ""),
+            msg("imap:1", "Projekte/2026/1/11", "B", ""),
+            msg("imap:1", "Projekte2/1/12", "C", ""),
+        ])
+        .unwrap();
+        let found = db.imap_message_ids_in_folder("imap:1", "Projekte").unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].0, "Projekte/1/10");
         drop(db);
         let _ = std::fs::remove_dir_all(dir);
     }

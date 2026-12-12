@@ -36,7 +36,7 @@ impl ContactsClient {
             }
             if let Some(ref pt) = page_token {
                 url.push_str("&pageToken=");
-                url.push_str(pt);
+                url.push_str(&url::form_urlencoded::byte_serialize(pt.as_bytes()).collect::<String>());
             }
 
             let token = self.auth.get_valid_access_token(account_id).await?;
@@ -115,7 +115,18 @@ impl ContactsClient {
                 .and_then(|a| a.first())
                 .and_then(|n| n["displayName"].as_str())
                 .unwrap_or("");
-            if existing_name.trim() != req.display_name.trim() {
+            let existing_primary_email = existing["emailAddresses"]
+                .as_array()
+                .and_then(|a| a.first())
+                .and_then(|v| v["value"].as_str())
+                .unwrap_or("");
+            let trimmed_name = req.display_name.trim();
+            let is_unnamed_fallback = existing_name.trim().is_empty()
+                && (trimmed_name.is_empty()
+                    || trimmed_name == "(Unbenannt)"
+                    || trimmed_name == "(Unnamed)"
+                    || (!existing_primary_email.is_empty() && trimmed_name == existing_primary_email));
+            if !is_unnamed_fallback && existing_name.trim() != trimmed_name {
                 body["names"] = names_from_display(&req.display_name);
                 fields.push("names");
             }
@@ -197,9 +208,16 @@ fn is_expired_sync_token_error(status: u16, body: &str) -> bool {
 }
 
 fn names_from_display(display_name: &str) -> Value {
-    let mut parts = display_name.trim().splitn(2, ' ');
-    let given = parts.next().unwrap_or("").to_string();
-    let family = parts.next().unwrap_or("").to_string();
+    let trimmed = display_name.trim();
+    if trimmed.is_empty() {
+        return json!([]);
+    }
+    let words: Vec<&str> = trimmed.split_whitespace().collect();
+    if words.len() == 1 {
+        return json!([{ "givenName": words[0], "familyName": "" }]);
+    }
+    let given = words[..words.len() - 1].join(" ");
+    let family = words[words.len() - 1];
     json!([{ "givenName": given, "familyName": family }])
 }
 

@@ -224,6 +224,7 @@ pub fn build_sandboxed_html(
 <html>
 <head>
 <meta charset="utf-8" />
+<meta name="referrer" content="no-referrer" />
 <meta http-equiv="Content-Security-Policy" content="{csp}" />
 <base target="_blank" />
 <style>

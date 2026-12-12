@@ -288,10 +288,11 @@ impl CalendarClient {
 
     pub async fn delete_event(&self, account_id: &str, calendar_id: &str, event_id: &str) -> Result<(), String> {
         let encoded_cal: String = url::form_urlencoded::byte_serialize(calendar_id.as_bytes()).collect();
+        let encoded_id: String = url::form_urlencoded::byte_serialize(event_id.as_bytes()).collect();
         let token = self.auth.get_valid_access_token(account_id).await?;
         let resp = self
             .http
-            .delete(format!("{CAL_API}/calendars/{encoded_cal}/events/{event_id}"))
+            .delete(format!("{CAL_API}/calendars/{encoded_cal}/events/{encoded_id}"))
             .bearer_auth(token)
             .send()
             .await

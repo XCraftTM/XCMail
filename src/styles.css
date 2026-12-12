@@ -41,16 +41,70 @@ body,
   color: var(--colorNeutralForeground1);
 }
 
+body.resizing-panes iframe {
+  pointer-events: none !important;
+}
+
 .top-bar {
   height: 52px;
-  display: flex;
+  display: grid;
+  grid-template-columns: 1fr auto 1fr;
   align-items: center;
-  justify-content: space-between;
   padding: 0 14px;
   background: var(--colorNeutralBackground3);
   border-bottom: 1px solid var(--colorNeutralStroke2);
   gap: 12px;
   flex-shrink: 0;
+}
+
+.account-switcher-trigger {
+  background: transparent;
+  border: none;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 6px;
+  border-radius: 20px;
+  transition: background 0.12s ease;
+}
+
+.account-switcher-trigger:hover {
+  background: var(--colorNeutralBackground1Hover);
+}
+
+.account-switcher-trigger:focus-visible,
+.account-switcher-item:focus-visible,
+.nav-rail-btn:focus-visible,
+.folder-group-header:focus-visible,
+.reading-tab:focus-visible,
+.thread-collapse-bar:focus-visible,
+.pane-resizer:focus-visible {
+  outline: 2px solid var(--colorStrokeFocus2);
+  outline-offset: -2px;
+}
+
+.account-switcher-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: none;
+  cursor: pointer;
+  width: 100%;
+  text-align: left;
+  background: transparent;
+  color: var(--colorNeutralForeground1);
+  transition: background 0.12s ease;
+}
+
+.account-switcher-item:hover {
+  background: var(--colorNeutralBackground1Hover);
+}
+
+.account-switcher-item.active {
+  background: var(--colorBrandBackground2);
 }
 
 .workspace {
@@ -153,6 +207,7 @@ body,
 }
 
 .folder-item {
+  position: relative;
   display: flex;
   align-items: center;
   gap: 10px;
@@ -224,16 +279,12 @@ body,
 }
 
 .folder-fav-btn.pinned {
-  color: #f5b400;
+  color: var(--colorPaletteMarigoldForeground1, #e09f00);
 }
 
 /* Drop marker while reordering: a line above or below the hovered row. Drawn as a
    pseudo-element so the rows don't shift (a border would move them by 2px and make the
    before/after half flip back and forth). */
-.folder-item {
-  position: relative;
-}
-
 .folder-item.reorder-before::before,
 .folder-item.reorder-after::after {
   content: "";
@@ -273,14 +324,6 @@ body,
   margin-left: auto;
   font-size: 12px;
   opacity: 0.85;
-}
-
-.folder-section-title {
-  font-size: 11.5px;
-  font-weight: 600;
-  color: var(--colorNeutralForeground3);
-  padding: 12px 12px 4px;
-  letter-spacing: 0.02em;
 }
 
 .thread-pane {
@@ -544,10 +587,10 @@ body,
   background: var(--colorNeutralBackground1Hover);
 }
 
-/* Custom Fluent Context Menu */
+/* Custom Fluent Context Menu — sits above Fluent UI v9 portals (z-index: 1000000). */
 .xc-context-menu {
   position: fixed;
-  z-index: 9999;
+  z-index: 1000100;
   min-width: 215px;
   max-width: 280px;
   /* Long menus (editor quick inserts) scroll instead of running off small windows. */
@@ -1137,10 +1180,23 @@ body,
   color-scheme: light;
 }
 
+.compose-surface.dark {
+  /* Explicit dark surface so toggling dark writing surface works in Light app theme too. */
+  background: #242424;
+  color: #f5f5f5;
+  color-scheme: dark;
+}
+
+.compose-surface.dark .compose-editor,
+.compose-surface.dark .compose-source,
 .compose-surface.light .compose-editor,
 .compose-surface.light .compose-source {
   padding-left: 14px;
   padding-right: 14px;
+}
+
+.compose-surface.dark .compose-split-divider {
+  background: #3d3d3d;
 }
 
 .compose-editor {
@@ -1197,7 +1253,7 @@ body,
 .compose-drop-overlay {
   position: absolute;
   inset: 8px;
-  z-index: 20;
+  z-index: 60;
   display: flex;
   flex-direction: column;
   align-items: center;

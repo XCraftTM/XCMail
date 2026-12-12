@@ -1,4 +1,4 @@
-import { useRef } from "react";
+import { useEffect, useRef } from "react";
 
 interface Props {
   width: number;
@@ -8,39 +8,74 @@ interface Props {
 }
 
 export function ResizeHandle({ width, min, max, onChange }: Props) {
-  const dragging = useRef(false);
+  const cleanupRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    return () => {
+      cleanupRef.current?.();
+    };
+  }, []);
 
   const handleMouseDown = (e: React.MouseEvent) => {
     e.preventDefault();
-    dragging.current = true;
+    cleanupRef.current?.();
     activeDrags += 1;
     const startX = e.clientX;
     const startWidth = width;
 
     const onMove = (ev: MouseEvent) => {
-      if (!dragging.current) return;
       const next = Math.max(min, Math.min(max, startWidth + (ev.clientX - startX)));
       onChange(next);
     };
 
-    const onUp = () => {
-      dragging.current = false;
+    const endDrag = () => {
+      cleanupRef.current = null;
       activeDrags = Math.max(0, activeDrags - 1);
-      document.body.style.cursor = "";
-      document.body.style.userSelect = "";
+      if (activeDrags === 0) {
+        document.body.style.cursor = "";
+        document.body.style.userSelect = "";
+        document.body.classList.remove("resizing-panes");
+      }
       window.removeEventListener("mousemove", onMove);
-      window.removeEventListener("mouseup", onUp);
+      window.removeEventListener("mouseup", endDrag);
+      window.removeEventListener("blur", endDrag);
       // Widths saved during the drag are written once, now.
       flushPaneWidths();
     };
 
+    cleanupRef.current = endDrag;
     document.body.style.cursor = "col-resize";
     document.body.style.userSelect = "none";
+    document.body.classList.add("resizing-panes");
     window.addEventListener("mousemove", onMove);
-    window.addEventListener("mouseup", onUp);
+    window.addEventListener("mouseup", endDrag);
+    window.addEventListener("blur", endDrag);
   };
 
-  return <div className="pane-resizer" onMouseDown={handleMouseDown} />;
+  const handleKeyDown = (e: React.KeyboardEvent) => {
+    const step = e.shiftKey ? 40 : 12;
+    if (e.key === "ArrowLeft") {
+      e.preventDefault();
+      onChange(Math.max(min, width - step));
+    } else if (e.key === "ArrowRight") {
+      e.preventDefault();
+      onChange(Math.min(max, width + step));
+    }
+  };
+
+  return (
+    <div
+      className="pane-resizer"
+      role="separator"
+      aria-orientation="vertical"
+      aria-valuemin={min}
+      aria-valuemax={max}
+      aria-valuenow={Math.round(width)}
+      tabIndex={0}
+      onMouseDown={handleMouseDown}
+      onKeyDown={handleKeyDown}
+    />
+  );
 }
 
 const WIDTHS_KEY = "xcmail.paneWidths.v1";

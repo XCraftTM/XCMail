@@ -48,6 +48,7 @@ interface Props {
   refreshTick: number;
   prefillMail: MailMessage | null;
   onConsumePrefill: () => void;
+  onAccountsChanged?: () => void;
 }
 
 type ViewMode = "month" | "week" | "day";
@@ -72,7 +73,16 @@ interface TimedLayoutItem {
   cutBottom: boolean;
 }
 
-export function CalendarView({ accounts, activeAccount, sidebarOpen, onToggleSidebar, refreshTick, prefillMail, onConsumePrefill }: Props) {
+export function CalendarView({
+  accounts,
+  activeAccount,
+  sidebarOpen,
+  onToggleSidebar,
+  refreshTick,
+  prefillMail,
+  onConsumePrefill,
+  onAccountsChanged,
+}: Props) {
   const t = calendarText.use();
   const lang = useLang();
   const weekdays = useMemo(() => weekdayNames(lang), [lang]);
@@ -257,11 +267,19 @@ export function CalendarView({ accounts, activeAccount, sidebarOpen, onToggleSid
     }
   };
 
+  // Live clock so the red "now" indicator and "Today" highlight stay accurate without interaction.
+  const [now, setNow] = useState(() => new Date());
+  useEffect(() => {
+    const id = window.setInterval(() => setNow(new Date()), 60_000);
+    return () => window.clearInterval(id);
+  }, []);
+
   const reconnectForCalendarScope = async () => {
     setSyncing(true);
     setSyncError("");
     try {
-      await api.connectGoogleAccount();
+      await api.connectGoogleAccount(activeAccount?.email);
+      onAccountsChanged?.();
       await api.syncCalendarNow(null);
       await loadLocal();
     } catch (e) {
@@ -292,7 +310,11 @@ export function CalendarView({ accounts, activeAccount, sidebarOpen, onToggleSid
   }, [accounts.length]);
 
   const openCreateModal = (forDate?: Date, hour?: number, accountId?: string) => {
-    const accId = accountId ?? activeAccount?.id ?? accounts[0]?.id ?? "";
+    const accId =
+      (accountId && accounts.some((a) => a.id === accountId) ? accountId : undefined) ??
+      activeAccount?.id ??
+      accounts[0]?.id ??
+      "";
     const primary = calendars.find((c) => c.accountId === accId && c.isPrimary);
     setDetailEvent(null);
     setEditingId(null);
@@ -374,33 +396,49 @@ export function CalendarView({ accounts, activeAccount, sidebarOpen, onToggleSid
   };
 
   const step = (dir: number) => {
-    const next = new Date(anchorDate);
+    const next =
+      viewMode === "month"
+        ? new Date(anchorDate.getFullYear(), anchorDate.getMonth() + dir, 1)
+        : new Date(anchorDate);
     if (viewMode === "day") next.setDate(next.getDate() + dir);
     else if (viewMode === "week") next.setDate(next.getDate() + dir * 7);
-    else next.setMonth(next.getMonth() + dir);
     setAnchorDate(next);
   };
 
   const saveEvent = async () => {
-    if (!editingAccountId || !title.trim()) {
+    if (!editingAccountId) {
+      setEditorError(t.accountRequired);
+      return;
+    }
+    if (!title.trim()) {
       setEditorError(t.titleRequired);
       return;
     }
     let startIso: string;
     let endIso: string;
     if (isAllDay) {
+      const parsedStart = new Date(`${dateStr}T00:00:00`);
+      const parsedEnd = new Date(`${endDateStr}T00:00:00`);
+      if (!dateStr || !endDateStr || Number.isNaN(parsedStart.getTime()) || Number.isNaN(parsedEnd.getTime())) {
+        setEditorError(t.dateRequired);
+        return;
+      }
       if (endDateStr < dateStr) {
         setEditorError(t.endBeforeStart);
         return;
       }
       // Google expects the day after the last day (exclusive end).
-      const exclusiveEnd = new Date(`${endDateStr}T00:00:00`);
+      const exclusiveEnd = new Date(parsedEnd);
       exclusiveEnd.setDate(exclusiveEnd.getDate() + 1);
       startIso = dateStr;
       endIso = toDateInput(exclusiveEnd);
     } else {
       const start = new Date(`${dateStr}T${startTime}:00`);
       const end = new Date(`${endDateStr}T${endTime}:00`);
+      if (!dateStr || !endDateStr || !startTime || !endTime || Number.isNaN(start.getTime()) || Number.isNaN(end.getTime())) {
+        setEditorError(t.dateRequired);
+        return;
+      }
       if (!(end > start)) {
         setEditorError(t.endNotAfterStart);
         return;
@@ -499,8 +537,9 @@ export function CalendarView({ accounts, activeAccount, sidebarOpen, onToggleSid
         {
           label: t.copyTitleAndTime,
           icon: <Copy20Regular />,
-          onClick: () =>
-            navigator.clipboard.writeText(`${ev.title} (${formatEventRange(ev)})`),
+          onClick: () => {
+            navigator.clipboard.writeText(`${ev.title} (${formatEventRange(ev)})`).catch(() => {});
+          },
         },
         { type: "separator" },
         { label: t.deleteEvent, icon: <Delete20Regular />, danger: true, onClick: () => void deleteEventById(ev) },
@@ -522,14 +561,16 @@ export function CalendarView({ accounts, activeAccount, sidebarOpen, onToggleSid
       const dayKey = toDateInput(day);
       if (map.has(dayKey)) continue;
       const localStart = new Date(day.getFullYear(), day.getMonth(), day.getDate()).getTime();
-      const localEnd = localStart + 86_400_000 - 1;
+      const nextMidnight = new Date(day.getFullYear(), day.getMonth(), day.getDate() + 1).getTime();
       map.set(
         dayKey,
         prepared
           .filter(({ ev, startKey, endKey }) =>
             ev.isAllDay
               ? dayKey >= startKey && dayKey < endKey
-              : ev.endUnixMs > localStart && ev.startUnixMs <= localEnd
+              : ev.startUnixMs === ev.endUnixMs
+                ? ev.startUnixMs >= localStart && ev.startUnixMs < nextMidnight
+                : ev.endUnixMs > localStart && ev.startUnixMs < nextMidnight
           )
           .map(({ ev }) => ev)
       );
@@ -578,11 +619,11 @@ export function CalendarView({ accounts, activeAccount, sidebarOpen, onToggleSid
   const getEventColor = (ev: CalendarEvent) =>
     calendarMetaMap.get(`${ev.accountId}:${ev.calendarId}`)?.colorHex ?? "#0f6cbd";
 
-  const todayStr = new Date().toDateString();
-  const now = new Date();
+  const todayStr = now.toDateString();
   const nowMinutes = (now.getHours() - START_HOUR) * 60 + now.getMinutes();
   const nowTopPx = (nowMinutes / 60) * HOUR_HEIGHT;
-  const needsScopeUpgrade = syncError.includes("SCOPE_UPGRADE_REQUIRED") || syncError.includes("403");
+  const needsScopeUpgrade =
+    syncError.includes("SCOPE_UPGRADE_REQUIRED") || /insufficient.*scope/i.test(syncError);
   const editorCalendars = calendars.filter((c) => c.accountId === editingAccountId);
   const initialLoading =
     accounts.length > 0 &&
@@ -938,9 +979,26 @@ export function CalendarView({ accounts, activeAccount, sidebarOpen, onToggleSid
                       );
                     })}
                     {dayEvents.length > 4 && (
-                      <Text size={100} style={{ opacity: 0.65, paddingLeft: 4 }}>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setAnchorDate(day);
+                          setViewMode("day");
+                        }}
+                        style={{
+                          background: "transparent",
+                          border: "none",
+                          padding: "1px 4px",
+                          textAlign: "left",
+                          cursor: "pointer",
+                          color: "var(--colorBrandForeground1)",
+                          fontSize: 11,
+                          fontWeight: 600,
+                        }}
+                      >
                         {t.moreEvents(dayEvents.length - 4)}
-                      </Text>
+                      </button>
                     )}
                   </div>
                 );
@@ -1048,7 +1106,7 @@ export function CalendarView({ accounts, activeAccount, sidebarOpen, onToggleSid
                 <div>
                   {HOURS.map((h) => (
                     <div key={h} className="cal-hour-label">
-                      {String(h).padStart(2, "0")}:00
+                      {formatHourLabel(h, lang)}
                     </div>
                   ))}
                 </div>
@@ -1166,7 +1224,7 @@ export function CalendarView({ accounts, activeAccount, sidebarOpen, onToggleSid
       </div>
 
       {/* EVENT DETAILS MODAL */}
-      <Dialog open={Boolean(detailEvent)} onOpenChange={(_, d) => !d.open && setDetailEvent(null)}>
+      <Dialog open={Boolean(detailEvent)} onOpenChange={(_, d) => !d.open && !deleting && setDetailEvent(null)}>
         <DialogSurface style={{ maxWidth: 480, width: "92vw" }}>
           {detailEvent && (
             <DialogBody>
@@ -1204,11 +1262,13 @@ export function CalendarView({ accounts, activeAccount, sidebarOpen, onToggleSid
                 {detailEvent.location && (
                   <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
                     <Location20Regular style={{ opacity: 0.75, flexShrink: 0 }} />
-                    {detailEvent.location.startsWith("http") ? (
+                    {/^https?:\/\//i.test(detailEvent.location.trim()) ? (
                       <Button
                         appearance="transparent"
                         style={{ padding: 0, minWidth: 0, height: "auto" }}
-                        onClick={() => api.openExternalUrl(detailEvent.location)}
+                        onClick={() => {
+                          api.openExternalUrl(detailEvent.location.trim()).catch(() => {});
+                        }}
                       >
                         {detailEvent.location}
                       </Button>
@@ -1221,12 +1281,22 @@ export function CalendarView({ accounts, activeAccount, sidebarOpen, onToggleSid
                 {detailEvent.attendees.length > 0 && (
                   <div style={{ display: "flex", alignItems: "flex-start", gap: 10 }}>
                     <People20Regular style={{ opacity: 0.75, flexShrink: 0, marginTop: 2 }} />
-                    <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
-                      {detailEvent.attendees.map((a) => (
-                        <Text key={a.email} size={200}>
-                          {a.displayName ? `${a.displayName} (${a.email})` : a.email}
-                        </Text>
-                      ))}
+                    <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
+                      {detailEvent.attendees.map((a) => {
+                        const rsvp = formatRsvpStatus(a.responseStatus, t);
+                        return (
+                          <div key={a.email} style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                            <Text size={200}>
+                              {a.displayName ? `${a.displayName} (${a.email})` : a.email}
+                            </Text>
+                            {rsvp && (
+                              <Text size={100} style={{ opacity: 0.72, color: rsvp.color }}>
+                                · {rsvp.label}
+                              </Text>
+                            )}
+                          </div>
+                        );
+                      })}
                     </div>
                   </div>
                 )}
@@ -1259,13 +1329,18 @@ export function CalendarView({ accounts, activeAccount, sidebarOpen, onToggleSid
                   appearance="subtle"
                   icon={deleting ? <Spinner size="tiny" /> : <Delete20Regular />}
                   disabled={deleting}
+                  style={{ marginRight: "auto" }}
                   onClick={() => void deleteEventById(detailEvent, setDetailError)}
                 >
                   {t.delete}
                 </Button>
+                <Button appearance="secondary" disabled={deleting} onClick={() => setDetailEvent(null)}>
+                  {t.close}
+                </Button>
                 <Button
                   appearance="primary"
                   icon={<Edit20Regular />}
+                  disabled={deleting}
                   onClick={() => openEditModal(detailEvent)}
                 >
                   {t.edit}
@@ -1277,7 +1352,7 @@ export function CalendarView({ accounts, activeAccount, sidebarOpen, onToggleSid
       </Dialog>
 
       {/* CREATE / EDIT EVENT MODAL */}
-      <Dialog open={editorOpen} onOpenChange={(_, d) => !d.open && setEditorOpen(false)}>
+      <Dialog open={editorOpen} onOpenChange={(_, d) => !d.open && !saving && !deleting && setEditorOpen(false)}>
         <DialogSurface style={{ maxWidth: 520, width: "92vw" }}>
           <DialogBody>
             <DialogTitle>{editingId ? t.editEvent : t.newEvent}</DialogTitle>
@@ -1302,6 +1377,7 @@ export function CalendarView({ accounts, activeAccount, sidebarOpen, onToggleSid
 
               {editorCalendars.length > 0 && (
                 <Dropdown
+                  disabled={Boolean(editingId)}
                   value={editorCalendars.find((c) => c.id === editingCalendarId)?.summary ?? t.primaryCalendar}
                   onOptionSelect={(_, d) => setEditingCalendarId(d.optionValue ?? "primary")}
                 >
@@ -1399,10 +1475,10 @@ export function CalendarView({ accounts, activeAccount, sidebarOpen, onToggleSid
                   {t.delete}
                 </Button>
               )}
-              <Button appearance="secondary" onClick={() => setEditorOpen(false)}>
+              <Button appearance="secondary" disabled={saving || deleting} onClick={() => setEditorOpen(false)}>
                 {t.cancel}
               </Button>
-              <Button appearance="primary" icon={<Save20Regular />} disabled={saving} onClick={saveEvent}>
+              <Button appearance="primary" icon={<Save20Regular />} disabled={saving || deleting} onClick={saveEvent}>
                 {saving ? t.saving : t.save}
               </Button>
             </DialogActions>
@@ -1423,20 +1499,51 @@ function toDateInput(d: Date): string {
 }
 
 function formatEventRange(ev: CalendarEvent): string {
+  const longDate: Intl.DateTimeFormatOptions = { weekday: "long", day: "2-digit", month: "long", year: "numeric" };
   if (ev.isAllDay) {
     const startKey = new Date(ev.startUnixMs).toISOString().slice(0, 10);
-    const [y, m, d] = startKey.split("-").map(Number);
-    const localDate = new Date(y, m - 1, d);
-    return `${localDate.toLocaleDateString(dateLocale(), { weekday: "long", day: "2-digit", month: "long", year: "numeric" })} · ${calendarText.get().allDay}`;
+    const lastKey = new Date(ev.endUnixMs - 86_400_000).toISOString().slice(0, 10);
+    const parseLocal = (key: string) => {
+      const [y, m, d] = key.split("-").map(Number);
+      return new Date(y, m - 1, d);
+    };
+    const startFmt = parseLocal(startKey).toLocaleDateString(dateLocale(), longDate);
+    if (lastKey > startKey) {
+      const endFmt = parseLocal(lastKey).toLocaleDateString(dateLocale(), longDate);
+      return `${startFmt} – ${endFmt} · ${calendarText.get().allDay}`;
+    }
+    return `${startFmt} · ${calendarText.get().allDay}`;
   }
   const s = new Date(ev.startUnixMs);
   const e = new Date(ev.endUnixMs);
-  const longDate: Intl.DateTimeFormatOptions = { weekday: "long", day: "2-digit", month: "long", year: "numeric" };
   if (s.toDateString() !== e.toDateString()) {
     // Overnight / multi-day timed event: name both days.
     return `${s.toLocaleDateString(dateLocale(), longDate)}, ${formatTime(s)} – ${e.toLocaleDateString(dateLocale(), longDate)}, ${formatTime(e)}`;
   }
   return `${s.toLocaleDateString(dateLocale(), longDate)}, ${formatTime(s)} – ${formatTime(e)}`;
+}
+
+function formatHourLabel(hour: number, lang: Lang): string {
+  if (lang === "de") return `${String(hour).padStart(2, "0")}:00`;
+  return new Date(2024, 0, 1, hour, 0).toLocaleTimeString(dateLocale(lang), { hour: "numeric" });
+}
+
+function formatRsvpStatus(
+  status: string,
+  t: ReturnType<typeof calendarText.get>
+): { label: string; color?: string } | null {
+  switch (status) {
+    case "accepted":
+      return { label: t.rsvpAccepted, color: "var(--colorPaletteGreenForeground1)" };
+    case "declined":
+      return { label: t.rsvpDeclined, color: "var(--colorPaletteRedForeground1)" };
+    case "tentative":
+      return { label: t.rsvpTentative, color: "var(--colorPaletteDarkOrangeForeground1)" };
+    case "needsAction":
+      return { label: t.rsvpNeedsAction };
+    default:
+      return null;
+  }
 }
 
 function formatTime(d: Date): string {

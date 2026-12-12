@@ -56,10 +56,12 @@ const GOOGLE_TILE = "google-oauth";
 
 function ServerFields({
   label,
+  placeholder,
   value,
   onChange,
 }: {
   label: string;
+  placeholder: string;
   value: ServerConfig;
   onChange: (next: ServerConfig) => void;
 }) {
@@ -67,11 +69,13 @@ function ServerFields({
   return (
     <div className="xc-server-fields">
       <Field label={t.server(label)} style={{ flex: 1, minWidth: 0 }}>
-        <Input value={value.host} onChange={(_, d) => onChange({ ...value, host: d.value })} placeholder="imap.example.com" />
+        <Input value={value.host} onChange={(_, d) => onChange({ ...value, host: d.value })} placeholder={placeholder} />
       </Field>
       <Field label={t.port} style={{ width: 88 }}>
         <Input
           type="number"
+          min={1}
+          max={65535}
           value={String(value.port)}
           onChange={(_, d) => onChange({ ...value, port: Number(d.value) || 0 })}
         />
@@ -125,6 +129,7 @@ export function AddAccountDialog({ open, onClose, onAdded, onConnectGoogle, edit
   // Fresh state every time the dialog opens; editing loads the stored settings.
   useEffect(() => {
     if (!open) return;
+    let cancelled = false;
     setResult(null);
     setError("");
     setDiscovery(null);
@@ -141,7 +146,7 @@ export function AddAccountDialog({ open, onClose, onAdded, onConnectGoogle, edit
       api
         .getImapAccountSettings(editAccount.id)
         .then((cfg) => {
-          if (!cfg) return;
+          if (cancelled || !cfg) return;
           setUsername(cfg.username);
           setImap(cfg.imap);
           setSmtp(cfg.smtp);
@@ -159,6 +164,9 @@ export function AddAccountDialog({ open, onClose, onAdded, onConnectGoogle, edit
       setAdvanced(false);
       setPresetId(OTHER_PROVIDER_ID);
     }
+    return () => {
+      cancelled = true;
+    };
   }, [open, editAccount?.id]);
 
   const applyPreset = (p: ProviderPreset) => {
@@ -249,7 +257,14 @@ export function AddAccountDialog({ open, onClose, onAdded, onConnectGoogle, edit
     serverSavesSent: preset.serverSavesSent ?? false,
   });
 
-  const formReady = email.includes("@") && password.length > 0 && imap.host.trim() && smtp.host.trim();
+  const validPort = (p: number) => Number.isInteger(p) && p >= 1 && p <= 65535;
+  const formReady =
+    /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim()) &&
+    password.length > 0 &&
+    imap.host.trim().length > 0 &&
+    smtp.host.trim().length > 0 &&
+    validPort(imap.port) &&
+    validPort(smtp.port);
 
   const test = async () => {
     setBusy("test");
@@ -321,6 +336,42 @@ export function AddAccountDialog({ open, onClose, onAdded, onConnectGoogle, edit
 
             {step === "form" && (
               <div className="xc-account-form">
+                {!preset.unsupported && preset.guide && (
+                  <div className={`xc-provider-guide ${preset.guide.required ? "required" : ""}`}>
+                    <Text weight="semibold" block>
+                      {preset.guide.title}
+                    </Text>
+                    <ol>
+                      {preset.guide.steps.map((s) => (
+                        <li key={s}>{s}</li>
+                      ))}
+                    </ol>
+                    {preset.guide.link && (
+                      <Link onClick={() => api.openExternalUrl(preset.guide!.link!.url)}>
+                        {preset.guide.link.label} <Open16Regular style={{ verticalAlign: "middle" }} />
+                      </Link>
+                    )}
+                  </div>
+                )}
+
+                <Field label={t.email} required>
+                  <Input
+                    type="email"
+                    value={email}
+                    disabled={!!editAccount}
+                    onChange={(_, d) => onEmailChange(d.value)}
+                    placeholder={t.emailPlaceholder}
+                    contentBefore={<Mail20Regular />}
+                    autoFocus={!editAccount}
+                  />
+                </Field>
+                {discovery && (
+                  <div className={`xc-discovery ${discovery.ok ? "" : "warn"}`} role="status">
+                    {discovery.searching && <Spinner size="extra-tiny" />}
+                    <Text size={200}>{discovery.text}</Text>
+                  </div>
+                )}
+
                 {preset.unsupported ? (
                   <MessageBar intent="warning">
                     <MessageBarBody>
@@ -330,41 +381,6 @@ export function AddAccountDialog({ open, onClose, onAdded, onConnectGoogle, edit
                   </MessageBar>
                 ) : (
                   <>
-                    {preset.guide && (
-                      <div className={`xc-provider-guide ${preset.guide.required ? "required" : ""}`}>
-                        <Text weight="semibold" block>
-                          {preset.guide.title}
-                        </Text>
-                        <ol>
-                          {preset.guide.steps.map((s) => (
-                            <li key={s}>{s}</li>
-                          ))}
-                        </ol>
-                        {preset.guide.link && (
-                          <Link onClick={() => api.openExternalUrl(preset.guide!.link!.url)}>
-                            {preset.guide.link.label} <Open16Regular style={{ verticalAlign: "middle" }} />
-                          </Link>
-                        )}
-                      </div>
-                    )}
-
-                    <Field label={t.email} required>
-                      <Input
-                        type="email"
-                        value={email}
-                        disabled={!!editAccount}
-                        onChange={(_, d) => onEmailChange(d.value)}
-                        placeholder={t.emailPlaceholder}
-                        contentBefore={<Mail20Regular />}
-                        autoFocus={!editAccount}
-                      />
-                    </Field>
-                    {discovery && (
-                      <div className={`xc-discovery ${discovery.ok ? "" : "warn"}`} role="status">
-                        {discovery.searching && <Spinner size="extra-tiny" />}
-                        <Text size={200}>{discovery.text}</Text>
-                      </div>
-                    )}
                     <Field label={t.yourName} hint={t.yourNameHint}>
                       <Input value={name} onChange={(_, d) => setName(d.value)} placeholder={t.namePlaceholder} />
                     </Field>
@@ -411,6 +427,7 @@ export function AddAccountDialog({ open, onClose, onAdded, onConnectGoogle, edit
                         </Field>
                         <ServerFields
                           label={t.incoming}
+                          placeholder="imap.example.com"
                           value={imap}
                           onChange={(v) => {
                             setImap(v);
@@ -419,6 +436,7 @@ export function AddAccountDialog({ open, onClose, onAdded, onConnectGoogle, edit
                         />
                         <ServerFields
                           label={t.outgoing}
+                          placeholder="smtp.example.com"
                           value={smtp}
                           onChange={(v) => {
                             setSmtp(v);
@@ -461,7 +479,24 @@ export function AddAccountDialog({ open, onClose, onAdded, onConnectGoogle, edit
           </DialogContent>
           <DialogActions>
             {step === "form" && !editAccount && (
-              <Button icon={<ArrowLeft20Regular />} onClick={() => setStep("choose")} disabled={busy !== null} style={{ marginRight: "auto" }}>
+              <Button
+                icon={<ArrowLeft20Regular />}
+                onClick={() => {
+                  setStep("choose");
+                  setEmail("");
+                  setName("");
+                  setPassword("");
+                  setUsername("");
+                  setUsernameTouched(false);
+                  setServersTouched(false);
+                  setAutoPreset(false);
+                  setDiscovery(null);
+                  setResult(null);
+                  setError("");
+                }}
+                disabled={busy !== null}
+                style={{ marginRight: "auto" }}
+              >
                 {t.back}
               </Button>
             )}

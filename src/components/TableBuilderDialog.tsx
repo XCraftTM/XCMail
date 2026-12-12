@@ -49,16 +49,24 @@ const NEXT_ALIGN: Record<ColumnAlign, ColumnAlign> = { left: "center", center: "
 /** Looks like a number column → right-aligned by default after an import. */
 function guessAlign(rows: string[][], col: number, header: boolean): ColumnAlign {
   const values = rows.slice(header ? 1 : 0).map((r) => r[col]?.trim()).filter(Boolean);
-  return values.length > 0 && values.every((v) => /^[-+]?[\d.,\s]+%?\s*(€|\$|EUR)?$/.test(v!)) ? "right" : "left";
+  return values.length > 0 &&
+    values.every((v) => /\d/.test(v!) && /^(?:€|\$|EUR)?\s*[-+]?[\d.,\s]+%?\s*(?:€|\$|EUR)?$/.test(v!))
+    ? "right"
+    : "left";
+}
+
+function clampTable(data: string[][] | undefined): string[][] {
+  if (!data || data.length === 0) return blank(3, 3);
+  return data.slice(0, MAX_ROWS).map((r) => r.slice(0, MAX_COLS));
 }
 
 export function TableBuilderDialog({ initial, onInsert, onClose }: Props) {
   const t = composeText.use();
   const ALIGN_LABEL: Record<ColumnAlign, string> = { left: t.alignLeft, center: t.alignCenter, right: t.alignRight };
-  const [rows, setRows] = useState<string[][]>(() => (initial && initial.length > 0 ? initial : blank(3, 3)));
+  const [rows, setRows] = useState<string[][]>(() => clampTable(initial));
   const [header, setHeader] = useState(true);
   const [align, setAlign] = useState<ColumnAlign[]>(() => {
-    const r = initial && initial.length > 0 ? initial : blank(3, 3);
+    const r = clampTable(initial);
     return Array.from({ length: r[0]?.length ?? 3 }, (_, i) => guessAlign(r, i, true));
   });
   const [csvOpen, setCsvOpen] = useState(false);
@@ -121,6 +129,8 @@ export function TableBuilderDialog({ initial, onInsert, onClose }: Props) {
     if (!text.includes("\t") && !text.includes("\n")) return;
     e.preventDefault();
     const block = parseDelimited(text, text.includes("\t") ? "\t" : undefined);
+    const truncated = r + block.length > MAX_ROWS || c + (block[0]?.length ?? 0) > MAX_COLS;
+    if (truncated) setNotice(composeText.get().importTruncated(MAX_ROWS, MAX_COLS));
     setRows((prev) => {
       const needRows = Math.min(MAX_ROWS, Math.max(prev.length, r + block.length));
       const needCols = Math.min(MAX_COLS, Math.max(prev[0]?.length ?? 0, c + (block[0]?.length ?? 0)));

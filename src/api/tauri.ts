@@ -1,11 +1,11 @@
 import { invoke } from "@tauri-apps/api/core";
 import { ask, message } from "@tauri-apps/plugin-dialog";
-import { defineMessages } from "../i18n";
+import { dateLocale, defineMessages } from "../i18n";
 
 const attachmentText = defineMessages({
   de: {
     dangerous: (name: string) =>
-      `„${name}" kann Programme auf deinem Computer ausführen. Öffne solche Anhänge nur, wenn du sie erwartet hast und dem Absender vertraust.`,
+      `„${name}“ kann Programme auf deinem Computer ausführen. Öffne solche Anhänge nur, wenn du sie erwartet hast und dem Absender vertraust.`,
     dangerousTitle: "Potenziell gefährlicher Anhang",
     openAnyway: "Trotzdem öffnen",
     cancel: "Abbrechen",
@@ -337,6 +337,7 @@ export const api = {
     invoke<void>("untrash_thread", { accountId, threadId, restoreInbox }),
   sendMail: (request: ComposeRequest) => invoke<string>("send_mail", { request }),
   saveGmailDraft: (request: ComposeRequest) => invoke<string>("save_gmail_draft", { request }),
+  unstageAttachment: (paths: string[]) => invoke<void>("unstage_attachment", { paths }),
   /** Rejects with an error starting with DANGEROUS_ATTACHMENT_PREFIX for executable files
    *  unless allowDangerous is set; use openAttachmentSafely() from the UI. */
   downloadAndOpenAttachment: (
@@ -405,6 +406,9 @@ export async function openAttachmentSafely(att: MailAttachment): Promise<void> {
 }
 export function formatFileSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  const fmt = (n: number) =>
+    n.toLocaleString(dateLocale(), { minimumFractionDigits: 1, maximumFractionDigits: 1 });
+  if (bytes < 1024 * 1024) return `${fmt(bytes / 1024)} KB`;
+  if (bytes < 1024 * 1024 * 1024) return `${fmt(bytes / (1024 * 1024))} MB`;
+  return `${fmt(bytes / (1024 * 1024 * 1024))} GB`;
 }

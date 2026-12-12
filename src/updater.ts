@@ -18,7 +18,11 @@ export async function checkForUpdate(): Promise<Update | null> {
  * Downloads, verifies and installs the update. On Windows the installer closes XCMail and
  * starts the new version itself; `relaunch` covers platforms where it doesn't.
  */
-export async function installUpdate(update: Update, onProgress?: (percent: number | null) => void): Promise<void> {
+export async function installUpdate(
+  update: Update,
+  onProgress?: (percent: number | null) => void,
+  onInstalling?: () => void
+): Promise<void> {
   let total = 0;
   let received = 0;
   await update.downloadAndInstall((event) => {
@@ -28,6 +32,9 @@ export async function installUpdate(update: Update, onProgress?: (percent: numbe
     } else if (event.event === "Progress") {
       received += event.data.chunkLength;
       onProgress?.(total ? Math.min(100, Math.round((received / total) * 100)) : null);
+    } else if (event.event === "Finished") {
+      onProgress?.(100);
+      onInstalling?.();
     }
   });
   await relaunch();

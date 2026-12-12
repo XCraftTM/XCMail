@@ -58,7 +58,7 @@ export const composeText = defineMessages({
     needRecipient: "Bitte mindestens einen Empfänger angeben.",
     attachmentsPending: "Anhänge werden noch hinzugefügt – bitte kurz warten.",
     sent: "Nachricht gesendet",
-    draftSaved: "Entwurf in Gmail gespeichert",
+    draftSaved: "Entwurf gespeichert",
     imageTooLarge: "Bild zu groß",
     imageTooLargeBody: (names: string) => `${names}: max. 10 MB pro eingebettetem Bild. Als Anhang senden?`,
     imageReadFailed: "Bild konnte nicht gelesen werden",
@@ -124,8 +124,10 @@ export const composeText = defineMessages({
     csvPlaceholder: "Name;Menge;Preis\nÄpfel;3;2,50 €\n\nKomma, Semikolon, Tab (aus Excel kopiert) und | werden erkannt.",
     csvApply: "Übernehmen (ersetzt die Tabelle)",
     noTableData: "Keine Tabellendaten erkannt.",
-    importTruncated: (rows: number, cols: number) => `Importiert, aber auf ${rows} Zeilen × ${cols} Spalten gekürzt.`,
-    imported: (rows: number, cols: number) => `${rows} Zeilen × ${cols} Spalten importiert.`,
+    importTruncated: (rows: number, cols: number) =>
+      `Importiert, aber auf ${rows} ${rows === 1 ? "Zeile" : "Zeilen"} × ${cols} ${cols === 1 ? "Spalte" : "Spalten"} gekürzt.`,
+    imported: (rows: number, cols: number) =>
+      `${rows} ${rows === 1 ? "Zeile" : "Zeilen"} × ${cols} ${cols === 1 ? "Spalte" : "Spalten"} importiert.`,
     csvTooLarge: "Die Datei ist zu groß (max. 2 MB).",
     alignLeft: "Linksbündig",
     alignCenter: "Zentriert",
@@ -239,7 +241,7 @@ export const composeText = defineMessages({
     needRecipient: "Please enter at least one recipient.",
     attachmentsPending: "Attachments are still being added – please wait a moment.",
     sent: "Message sent",
-    draftSaved: "Draft saved to Gmail",
+    draftSaved: "Draft saved",
     imageTooLarge: "Image too large",
     imageTooLargeBody: (names: string) => `${names}: max. 10 MB per embedded image. Send as an attachment instead?`,
     imageReadFailed: "Couldn't read the image",
@@ -305,8 +307,10 @@ export const composeText = defineMessages({
     csvPlaceholder: "Name,Quantity,Price\nApples,3,2.50\n\nComma, semicolon, tab (copied from Excel) and | are detected.",
     csvApply: "Apply (replaces the table)",
     noTableData: "No table data found.",
-    importTruncated: (rows: number, cols: number) => `Imported, but truncated to ${rows} rows × ${cols} columns.`,
-    imported: (rows: number, cols: number) => `Imported ${rows} rows × ${cols} columns.`,
+    importTruncated: (rows: number, cols: number) =>
+      `Imported, but truncated to ${rows} ${rows === 1 ? "row" : "rows"} × ${cols} ${cols === 1 ? "column" : "columns"}.`,
+    imported: (rows: number, cols: number) =>
+      `Imported ${rows} ${rows === 1 ? "row" : "rows"} × ${cols} ${cols === 1 ? "column" : "columns"}.`,
     csvTooLarge: "The file is too large (max. 2 MB).",
     alignLeft: "Align left",
     alignCenter: "Center",

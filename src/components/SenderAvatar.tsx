@@ -140,7 +140,7 @@ export function SenderAvatar({ name, email, accounts, size = 36, style }: Props)
 
   const [useFavicon, setUseFavicon] = useState<boolean>(() => {
     if (!faviconUrl) return false;
-    return faviconStatusCache.get(faviconUrl) !== "fallback";
+    return faviconStatusCache.get(faviconUrl) === "ok";
   });
 
   useEffect(() => {
@@ -160,6 +160,7 @@ export function SenderAvatar({ name, email, accounts, size = 36, style }: Props)
 
     let cancelled = false;
     const probe = new Image();
+    probe.referrerPolicy = "no-referrer";
     probe.onload = () => {
       // Google returns a generic 16x16 globe when a domain has no favicon; reject <= 16px
       const valid = probe.naturalWidth > 16 || probe.naturalHeight > 16;
@@ -177,7 +178,15 @@ export function SenderAvatar({ name, email, accounts, size = 36, style }: Props)
   }, [faviconUrl]);
 
   if (ownAcc?.avatarUrl) {
-    return <Avatar name={name} image={{ src: ownAcc.avatarUrl }} size={size} color="colorful" style={style} />;
+    return (
+      <Avatar
+        name={name}
+        image={{ src: ownAcc.avatarUrl, referrerPolicy: "no-referrer" }}
+        size={size}
+        color="colorful"
+        style={style}
+      />
+    );
   }
 
   if (faviconUrl && useFavicon) {
@@ -201,6 +210,11 @@ export function SenderAvatar({ name, email, accounts, size = 36, style }: Props)
         <img
           src={faviconUrl}
           alt={name}
+          referrerPolicy="no-referrer"
+          onError={() => {
+            faviconStatusCache.set(faviconUrl, "fallback");
+            setUseFavicon(false);
+          }}
           style={{ width: Math.round(size * 0.68), height: Math.round(size * 0.68), objectFit: "contain" }}
         />
       </div>

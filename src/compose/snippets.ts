@@ -103,7 +103,7 @@ export function link(format: SourceFormat, text: string, url: string, asButton: 
     return `<a href="${escapeHtml(url)}" target="_blank" style="display:inline-block;padding:10px 20px;background:#0969da;color:#ffffff;text-decoration:none;border-radius:6px;font-weight:600;">${escapeHtml(label)}</a>`;
   }
   return format === "markdown"
-    ? `[${label.replace(/[[\]]/g, "\\$&")}](${url.replace(/\)/g, "%29")})`
+    ? `[${label.replace(/[[\]]/g, "\\$&")}](${url.replace(/\(/g, "%28").replace(/\)/g, "%29")})`
     : `<a href="${escapeHtml(url)}" target="_blank"${style("a")}>${escapeHtml(label)}</a>`;
 }
 

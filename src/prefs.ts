@@ -36,7 +36,14 @@ export const MARK_READ_DELAY_MS = 2500;
 let prefs: Prefs = (() => {
   try {
     const raw = localStorage.getItem(KEY);
-    if (raw) return { ...DEFAULTS, ...(JSON.parse(raw) as Partial<Prefs>) };
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<Prefs>;
+      const signatures =
+        parsed.signatures && typeof parsed.signatures === "object" && !Array.isArray(parsed.signatures)
+          ? parsed.signatures
+          : {};
+      return { ...DEFAULTS, ...parsed, signatures };
+    }
   } catch {}
   return DEFAULTS;
 })();
@@ -65,9 +72,16 @@ export function usePref<K extends keyof Prefs>(key: K): Prefs[K] {
 }
 
 export function getSignature(accountId: string): string {
-  return prefs.signatures[accountId] ?? "";
+  return prefs.signatures?.[accountId] ?? "";
 }
 
 export function setSignature(accountId: string, text: string): void {
-  setPref("signatures", { ...prefs.signatures, [accountId]: text });
+  setPref("signatures", { ...(prefs.signatures ?? {}), [accountId]: text });
+}
+
+export function deleteSignature(accountId: string): void {
+  if (!prefs.signatures || !(accountId in prefs.signatures)) return;
+  const next = { ...prefs.signatures };
+  delete next[accountId];
+  setPref("signatures", next);
 }

@@ -17,7 +17,7 @@ use crate::oauth::GoogleAuth;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, ReadHalf, WriteHalf};
@@ -65,6 +65,8 @@ pub struct IdleStatus {
 #[derive(Default)]
 pub struct IdleHub {
     statuses: std::sync::Mutex<HashMap<String, IdleStatus>>,
+    /// Accounts whose watcher should be aborted and respawned immediately (e.g. new password/server).
+    restarts: std::sync::Mutex<HashSet<String>>,
     /// Wakes the supervisor early (an account was connected or removed).
     kick: Notify,
 }
@@ -82,6 +84,19 @@ impl IdleHub {
 
     pub fn kick(&self) {
         self.kick.notify_one();
+    }
+
+    /// Forces the watcher of `account_id` to reconnect immediately with fresh credentials/config.
+    pub fn restart(&self, account_id: &str) {
+        self.restarts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(account_id.to_string());
+        self.kick.notify_one();
+    }
+
+    fn take_restarts(&self) -> HashSet<String> {
+        std::mem::take(&mut *self.restarts.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
     fn set(&self, account_id: &str, state: IdleState, message: Option<String>) {
@@ -128,6 +143,12 @@ pub fn spawn_supervisor(
                     .and_then(Result::ok)
             };
             if let Some(accounts) = accounts {
+                // Force-restart watchers whose credentials or server settings just changed.
+                for id in hub.take_restarts() {
+                    if let Some(task) = tasks.remove(&id) {
+                        task.abort();
+                    }
+                }
                 // Removed accounts, and Google accounts that lost the scope: stop their watcher.
                 tasks.retain(|id, task| {
                     let keep = accounts.iter().any(|a| {
@@ -208,7 +229,18 @@ async fn watch_account(
         let started = Instant::now();
         let result = run_session(&account_id, &email, &auth, &hub, &tls, &changed, had_session).await;
         let err = match result {
-            Ok(()) => continue, // server ended the session cleanly (BYE): reconnect right away
+            Ok(()) => {
+                // Server ended the session cleanly (* BYE): catch up on reconnect, and back off
+                // briefly if it ended right after connecting so we don't spin in a tight loop.
+                had_session = true;
+                if started.elapsed() < Duration::from_secs(10) {
+                    tokio::time::sleep(Duration::from_secs(backoff)).await;
+                    backoff = (backoff * 2).min(BACKOFF_MAX_SECS);
+                } else {
+                    backoff = BACKOFF_MIN_SECS;
+                }
+                continue;
+            }
             Err(e) => e,
         };
         // A session that ran a while was fine; start the backoff from the bottom again.
@@ -333,12 +365,22 @@ async fn run_password_session(
     }
 
     let live = |e: async_imap::error::Error| SessionError { was_live: true, ..SessionError::new(e.to_string()) };
+    let live_timeout = || SessionError {
+        was_live: true,
+        ..SessionError::new(tr("Zeitüberschreitung bei IMAP IDLE", "IMAP IDLE timed out"))
+    };
     loop {
         let mut idle = session.idle();
-        idle.init().await.map_err(live)?;
+        tokio::time::timeout(RESPONSE_TIMEOUT, idle.init())
+            .await
+            .map_err(|_| live_timeout())?
+            .map_err(live)?;
         let (wait, _stop) = idle.wait_with_timeout(IDLE_RENEW);
         let response = wait.await.map_err(live)?;
-        session = idle.done().await.map_err(live)?;
+        session = tokio::time::timeout(RESPONSE_TIMEOUT, idle.done())
+            .await
+            .map_err(|_| live_timeout())?
+            .map_err(live)?;
         if let async_imap::extensions::idle::IdleResponse::NewData(data) = response {
             if is_change_response(data.parsed()) {
                 let _ = changed.send(account_id.to_string());
@@ -371,7 +413,10 @@ async fn run_session(
     changed: &UnboundedSender<String>,
     catch_up: bool,
 ) -> Result<(), SessionError> {
-    let token = auth.get_valid_access_token(account_id).await?;
+    let token = auth.get_valid_access_token(account_id).await.map_err(|e| {
+        let revoked = e.contains("invalid_grant") || e.contains("invalid_client") || e.contains("unauthorized_client");
+        SessionError { auth_failed: revoked, ..SessionError::new(e) }
+    })?;
     let mut conn = Connection::open(tls).await?;
 
     let auth_string = STANDARD.encode(format!("user={email}\x01auth=Bearer {token}\x01\x01"));
