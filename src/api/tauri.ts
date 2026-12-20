@@ -373,6 +373,9 @@ export const api = {
   getSettings: () => invoke<AppSettings>("get_settings"),
   saveSettings: (settings: AppSettings) => invoke<void>("save_settings", { settings }),
   syncAllAccounts: () => invoke<SyncResult[]>("sync_all_accounts"),
+  setKeepWebviewAlive: (keep: boolean) => invoke<void>("set_keep_webview_alive", { keep }),
+  takePendingOpenThread: () =>
+    invoke<{ accountId: string; threadId: string } | null>("take_pending_open_thread"),
 };
 
 export const DANGEROUS_ATTACHMENT_PREFIX = "DANGEROUS_ATTACHMENT:";

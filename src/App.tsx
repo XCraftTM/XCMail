@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import {
   Button,
   Dialog,
@@ -33,14 +33,13 @@ import {
 import { listen } from "@tauri-apps/api/event";
 import { Account, api, AppSettings, ComposeRequest, MailMessage, SyncResult } from "./api/tauri";
 import { AccountSwitcher } from "./components/AccountSwitcher";
-import { type ComposeDraftTab } from "./components/ComposePane";
+import type { ComposeDraftTab } from "./components/ComposePane";
 import {
-  buildComposeBodies,
   type ComposeFormat,
   getDefaultComposeFormat,
   pruneInlineImages,
   quoteAsMarkdown,
-} from "./compose/composeFormat";
+} from "./compose/composeLite";
 import { AppToaster, errorText, useNotify } from "./components/Notifications";
 import { applyAutostartDefault } from "./autostart";
 import { getPref, getSignature } from "./prefs";
@@ -48,10 +47,21 @@ import { setLanguagePref } from "./i18n";
 import { appText } from "./i18n/messages/app";
 import { checkForUpdate, installUpdate, UPDATE_CHECK_INTERVAL_MS, type Update } from "./updater";
 import { useStableCallback } from "./hooks/useStableCallback";
-import { CalendarView } from "./views/CalendarView";
-import { ContactsView } from "./views/ContactsView";
 import { MailView } from "./views/MailView";
-import { SettingsView } from "./views/SettingsView";
+
+const CalendarView = lazy(() => import("./views/CalendarView").then((m) => ({ default: m.CalendarView })));
+const ContactsView = lazy(() => import("./views/ContactsView").then((m) => ({ default: m.ContactsView })));
+const SettingsView = lazy(() => import("./views/SettingsView").then((m) => ({ default: m.SettingsView })));
+
+const LAST_ACCOUNT_KEY = "xcmail.lastAccountId.v1";
+
+function ViewFallback() {
+  return (
+    <div style={{ flex: 1, display: "flex", alignItems: "center", justifyContent: "center" }}>
+      <Spinner />
+    </div>
+  );
+}
 
 type Section = "mail" | "calendar" | "contacts" | "settings";
 
@@ -185,6 +195,21 @@ export function App() {
     document.documentElement.style.colorScheme = resolvedTheme;
   }, [resolvedTheme]);
 
+  // Tell the Rust host whether closing to tray must keep the WebView alive (unsaved drafts
+  // or an active update download) or may destroy it to reclaim ~150-300 MB of WebView2 RAM.
+  const keepWebviewAlive = composeTabs.length > 0 || updateProgress !== undefined;
+  useEffect(() => {
+    api.setKeepWebviewAlive(keepWebviewAlive).catch(() => {});
+  }, [keepWebviewAlive]);
+
+  // Remember the active account so reopening from the tray returns to the same mailbox.
+  useEffect(() => {
+    if (!activeAccount) return;
+    try {
+      localStorage.setItem(LAST_ACCOUNT_KEY, activeAccount.id);
+    } catch {}
+  }, [activeAccount?.id]);
+
   // Calendar and contacts exist only for Google accounts (plain mail accounts have neither).
   const googleAccounts = accounts.filter((a) => a.kind !== "imap");
   const googleActiveAccount =
@@ -234,6 +259,13 @@ export function App() {
       if (prev && list.some((a) => a.id === prev.id)) {
         return list.find((a) => a.id === prev.id) ?? null;
       }
+      try {
+        const savedId = localStorage.getItem(LAST_ACCOUNT_KEY);
+        if (savedId) {
+          const saved = list.find((a) => a.id === savedId);
+          if (saved) return saved;
+        }
+      } catch {}
       return list.find((a) => a.isDefault) ?? list[0] ?? null;
     });
     if (list.length === 0) setSection("settings");
@@ -265,6 +297,16 @@ export function App() {
       setSearchQuery("");
       setOpenThreadRequest({ ...event.payload });
     });
+    // If the notification tap had to recreate the WebView from the tray, pick up the queued target.
+    api
+      .takePendingOpenThread()
+      .then((pending) => {
+        if (!alive || !pending) return;
+        setSection("mail");
+        setSearchQuery("");
+        setOpenThreadRequest(pending);
+      })
+      .catch(() => {});
 
     // Every sync (background or started here) ends with this event; update errors per account
     // so a single-account IDLE sync never erases an active error from another account.
@@ -452,6 +494,7 @@ export function App() {
     }
     setSavingDraftOnClose(true);
     try {
+      const { buildComposeBodies } = await import("./compose/composeFormat");
       const format = tab.format ?? "rich";
       const content = format === "rich" ? tab.bodyHtml : tab.source ?? "";
       const bodies = buildComposeBodies(
@@ -776,44 +819,50 @@ export function App() {
 
           {visitedSections.has("calendar") && (
             <div style={{ display: section === "calendar" ? "contents" : "none" }}>
-              <CalendarView
-                accounts={googleAccounts}
+              <Suspense fallback={<ViewFallback />}>
+                <CalendarView
+                  accounts={googleAccounts}
+                  activeAccount={googleActiveAccount}
+                  sidebarOpen={calendarSidebarOpen}
+                  onToggleSidebar={() => setCalendarSidebarOpen((v) => !v)}
+                  refreshTick={refreshTick}
+                  prefillMail={prefillMail}
+                  onConsumePrefill={() => setPrefillMail(null)}
+                  onAccountsChanged={() => {
+                    loadAccounts().catch(() => {});
+                    setRefreshTick((t) => t + 1);
+                  }}
+                />
+              </Suspense>
+            </div>
+          )}
+
+          {section === "contacts" && (
+            <Suspense fallback={<ViewFallback />}>
+              <ContactsView
                 activeAccount={googleActiveAccount}
-                sidebarOpen={calendarSidebarOpen}
-                onToggleSidebar={() => setCalendarSidebarOpen((v) => !v)}
                 refreshTick={refreshTick}
-                prefillMail={prefillMail}
-                onConsumePrefill={() => setPrefillMail(null)}
+                onMailToContact={(email) => openComposeTab({ to: email })}
+              />
+            </Suspense>
+          )}
+
+          {section === "settings" && (
+            <Suspense fallback={<ViewFallback />}>
+              <SettingsView
+                accounts={accounts}
+                settings={settings}
+                initialSection={settingsInitialSection}
+                addAccountRequest={addAccountRequest}
+                onConsumeAddAccountRequest={() => setAddAccountRequest(0)}
+                onAccountDisconnected={handleAccountDisconnected}
+                onSettingsChanged={setSettings}
                 onAccountsChanged={() => {
                   loadAccounts().catch(() => {});
                   setRefreshTick((t) => t + 1);
                 }}
               />
-            </div>
-          )}
-
-          {section === "contacts" && (
-            <ContactsView
-              activeAccount={googleActiveAccount}
-              refreshTick={refreshTick}
-              onMailToContact={(email) => openComposeTab({ to: email })}
-            />
-          )}
-
-          {section === "settings" && (
-            <SettingsView
-              accounts={accounts}
-              settings={settings}
-              initialSection={settingsInitialSection}
-              addAccountRequest={addAccountRequest}
-              onConsumeAddAccountRequest={() => setAddAccountRequest(0)}
-              onAccountDisconnected={handleAccountDisconnected}
-              onSettingsChanged={setSettings}
-              onAccountsChanged={() => {
-                loadAccounts().catch(() => {});
-                setRefreshTick((t) => t + 1);
-              }}
-            />
+            </Suspense>
           )}
         </div>
 

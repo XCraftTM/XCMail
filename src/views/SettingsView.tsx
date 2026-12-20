@@ -33,7 +33,7 @@ import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import { Account, api, AppSettings, ConfigStatus, IdleStatus } from "../api/tauri";
 import { setSenderLogosEnabled, useSenderLogosEnabled } from "../components/SenderAvatar";
 import { errorText, useNotify } from "../components/Notifications";
-import { getComposeSurfacePref, setComposeSurfacePref, type ComposeSurfacePref } from "../components/ComposePane";
+import { getComposeSurfacePref, setComposeSurfacePref, type ComposeSurfacePref } from "../compose/composeLite";
 import { getAutostartEnabled, setAutostartEnabled } from "../autostart";
 import { AddAccountDialog } from "../components/AddAccountDialog";
 import { setLanguagePref } from "../i18n";

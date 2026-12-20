@@ -403,6 +403,13 @@ impl WindowStateTracker {
         self.pending_maximize.swap(false, Ordering::AcqRel)
     }
 
+    /// Marks the window tracker inactive while the WebView window is destroyed (sleeping in
+    /// the tray) or being recreated, so creation events can't overwrite saved bounds.
+    pub fn reset_for_recreate(&self) {
+        self.ready.store(false, Ordering::Release);
+        self.pending_maximize.store(false, Ordering::Release);
+    }
+
     /// Persists any pending changes immediately (called on close/hide/quit).
     pub fn flush(&self) {
         if !self.dirty.swap(false, Ordering::AcqRel) {

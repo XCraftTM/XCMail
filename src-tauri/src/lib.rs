@@ -61,6 +61,22 @@ pub struct AppState {
     pub imap_resync: std::sync::OnceLock<tokio::sync::mpsc::UnboundedSender<String>>,
     /// Persists and restores main window position, size, and maximized state.
     pub window_state: Arc<window_state::WindowStateTracker>,
+    /// True while the frontend holds unsaved compose drafts or an active update download,
+    /// so closing to tray hides the WebView instead of destroying it.
+    pub keep_webview_alive: std::sync::atomic::AtomicBool,
+    /// True once the user explicitly quits (tray "Quit" or close without minimize-to-tray).
+    pub quitting: std::sync::atomic::AtomicBool,
+    /// Guards against concurrent WebviewWindow creation on rapid tray clicks.
+    pub creating_window: std::sync::atomic::AtomicBool,
+    /// Notification tap target stored while the WebView is being recreated from the tray.
+    pub pending_open_thread: std::sync::Mutex<Option<OpenThreadTarget>>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenThreadTarget {
+    pub account_id: String,
+    pub thread_id: String,
 }
 
 /// Runs blocking database work on Tokio's blocking pool, so neither the main thread
@@ -2182,10 +2198,81 @@ async fn require_google(state: &AppState, account_id: &str) -> Result<(), String
     }
 }
 
+#[tauri::command]
+fn set_keep_webview_alive(state: State<'_, AppState>, keep: bool) {
+    state
+        .keep_webview_alive
+        .store(keep, std::sync::atomic::Ordering::Release);
+}
+
+#[tauri::command]
+fn take_pending_open_thread(state: State<'_, AppState>) -> Option<OpenThreadTarget> {
+    state
+        .pending_open_thread
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+}
+
+/// Builds the main WebView window from scratch (used on normal launch and when reopening from
+/// the tray after the WebView was freed to save RAM).
+fn create_and_show_main_window(app: &AppHandle) {
+    let st = app.state::<AppState>();
+    if st
+        .creating_window
+        .swap(true, std::sync::atomic::Ordering::AcqRel)
+    {
+        return;
+    }
+    struct Guard<'a>(&'a std::sync::atomic::AtomicBool);
+    impl Drop for Guard<'_> {
+        fn drop(&mut self) {
+            self.0.store(false, std::sync::atomic::Ordering::Release);
+        }
+    }
+    let _guard = Guard(&st.creating_window);
+
+    if let Some(w) = app.get_webview_window("main") {
+        if w.is_minimized().unwrap_or(false) {
+            let _ = w.unminimize();
+        }
+        if st.window_state.take_pending_maximize() {
+            let _ = w.maximize();
+        }
+        let _ = w.show();
+        let _ = w.set_focus();
+        return;
+    }
+
+    st.window_state.reset_for_recreate();
+    let builder = tauri::WebviewWindowBuilder::new(
+        app,
+        "main",
+        tauri::WebviewUrl::App("index.html".into()),
+    )
+    .title("XCMail")
+    .inner_size(1380.0, 860.0)
+    .min_inner_size(960.0, 620.0)
+    .resizable(true)
+    .center()
+    .visible(false)
+    .disable_drag_drop_handler();
+    let Ok(builder) = (match app.default_window_icon().cloned() {
+        Some(icon) => builder.icon(icon),
+        None => Ok(builder),
+    }) else {
+        return;
+    };
+    if let Ok(window) = builder.build() {
+        apply_window_theme(app, &st.load_settings().theme);
+        st.window_state.restore(&window, false);
+    }
+}
+
 /// Brings the main window to the foreground (from the tray, a notification tap, or a second
-/// launch). Avoids calling `unminimize()` unless actually minimized (on Windows, `SW_RESTORE`
-/// would otherwise un-maximize a maximized window) and applies any deferred maximize state.
-fn show_main_window(app: &AppHandle) {
+/// launch). If the WebView was freed while sleeping in the tray, recreates it off the
+/// synchronous Win32 event callback to avoid a WebView2/tao event-loop deadlock on Windows.
+fn show_main_window(app: &AppHandle, in_setup: bool) {
     if let Some(w) = app.get_webview_window("main") {
         let st = app.state::<AppState>();
         if w.is_minimized().unwrap_or(false) {
@@ -2196,6 +2283,13 @@ fn show_main_window(app: &AppHandle) {
         }
         let _ = w.show();
         let _ = w.set_focus();
+        return;
+    }
+    if in_setup {
+        create_and_show_main_window(app);
+    } else {
+        let handle = app.clone();
+        std::thread::spawn(move || create_and_show_main_window(&handle));
     }
 }
 
@@ -2248,9 +2342,13 @@ pub fn run() {
         last_imap_poll: std::sync::Mutex::new(std::collections::HashMap::new()),
         imap_resync: std::sync::OnceLock::new(),
         window_state,
+        keep_webview_alive: std::sync::atomic::AtomicBool::new(false),
+        quitting: std::sync::atomic::AtomicBool::new(false),
+        creating_window: std::sync::atomic::AtomicBool::new(false),
+        pending_open_thread: std::sync::Mutex::new(None),
     };
 
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         // Must be the first plugin. A second start (Start menu, "Launch XCMail" at the end of
         // the installer, clicking a notification) used to create another full instance with its
         // own tray icon and background sync on the same database; with "minimize to tray" these
@@ -2261,7 +2359,7 @@ pub fn run() {
             if args.iter().any(|a| a == START_MINIMIZED_ARG) {
                 return;
             }
-            show_main_window(app);
+            show_main_window(app, false);
         }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
@@ -2285,16 +2383,12 @@ pub fn run() {
             // start shows it; the autostart launch at Windows login stays in the tray, so sync
             // and notifications run without a window popping up. Opening XCMail again shows
             // the window (single-instance callback above).
-            // Apply saved window theme and position/size/maximized state before showing so the
-            // native titlebar and placement match right away without jumping.
-            apply_window_theme(app.handle(), &app.state::<AppState>().load_settings().theme);
+            // Autostart (--minimized) starts purely in the tray without even creating Edge
+            // WebView2 (~20-35 MB RAM). Normal launches create and restore the main window now.
             let start_minimized = std::env::args().any(|a| a == START_MINIMIZED_ARG);
-            {
-                let ws = app.state::<AppState>().window_state.clone();
-                ws.spawn_saver();
-                if let Some(window) = app.get_webview_window("main") {
-                    ws.restore(&window, start_minimized);
-                }
+            app.state::<AppState>().window_state.clone().spawn_saver();
+            if !start_minimized {
+                show_main_window(app.handle(), true);
             }
 
             // A click on a new-mail notification brings the window up and opens that
@@ -2305,14 +2399,27 @@ pub fn run() {
                 if performed.action_id() != "tap" {
                     return;
                 }
-                show_main_window(&notify_handle);
                 let extra = performed.notification().map(|n| n.extra());
                 let field = |key: &str| extra.and_then(|e| e.get(key)).and_then(|v| v.as_str()).map(str::to_string);
-                if let (Some(account_id), Some(thread_id)) = (field("accountId"), field("threadId")) {
-                    let _ = notify_handle.emit(
-                        "open-thread",
-                        serde_json::json!({ "accountId": account_id, "threadId": thread_id }),
-                    );
+                let target = match (field("accountId"), field("threadId")) {
+                    (Some(account_id), Some(thread_id)) => Some(OpenThreadTarget { account_id, thread_id }),
+                    _ => None,
+                };
+                let window_exists = notify_handle.get_webview_window("main").is_some();
+                if !window_exists {
+                    if let Some(ref t) = target {
+                        *notify_handle
+                            .state::<AppState>()
+                            .pending_open_thread
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = Some(t.clone());
+                    }
+                }
+                show_main_window(&notify_handle, false);
+                if window_exists {
+                    if let Some(t) = target {
+                        let _ = notify_handle.emit("open-thread", t);
+                    }
                 }
             });
 
@@ -2327,9 +2434,10 @@ pub fn run() {
                 .menu(&menu)
                 .tooltip("XCMail")
                 .on_menu_event(|app, event| match event.id.as_ref() {
-                    "open" => show_main_window(app),
+                    "open" => show_main_window(app, false),
                     "quit" => {
                         let st = app.state::<AppState>();
+                        st.quitting.store(true, std::sync::atomic::Ordering::Release);
                         if let Some(w) = app.get_webview_window("main") {
                             st.window_state.capture_webview(&w);
                         }
@@ -2345,7 +2453,7 @@ pub fn run() {
                         ..
                     } = event
                     {
-                        show_main_window(tray.app_handle());
+                        show_main_window(tray.app_handle(), false);
                     }
                 })
                 .build(app)?;
@@ -2425,16 +2533,25 @@ pub fn run() {
                     st.window_state.capture_window(window);
                     st.window_state.flush();
                     if st.load_settings().minimize_to_tray {
-                        api.prevent_close();
-                        // Remember if the window was maximized when hiding to tray, so restoring
-                        // from the tray keeps it maximized even if Win32 clears it on hide/show.
-                        st.window_state
-                            .set_pending_maximize(window.is_maximized().unwrap_or(false));
-                        let _ = window.hide();
+                        if st.keep_webview_alive.load(std::sync::atomic::Ordering::Acquire) {
+                            // Active compose draft or update download: keep the WebView alive.
+                            api.prevent_close();
+                            st.window_state
+                                .set_pending_maximize(window.is_maximized().unwrap_or(false));
+                            let _ = window.hide();
+                        } else {
+                            // Release Edge WebView2 RAM (~150-300 MB) while sleeping in the tray;
+                            // RunEvent::ExitRequested keeps the background Rust process running.
+                            st.window_state.reset_for_recreate();
+                        }
+                    } else {
+                        st.quitting.store(true, std::sync::atomic::Ordering::Release);
                     }
                 }
                 WindowEvent::Destroyed => {
                     st.window_state.flush();
+                    st.window_state.reset_for_recreate();
+                    st.keep_webview_alive.store(false, std::sync::atomic::Ordering::Release);
                 }
                 _ => {}
             }
@@ -2485,10 +2602,21 @@ pub fn run() {
             delete_contact,
             get_settings,
             save_settings,
-            sync_all_accounts
+            sync_all_accounts,
+            set_keep_webview_alive,
+            take_pending_open_thread
         ])
-        .run(tauri::generate_context!())
+        .build(tauri::generate_context!())
         .expect("Fehler beim Starten von XCMail");
+
+    app.run(|app_handle, event| {
+        if let tauri::RunEvent::ExitRequested { api, code, .. } = event {
+            let st = app_handle.state::<AppState>();
+            if code.is_none() && !st.quitting.load(std::sync::atomic::Ordering::Acquire) {
+                api.prevent_exit();
+            }
+        }
+    });
 }
 
 #[cfg(test)]

@@ -7,40 +7,30 @@ import markedFootnote from "marked-footnote";
 import hljs from "highlight.js/lib/common";
 import powershell from "highlight.js/lib/languages/powershell";
 import TurndownService from "turndown";
-import { getPref } from "../prefs";
 import { composeText } from "../i18n/messages/compose";
+import {
+  COMPOSE_FORMAT_LABELS,
+  getDefaultComposeFormat,
+  pruneInlineImages,
+  quoteAsMarkdown,
+  setDefaultComposeFormat,
+  type ComposeBodies,
+  type ComposeFormat,
+  type InlineImage,
+} from "./composeLite";
 
-hljs.registerLanguage("powershell", powershell);
-
-export type ComposeFormat = "rich" | "markdown" | "html";
-
-/** Format names in the current UI language (the getter reads the language on each access). */
-export const COMPOSE_FORMAT_LABELS: Record<ComposeFormat, string> = {
-  get rich() {
-    return composeText.get().formatRich;
-  },
-  markdown: "Markdown",
-  html: "HTML",
+export {
+  COMPOSE_FORMAT_LABELS,
+  getDefaultComposeFormat,
+  pruneInlineImages,
+  quoteAsMarkdown,
+  setDefaultComposeFormat,
+  type ComposeBodies,
+  type ComposeFormat,
+  type InlineImage,
 };
 
-const FORMAT_KEY = "xcmail.composeFormat.v1";
-
-/** The format new messages start in: the one chosen in the settings, else the one used last. */
-export function getDefaultComposeFormat(): ComposeFormat {
-  const fixed = getPref("composeFormat");
-  if (fixed !== "last") return fixed;
-  try {
-    const v = localStorage.getItem(FORMAT_KEY);
-    if (v === "rich" || v === "markdown" || v === "html") return v;
-  } catch {}
-  return "rich";
-}
-
-export function setDefaultComposeFormat(format: ComposeFormat): void {
-  try {
-    localStorage.setItem(FORMAT_KEY, format);
-  } catch {}
-}
+hljs.registerLanguage("powershell", powershell);
 
 // ---------------------------------------------------------------------------------------
 // Markdown → HTML
@@ -319,14 +309,6 @@ export function sanitizeForEditor(html: string): string {
   return doc.body.innerHTML;
 }
 
-/** Quotes text Markdown-style ("> " per line), used for replies in Markdown mode. */
-export function quoteAsMarkdown(text: string): string {
-  return text
-    .split("\n")
-    .map((l) => (l ? `> ${l}` : ">"))
-    .join("\n");
-}
-
 // ---------------------------------------------------------------------------------------
 // Inline images
 //
@@ -335,12 +317,6 @@ export function quoteAsMarkdown(text: string): string {
 // For sending, every reference becomes a data: URL and the backend turns those into real
 // inline MIME parts (multipart/related + Content-ID), which all mail clients display —
 // Gmail, for one, blocks data: images in received mail.
-
-export interface InlineImage {
-  id: string;
-  name: string;
-  dataUrl: string;
-}
 
 export const MAX_INLINE_IMAGE_BYTES = 10 * 1024 * 1024;
 
@@ -383,18 +359,8 @@ export function extractDataImages(html: string, images: InlineImage[]): { html: 
   return { html: doc.body.innerHTML, images: next };
 }
 
-/** Drops inline images that the content no longer references. */
-export function pruneInlineImages(content: string, images: InlineImage[]): InlineImage[] {
-  return images.filter((img) => content.includes(img.id) || content.includes(img.dataUrl));
-}
-
 // ---------------------------------------------------------------------------------------
 // Bodies for sending
-
-export interface ComposeBodies {
-  bodyHtml: string;
-  bodyText: string;
-}
 
 /**
  * The HTML and plain-text bodies to send for a draft. `richHtml`/`richText` are the rich

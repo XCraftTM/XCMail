@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type ReactElement, type ReactNode } from "react";
+import { lazy, Suspense, useEffect, useMemo, useRef, useState, type ReactElement, type ReactNode } from "react";
 import {
   Badge,
   Button,
@@ -70,13 +70,19 @@ import {
   WeatherSunny20Regular,
 } from "@fluentui/react-icons";
 import { save } from "@tauri-apps/plugin-dialog";
-import { ComposePane, type ComposeDraftTab } from "../components/ComposePane";
+import type { ComposeDraftTab } from "../components/ComposePane";
 import { ContextMenu, type ContextMenuEntry, type ContextMenuState } from "../components/ContextMenu";
-import { RawSourceDialog } from "../components/RawSourceDialog";
 import { loadPaneWidth, ResizeHandle, savePaneWidth } from "../components/ResizeHandle";
 import { SenderAvatar } from "../components/SenderAvatar";
-import { ThreadRow } from "../components/ThreadRow";
+import { VirtualThreadList, type VirtualThreadListHandle } from "../components/VirtualThreadList";
 import { useStableCallback } from "../hooks/useStableCallback";
+
+const ComposePane = lazy(() => import("../components/ComposePane").then((m) => ({ default: m.ComposePane })));
+const RawSourceDialog = lazy(() =>
+  import("../components/RawSourceDialog").then((m) => ({ default: m.RawSourceDialog }))
+);
+
+const LAST_FOLDER_KEY = "xcmail.lastFolder.v1";
 import {
   Account,
   api,
@@ -702,7 +708,9 @@ function ThreadMessageCard({
   // Rendered outside the clickable card/header: React events bubble out of the dialog's
   // portal to its React parents, so a click inside it would toggle the card.
   const rawSourceDialog = rawSourceOpen ? (
-    <RawSourceDialog message={message} onClose={() => setRawSourceOpen(false)} />
+    <Suspense fallback={null}>
+      <RawSourceDialog message={message} onClose={() => setRawSourceOpen(false)} />
+    </Suspense>
   ) : null;
 
   if (!expanded) {
@@ -899,7 +907,18 @@ export function MailView({
   openThreadRequest,
   onConsumeOpenThread,
 }: Props) {
-  const [folder, setFolder] = useState("PRIMARY");
+  const [folder, setFolder] = useState(() => {
+    try {
+      return localStorage.getItem(LAST_FOLDER_KEY) || "PRIMARY";
+    } catch {
+      return "PRIMARY";
+    }
+  });
+  useEffect(() => {
+    try {
+      localStorage.setItem(LAST_FOLDER_KEY, folder);
+    } catch {}
+  }, [folder]);
   const [countsByAccount, setCountsByAccount] = useState<Record<string, FolderCounts>>({});
   const [imapFolders, setImapFolders] = useState<Record<string, ImapFolderInfo[]>>({});
   const [allInboxesCount, setAllInboxesCount] = useState(0);
@@ -914,6 +933,7 @@ export function MailView({
   const [olderExhausted, setOlderExhausted] = useState<ReadonlySet<string>>(() => new Set());
   const [olderError, setOlderError] = useState<string | null>(null);
   const threadListRef = useRef<HTMLDivElement>(null);
+  const virtualListRef = useRef<VirtualThreadListHandle>(null);
   const [selectedThread, setSelectedThread] = useState<MailThreadSummary | null>(null);
   const [messages, setMessages] = useState<MailMessage[]>([]);
   const [messagesLoading, setMessagesLoading] = useState(false);
@@ -1289,9 +1309,10 @@ export function MailView({
     await Promise.all([loadThreads(), loadCounts()]);
   };
 
-  // A different folder, account or search starts again with the first page.
+  // A different folder, account or search starts again at the top with the first page.
   useEffect(() => {
     setThreadLimit(THREAD_PAGE_SIZE);
+    if (threadListRef.current) threadListRef.current.scrollTop = 0;
   }, [activeAccount?.id, folder, debouncedSearch]);
 
   useEffect(() => {
@@ -1353,6 +1374,7 @@ export function MailView({
     pendingOpen.current = null;
     onConsumeOpenThread?.();
     selectThreadRow(t);
+    virtualListRef.current?.scrollToKey(`${t.accountId}:${t.threadId}`, false);
   };
   useEffect(() => {
     if (!openThreadRequest) return;
@@ -1745,15 +1767,10 @@ export function MailView({
       : -1;
     const nextIdx = idx < 0 ? (delta > 0 ? 0 : threads.length - 1) : Math.min(threads.length - 1, Math.max(0, idx + delta));
     const next = threads[nextIdx];
+    const shouldFocus = Boolean(document.activeElement?.closest(".thread-list"));
     setSelectedThread(next);
     onSelectRightTab("reader");
-    requestAnimationFrame(() => {
-      const row = document.querySelector<HTMLElement>(
-        `[data-thread-key="${CSS.escape(`${next.accountId}:${next.threadId}`)}"]`
-      );
-      row?.scrollIntoView({ block: "nearest" });
-      if (document.activeElement?.closest(".thread-list")) row?.focus();
-    });
+    virtualListRef.current?.scrollToKey(`${next.accountId}:${next.threadId}`, shouldFocus);
   };
 
   const handleShortcut = useStableCallback((e: KeyboardEvent) => {
@@ -2315,32 +2332,26 @@ export function MailView({
             </div>
           )}
 
-          {groupedThreads.map((group) => (
-            <div key={group.label} role="group" aria-label={group.label}>
-              <div className="date-group-header" aria-hidden="true">
-                {group.label}
-              </div>
-              {group.items.map((t) => (
-                <ThreadRow
-                  key={`${t.accountId}:${t.threadId}`}
-                  thread={t}
-                  isSelected={selectedThread?.threadId === t.threadId && selectedThread?.accountId === t.accountId}
-                  tabbable={
-                    selectedSummary
-                      ? selectedSummary.threadId === t.threadId && selectedSummary.accountId === t.accountId
-                      : threads[0] === t
-                  }
-                  accounts={accounts}
-                  onSelect={selectThreadRow}
-                  onOpenContextMenu={openThreadContextMenu}
-                  onArchive={archiveThreadRow}
-                  onTrash={trashThreadRow}
-                  onToggleUnread={toggleUnreadRow}
-                  onToggleStar={toggleStarRow}
-                />
-              ))}
-            </div>
-          ))}
+          <VirtualThreadList
+            ref={virtualListRef}
+            groups={groupedThreads}
+            scrollRef={threadListRef}
+            selectedKey={selectedThread ? `${selectedThread.accountId}:${selectedThread.threadId}` : null}
+            tabbableKey={
+              selectedSummary
+                ? `${selectedSummary.accountId}:${selectedSummary.threadId}`
+                : threads[0]
+                  ? `${threads[0].accountId}:${threads[0].threadId}`
+                  : null
+            }
+            accounts={accounts}
+            onSelect={selectThreadRow}
+            onOpenContextMenu={openThreadContextMenu}
+            onArchive={archiveThreadRow}
+            onTrash={trashThreadRow}
+            onToggleUnread={toggleUnreadRow}
+            onToggleStar={toggleStarRow}
+          />
 
           {/* End of the list: more is loaded automatically when it comes into view. */}
           {loadingOlder && (
@@ -2439,15 +2450,23 @@ export function MailView({
               overflow: "hidden",
             }}
           >
-            <ComposePane
-              tab={ct}
-              accounts={accounts}
-              appTheme={appTheme}
-              onChange={onUpdateComposeTab}
-              onSent={onComposeSent}
-              onSavedDraft={onComposeSent}
-              onDiscard={onCloseComposeTab}
-            />
+            <Suspense
+              fallback={
+                <div style={{ flex: 1, display: "flex", alignItems: "center", justifyContent: "center" }}>
+                  <Spinner label={txt.loading} />
+                </div>
+              }
+            >
+              <ComposePane
+                tab={ct}
+                accounts={accounts}
+                appTheme={appTheme}
+                onChange={onUpdateComposeTab}
+                onSent={onComposeSent}
+                onSavedDraft={onComposeSent}
+                onDiscard={onCloseComposeTab}
+              />
+            </Suspense>
           </div>
         ))}
 
